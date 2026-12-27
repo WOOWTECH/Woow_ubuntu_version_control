@@ -36,8 +36,9 @@
 | B5 | 所有程式都健康 | `podman ps -a --format '{{.Names}} {{.Status}}'` | 每個都是 `Up`，沒有 `unhealthy` 或 `starting` |
 | B6 | 第一次開機程式已裝但還沒啟用 | `systemctl is-enabled woow-first-boot.service` | 顯示 `disabled`；有 `/etc/woow-image/image.json` |
 | B7 | 安裝紀錄檔是私密的 | `ls -l ~/.local/state/woow-image/build/logs` | 只有服務帳號自己能讀 |
-| B8 | 暗號紙條已放好 | `plant-canary` 步驟完成；`sudo python3 -m json.tool /etc/woow-image/canary.json` | 檔案存在，有 `needle_reversed` 和五個位置（Podman 密鑰、設定檔、系統紀錄、刪掉的容器、root 的檔案） |
+| B8 | 暗號紙條已放好 | `plant-canary` 步驟完成；`sudo python3 -m json.tool /etc/woow-image/canary.json`（檔案裡是倒過來寫的暗號：不要把 `needle_reversed` 貼進紀錄） | 檔案存在，有 `needle_reversed` 和六個位置：Podman 密鑰（`podman-secret:`）、設定檔（`~/.config/woow-image-canary/canary.env`）、系統紀錄（`journal:`）、刪掉的容器（`podman-database:`）、安裝紀錄（`build-log`）、root 的檔案（`/var/tmp/woow-image-canary`） |
 | B9 | popularity-contest 已移除 | `purge-unneeded-packages` 步驟完成；`dpkg-query -W -f='${Status}\n' popularity-contest` | 步驟記錄為完成；dpkg 說沒有這個套件，或顯示 `not-installed`（不可以是 `installed` 或 `config-files`） |
+| B10 | Node.js 20 照版本清單安裝 | `vendor-nodejs` 步驟完成；`dpkg-query -W -f='${Package} ${db:Status-Status} ${Version}\n' nodejs npm libnode109`；`node --version`；`grep -rli nodesource /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /usr/share/keyrings`；第一次開機後在 `<A>` 上再做一次 | 步驟記錄為完成；`nodejs` 的版本和這個版本的 `provenance.json`（`vendor_packages`，`2026.12.27-rc1` 是 `20.20.2-1nodesource1`）一樣，`node --version` 顯示它的 `node_version`（`v20.20.2`）；沒有安裝 Ubuntu 的 `npm` 和 `libnode109`（沒有這個套件，或 `not-installed`）；grep 找不到 NodeSource 的套件來源或金鑰（做母片時只安裝檢查過的套件檔）；`<A>` 上也一樣 |
 
 ## C. 清場（seal）
 
@@ -101,9 +102,9 @@
 | G2 | SSH 主機金鑰 | 在 A 和 B 上執行 `ls /etc/ssh/ssh_host_*`；只有保留 SSH 的版本才執行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` | 剛完成第一次開機時，A 和 B 都沒有主機金鑰檔（預設不開 SSH）；保留 SSH 的版本：A、B、備用機三者的指紋都不同 |
 | G3 | 主機名稱 | `hostname` | `woow-` 加六個字元；A、B 不同 |
 | G4 | RustDesk | `sudo rustdesk --get-id` | A、B 的 ID 不同；交機資料裡的密碼可以連線 |
-| G5 | 服務密碼 | `podman secret ls --format '{{.Name}} {{.ID}}'`、`sha256sum ~/.config/*/*.env` | 名稱一樣，但 ID 和指紋在 A、B 上都不同 |
+| G5 | 服務密碼 | `podman secret ls --format '{{.Name}}'`，再對每個名稱做 `podman secret inspect --showsecret --format '{{.SecretData}}' <名稱> \| sha256sum`；`sha256sum ~/.local/state/woow-release/*/*password*`；`~/.config/*/*.env` 裡「像密碼的值」（名稱含 PASS、PWD、SECRET、TOKEN、KEY、SALT、AUTH、CRED 或 PRIVATE，看起來像亂數的值，或網址裡的密碼），而且和套件的 `.env.example` 不同的，每個用 `printf %s '<值>' \| sha256sum` | A、B 上的密碼名稱一樣；每個 Podman 密碼的值、每個密碼檔、每個像密碼的設定值，在 A、B 和做母片的備用機上的指紋都不同。不比對整個設定檔：只放設定的設定檔本來就每台都一樣，服務密碼是每台機器各自新建的 Podman 密碼 |
 | G6 | Tailscale | `tailscale status` | 顯示未登入 |
-| G7 | AI 工具登入 | `ls -a ~ ~/.config` | 沒有 `.claude`、`.codex`、`.gemini`、`antigravity`，也沒有備用機帶來的瀏覽器資料 |
+| G7 | AI 工具登入 | `ls -a ~ ~/.config`；在 AI 工具和瀏覽器的資料夾裡找登入檔：`find ~/.claude ~/.claude.json ~/.codex ~/.gemini ~/.antigravity ~/.config/antigravity ~/.config/claude ~/.config/openai ~/.mozilla ~/.config/google-chrome ~/.config/chromium \( -name auth.json -o -name .credentials.json -o -name credentials.json -o -name oauth_creds.json -o -name google_accounts.json -o -name auth_tokens.json -o -name logins.json -o -name key4.db -o -name 'Login Data' -o -name Cookies \) 2>/dev/null`；`grep -c -E 'oauthAccount\|primaryApiKey\|customApiKeyResponses' ~/.claude.json` | D1 的 `removed:agent-logins` 通過（母片裡沒有 AI 工具或瀏覽器的資料夾）；`find` 什麼都沒印出來，grep 算出 0（或檔案不存在）。機器自己產生的資料夾沒關係（原生 Pi Agent 會寫 `~/.codex/config.toml`）；有登入檔或登入金鑰就不通過 |
 | G8 | 對外通道 | `ls ~/.cloudflared ~/.config/ngrok ~/.config/apporo-cockpit-tunnel` | 不存在或是空的；`headscale-ngrok`、`apporo-cockpit-tunnel` 沒有在跑 |
 | G9 | 資料和操作紀錄 | 看桌面、文件、下載資料夾；`cat ~/.bash_history`；Cockpit 備份清單 | 都是空的，沒有備用機的操作紀錄或備份 |
 | G10 | 備用機的網路位址 | F7 裡的 `no-build-address` | 通過 |
