@@ -1,0 +1,15 @@
+# CI ONLY. Added by distribution/ci/vm-e2e/device.sh to the CI copy of a flashed
+# disk (never to the captured image, never to a real device). Collects the device
+# facts after first boot, writes them to the results disk and powers off.
+[Unit]
+Description=CI only: golden-image VM end-to-end device checks
+After=woow-first-boot-identity.service woow-first-boot.service network-online.target
+Wants=network-online.target
+
+[Service]
+# simple: the boot finishes while the checks wait for it (they wait for systemctl is-system-running)
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/woow-ci/woow-ci-facts.py device-hook
+
+[Install]
+WantedBy=multi-user.target

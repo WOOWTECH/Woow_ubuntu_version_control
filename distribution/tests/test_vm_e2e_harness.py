@@ -1,0 +1,404 @@
+"""Unit tests of the golden-image VM end-to-end harness (distribution/ci/vm-e2e).
+
+The harness itself only runs on a throwaway GitHub runner; these tests check its
+logic offline: the checklist evaluation, the public-image loader's refusals, the
+fact collectors on fake trees, and the workflow's public-CI rules.
+"""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+HARNESS = ROOT / 'distribution/ci/vm-e2e'
+WORKFLOW = ROOT / '.github/workflows/golden-image-vm-e2e.yml'
+BRANCH = 'feat/golden-image-vm-e2e-20261227'
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+evaluate = load('vme2e_evaluate', HARNESS / 'evaluate.py')
+facts = load('vme2e_facts', HARNESS / 'guest/woow-ci-facts.py')
+loader = load('vme2e_loader', HARNESS / 'guest/load-public-images.py')
+
+KEY_BLOB = 'AAAAC3NzaC1lZDI1NTE5AAAAIFakeThrowawayKeyBlobForTestsOnly0000000000'
+
+
+def check(name, status='pass', detail=''):
+    return {'name': name, 'status': status, 'detail': detail}
+
+
+def wrapped(output, code=0, stderr=''):
+    return {'exit_code': code, 'output': output, 'stderr_tail': stderr, 'unparsed_tail': None}
+
+
+def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
+    """A complete, passing stage-1 result set (as the harness writes it)."""
+    folder = Path(folder)
+    (folder / 'device/boot1').mkdir(parents=True)
+    (folder / 'device/boot2').mkdir(parents=True)
+
+    def put(name, data):
+        (folder / name).write_text(json.dumps(data))
+
+    pre_names = ['desktop', 'fresh', 'sudo', 'normal-user', 'uefi', 'root-ext4-partition', 'one-ext-partition',
+                 'fat-only-efi-partition', 'no-other-partitions', 'no-swap-partition']
+    put('preflight.json', wrapped({'passed': True, 'checks': [{'name': n, 'ok': True, 'detail': ''} for n in pre_names]}))
+    put('build-dry-run.json', wrapped({'plan': {'repo_commit': 'c0ffee', 'repo_dirty': False}, 'preflight': {'passed': True}}))
+    put('build-checks.json', {'ci_scope_without_flag': {'exit_code': 2, 'refused': True}})
+    put('build-record.json', {'release': release, 'ci_scope': 'stage1', 'release_eligible': False,
+                              'steps': {'preflight': 'done', 'release-native': 'done', 'release-apps': 'outside-ci-scope'}})
+    put('build-checks-vm.json', {
+        'B5_containers': [['woow-cockpit-pwa', 'Up 3 minutes']], 'B6_first_boot_enabled': 'disabled', 'B6_image_json': True,
+        'B7_logs': {'01.log': '0o600'}, 'B7_logs_private': True,
+        'B8_canary': {'recorded': True, 'locations': ['a', 'b', 'c', 'd', 'e']},
+        'B9_popularity_contest': 'no such package', 'B9_step_done': True,
+        'C1_sessions': [], 'C1_desktop_session_of_service_account': False,
+        'F11_first_boot_on_build_machine': {'exit_code': 1, 'refused': True, 'unchanged': True, 'message': 'build machine'}})
+    preview_build = {'lib/node_modules/@agegr/pi-web/.next/prerender-manifest.json': {'previewModeId_sha256': 'aaa'}}
+    preview_device = {'lib/node_modules/@agegr/pi-web/.next/prerender-manifest.json':
+                      {'previewModeId_sha256': 'aaa' if preview_shared else 'bbb'}}
+    put('build-facts.json', {'machine_id_sha256': 'm-build', 'ssh_host_keys_sha256': ['k-build'], 'hostname': 'woow-build',
+                             'secret_files_sha256': {'.config/woow-release/piweb.env': 's-build'},
+                             'piweb_preview': preview_build})
+    put('seal-dry-run.json', wrapped({'actions': {'ssh-access': []}}))
+    put('seal.json', wrapped({'mode': 'build-machine', 'warnings': [], 'ssh': 'off: ssh.service and ssh.socket are masked'}))
+    put('sealed-tree.json', {'throwaway_key_in_ssh_dirs': False, 'ssh_dir_files': [], 'throwaway_key_elsewhere': [],
+                             'shadow': {'woow': {'has_hash': False, 'locked': True}}, 'sudoers_d': ['README'],
+                             'sudoers_nopasswd_files': [], 'accounts': [{'name': 'woow', 'uid': 1000, 'shell': '/bin/bash'}],
+                             'cloud_init': {'disabled_file': True, 'var_lib_cloud_entries': 0}, 'build_marker': False,
+                             'nm_system_connections': 0, 'ssh_units': {'ssh.service': '/dev/null', 'ssh.socket': '/dev/null'}})
+    static_checks = [check('seal-record'), check('ssh-masked'), check('ssh-package-kept'), check('ssh-host-keys-absent'),
+                     check('package-absent:popularity-contest'), check('no-password-hashes'), check('swap-cleared'),
+                     check('snapd-device-identity', 'warn', 'names only')]
+    if release == '2026.11.15-rc1':
+        static_checks.append(check('piweb-preview-key-rotation', 'fail', 'no preparePreviewSecrets'))
+    put('verify-static.json', wrapped({'passed': release != '2026.11.15-rc1', 'checks': static_checks},
+                                      code=1 if release == '2026.11.15-rc1' else 0))
+    put('negative-d2.json', wrapped(None, 2, 'REFUSED: /dev/loop3 or its partitions are in use (/x).'))
+    put('capture-dry-run.json', wrapped({'layout': [{'kind': 'raw'}, {'kind': 'ext'}]}))
+    put('capture.json', wrapped({'raw_sha256': 'r'}))
+    put('image-manifest.json', {'release': release, 'canary_checked': True, 'canary_found': False, 'seal_state': 'sealed',
+                                'started_since_seal_checked': True, 'internal_only': True, 'compressed_sha256': 'img',
+                                'raw_bytes': 10})
+    put('capture-verify.json', wrapped({'passed': True, 'problems': [], 'seal_state': 'sealed'}))
+    put('harness.json', {'independent_canary_hits': 0, 'image_unchanged': True, 'image_sha256_after_capture': 'img',
+                         'image_sha256_at_end': 'img', 'device_disk_bytes': 20, 'image_raw_bytes': 10})
+    put('negative-e1.json', {'exit_code': 2, 'stderr_tail': 'REFUSED: --confirm-erase must repeat the exact --device path.',
+                             'nothing_written': {'allocated_blocks': 0, 'first_64_mib_zero': True}})
+    put('flash.json', wrapped({'raw_sha256_matches': True, 'readback_checked': True}))
+    put('negative-f14-dry.json', wrapped(None, 2, 'REFUSED: the disk has started since it was sealed'))
+    put('negative-f14-real.json', dict(wrapped(None, 2, 'REFUSED: the disk has started since it was sealed'),
+                                       output_written=False))
+    dynamic = [check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
+               check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'),
+               check('podman-secrets-created', 'fail', '0 secrets'),
+               check('http-entry-points', 'fail', 'ha=URLError, emqx=URLError, n8n=URLError, nextcloud=URLError, '
+                                                  'odoo=URLError, litellm=URLError')]
+    device_facts = {'sudoers_d': ['README'], 'sudoers_nopasswd_files': [], 'ssh_units': {'ssh.service': 'masked', 'ssh.socket': 'masked'},
+                    'tcp_listen_ports': [9090, 30141], 'ssh_host_key_files': [], 'ssh_host_keys_sha256': [],
+                    'machine_id_sha256': 'm-device', 'hostname': 'woow-a1b2c3',
+                    'secret_files_sha256': {'.config/woow-release/piweb.env': 's-device'}, 'podman_secret_names': [],
+                    'agent_logins_present': [], 'tunnel_dirs_non_empty': [], 'user_folders_non_empty': [],
+                    'bash_history_bytes': 0, 'netplan': ['01-network-manager-all.yaml'], 'nm_connections': ['Wired:x'],
+                    'passwd_status': ['P', '01/01/1970'], 'swap': ['/var/lib/woow-release/swapfile file'],
+                    'pi_version': '1.4.0', 'piweb_preview': preview_device}
+    boot1 = {'first_boot': {'status': {'first_boot_done': True, 'user_done': True, 'seal_state': 'booted'},
+                            'system_step_records': {'grow-root': {'grown': True, 'unused_mib_before': 20480, 'problems': []}}},
+             'units': {'gdm.service': 'active', 'woowtech-piweb-gateway-vpn.service': 'inactive',
+                       'woowtech-piweb-gateway-public.service': 'inactive'},
+             'facts': device_facts,
+             'handover': {'mode': '0o600', 'owner': 'root', 'must_change_at_first_login': True, 'shadow_last_change': '0',
+                          'initial_password_matches_shadow': True, 'sha256': 'h1'},
+             'login_screen': {'banner_enabled': True, 'compiled_database': True},
+             'disk': {'sgdisk_verify': {'problems_found': False}},
+             'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200},
+             'negative': {'A9_build_refuses': {'exit_code': 2, 'refused': True, 'no_marker': True, 'no_sudo_rule': True},
+                          'C4_seal_refuses': {'exit_code': 2, 'refused': True, 'unchanged': True, 'message': 'REFUSED'}},
+             'gates': {'gates': [{'unit': 'headscale-ngrok.service', 'dropins': ['10-woow-account-gate.conf'],
+                                  'gate_condition_names_marker': True}]},
+             'canary': {'searched': True, 'files_searched': 1000, 'files_with_canary': []}}
+    put('device/boot1/device.json', boot1)
+    put('device/boot1/verify-dynamic.json', {'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}})
+    boot2 = {'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200}, 'user_units': {},
+             'first_boot': {'woow-first-boot.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'},
+                            'woow-first-boot-identity.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'}},
+             'handover': {'sha256': 'h1'}}
+    put('device/boot2/device.json', boot2)
+    put('device/boot2/verify-dynamic.json', {'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}})
+    (folder / 'ssh-probes-boot1.tsv').write_text('10\t255\tConnection closed by remote host\n'
+                                                 '70\t255\tConnection closed by remote host\n')
+    return folder
+
+
+class EvaluateTest(unittest.TestCase):
+    def rows(self, folder, **kwargs):
+        checklist = evaluate.evaluate(folder, commit='c0ffee', stage=1, **kwargs)
+        return checklist, {r['id']: r for r in checklist.rows}
+
+    def test_complete_stage1_run_has_only_the_known_lock_gaps_failing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            checklist, rows = self.rows(good_results(folder))
+            self.assertEqual(checklist.failing(), [])
+            # the known gaps stay failures in every report
+            self.assertEqual(rows['D1']['result'], 'fail')
+            self.assertIn('known_lock_gap', rows['D1'])
+            self.assertEqual(rows['VM-PREVIEW']['result'], 'fail')
+            self.assertIn('Pi Web 0.10.0', rows['VM-PREVIEW']['known_lock_gap'])
+            for ident in ('A5', 'A9', 'B2', 'B8', 'C3', 'C4', 'D2', 'D3b', 'D4', 'D4b', 'E1', 'E2', 'E3', 'F2', 'F3',
+                          'F11', 'F13', 'F14', 'F15', 'G1', 'G2', 'G3', 'I2', 'VM-ACCESS-SEALED', 'VM-ACCESS-DEVICE',
+                          'VM-CI-SCOPE', 'VM-IMAGE-UNCHANGED'):
+                self.assertEqual(rows[ident]['result'], 'pass', ident + ': ' + rows[ident]['detail'])
+            # application checks of stage 1 are named as not applicable, never as passed
+            self.assertEqual(rows['F7']['result'], 'partial')
+            self.assertIn('not applicable to stage 1', rows['F7']['detail'])
+            self.assertEqual(rows['H2']['result'], 'not-covered')
+            self.assertEqual(rows['F12']['result'], 'not-covered')
+            self.assertEqual(rows['A1']['result'], 'not-covered')
+
+    def test_the_gap_is_not_excused_for_a_lock_that_should_have_closed_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            checklist, rows = self.rows(good_results(folder, release='2026.12.27-rc1', preview_shared=True))
+            self.assertEqual(rows['VM-PREVIEW']['result'], 'fail')
+            self.assertNotIn('known_lock_gap', rows['VM-PREVIEW'])
+            self.assertIn('VM-PREVIEW', [r['id'] for r in checklist.failing()])
+
+    def test_new_preview_keys_pass(self):
+        with tempfile.TemporaryDirectory() as folder:
+            _, rows = self.rows(good_results(folder, preview_shared=False))
+            self.assertEqual(rows['VM-PREVIEW']['result'], 'pass')
+
+    def test_cockpit_or_pi_web_down_is_a_failure_not_a_stage1_excuse(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            path = Path(folder) / 'device/boot1/verify-dynamic.json'
+            data = json.loads(path.read_text())
+            for item in data['output']['checks']:
+                if item['name'] == 'http-entry-points':
+                    item['detail'] = 'cockpit=URLError, ha=URLError'
+            path.write_text(json.dumps(data))
+            checklist, rows = self.rows(folder)
+            self.assertEqual(rows['F7']['result'], 'fail')
+            self.assertIn('F7', [r['id'] for r in checklist.failing()])
+
+    def test_build_access_left_in_the_sealed_tree_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            path = Path(folder) / 'sealed-tree.json'
+            data = json.loads(path.read_text())
+            data['throwaway_key_in_ssh_dirs'] = True
+            data['ssh_dir_files'] = [{'path': '/home/woow/.ssh/authorized_keys', 'key_blob_sha256': ['x']}]
+            data['sudoers_nopasswd_files'] = ['woow-image-build']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['VM-ACCESS-SEALED']['result'], 'fail')
+            self.assertIn('throwaway key still authorized', rows['VM-ACCESS-SEALED']['detail'])
+
+    def test_a_successful_ssh_probe_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            (Path(folder) / 'ssh-probes-boot1.tsv').write_text('10\t255\tConnection refused\n70\t0\t\n')
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['VM-ACCESS-DEVICE']['result'], 'fail')
+
+    def test_missing_device_results_are_not_run_and_fail_the_job(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            (Path(folder) / 'device/boot1/device.json').unlink()
+            checklist, rows = self.rows(folder)
+            self.assertEqual(rows['F2']['result'], 'not-run')
+            self.assertIn('F2', [r['id'] for r in checklist.failing()])
+
+    def test_first_boot_running_again_fails_i2(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            path = Path(folder) / 'device/boot2/device.json'
+            data = json.loads(path.read_text())
+            data['handover']['sha256'] = 'h2'
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['I2']['result'], 'fail')
+
+    def test_main_writes_reports_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            quiet = contextlib.redirect_stdout(io.StringIO())
+            with quiet, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(evaluate.main([folder, '--commit', 'c0ffee']), 0)
+            data = json.loads((Path(folder) / 'checklist.json').read_text())
+            self.assertIn('D1', data['known_lock_gaps'])
+            self.assertIn('| D1 |', (Path(folder) / 'checklist.md').read_text())
+            (Path(folder) / 'flash.json').write_text(json.dumps(wrapped(None, 2, 'REFUSED: x')))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(evaluate.main([folder, '--commit', 'c0ffee']), 1)
+
+
+class LoaderTest(unittest.TestCase):
+    def test_public_pwa_image_of_the_lock_is_accepted_by_digest(self):
+        release = loader.load_release(ROOT)
+        rows = loader.plan(release.LOCK, ['woow-cockpit-pwa'])
+        self.assertEqual(len(rows), 1)
+        name, ident, record = rows[0]
+        self.assertIn('@sha256:', record['reference'])
+        self.assertFalse(record.get('private_material'))
+
+    def test_private_material_and_undigested_images_are_refused(self):
+        lock = {'containers': {'a': {'image_id': 'i1'}, 'b': {'image_id': 'i2'}},
+                'images': {'i1': {'private_material': True, 'reference': 'x@sha256:1'},
+                           'i2': {'private_material': False, 'reference': 'docker.io/library/x:latest'}}}
+        with self.assertRaisesRegex(SystemExit, 'private image material'):
+            loader.plan(lock, ['a'])
+        with self.assertRaisesRegex(SystemExit, 'no digest'):
+            loader.plan(lock, ['b'])
+        with self.assertRaisesRegex(SystemExit, 'not a container'):
+            loader.plan(lock, ['c'])
+
+
+class FactsTest(unittest.TestCase):
+    def tree(self, folder):
+        root = Path(folder)
+        (root / 'etc/sudoers.d').mkdir(parents=True)
+        (root / 'etc/sudoers.d/README').write_text('# comment\n')
+        (root / 'etc/passwd').write_text('root:x:0:0::/root:/bin/bash\nwoow:x:1000:1000::/home/woow:/bin/bash\n'
+                                         'nobody:x:65534:65534::/nonexistent:/usr/sbin/nologin\n')
+        (root / 'etc/shadow').write_text('root:*:20000:0:99999:7:::\nwoow:!:20000:0:99999:7:::\n')
+        (root / 'etc/ssh').mkdir()
+        (root / 'etc/cloud').mkdir()
+        (root / 'etc/cloud/cloud-init.disabled').write_text('')
+        (root / 'var/lib/cloud').mkdir(parents=True)
+        (root / 'etc/systemd/system/multi-user.target.wants').mkdir(parents=True)
+        (root / 'etc/systemd/system/ssh.service').symlink_to('/dev/null')
+        (root / 'etc/systemd/system/ssh.socket').symlink_to('/dev/null')
+        (root / 'etc/systemd/system/multi-user.target.wants/woow-first-boot.service').symlink_to('/x')
+        (root / 'etc/netplan').mkdir()
+        (root / 'etc/netplan/01-network-manager-all.yaml').write_text('network: {}\n')
+        (root / 'etc/machine-id').write_text('')
+        (root / 'home/woow/.ssh').mkdir(parents=True)
+        (root / 'root').mkdir()
+        key = root / 'key.pub'
+        key.write_text('ssh-ed25519 ' + KEY_BLOB + ' vme2e-throwaway-build-key\n')
+        return root, key
+
+    def test_clean_sealed_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, key = self.tree(folder)
+            out = facts.sealed_tree(root, 'woow', key)
+            self.assertFalse(out['throwaway_key_in_ssh_dirs'])
+            self.assertEqual(out['throwaway_key_elsewhere'], [])
+            self.assertEqual(out['shadow']['woow']['has_hash'], False)
+            self.assertEqual(out['ssh_units'], {'ssh.service': '/dev/null', 'ssh.socket': '/dev/null'})
+            self.assertEqual(out['machine_id'], 'empty')
+            self.assertEqual([a['name'] for a in out['accounts']], ['woow'])
+            self.assertEqual(out['first_boot_units_enabled'], ['multi-user.target.wants/woow-first-boot.service'])
+
+    def test_leftover_build_access_is_found(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root, key = self.tree(folder)
+            (root / 'home/woow/.ssh/authorized_keys').write_text('ssh-ed25519 ' + KEY_BLOB + ' c\n')
+            (root / 'var/lib/cloud/instance').write_text('ssh-ed25519 ' + KEY_BLOB + '\n')
+            (root / 'etc/shadow').write_text('woow:$6$salt$hash:20000:0:99999:7:::\n')
+            (root / 'etc/sudoers.d/woow-image-build').write_text('woow ALL=(ALL) NOPASSWD: ALL\n')
+            out = facts.sealed_tree(root, 'woow', key)
+            self.assertTrue(out['throwaway_key_in_ssh_dirs'])
+            self.assertIn('/var/lib/cloud/instance', out['throwaway_key_elsewhere'])
+            self.assertIn('/home/woow/.ssh/authorized_keys', out['throwaway_key_elsewhere'])
+            self.assertTrue(out['shadow']['woow']['has_hash'])
+            self.assertNotIn('$6$', json.dumps(out))
+            self.assertEqual(out['sudoers_nopasswd_files'], ['woow-image-build'])
+            self.assertEqual(out['cloud_init']['var_lib_cloud_entries'], 1)
+
+    def test_preview_hashes_never_carry_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / '.local/share/pi-agent/piweb/lib/node_modules/@agegr/pi-web/.next'
+            base.mkdir(parents=True)
+            secret = 'previewsecretvalue0123456789'
+            (base / 'prerender-manifest.json').write_text(json.dumps({'preview': {'previewModeId': secret}}))
+            out = facts.preview_hashes(folder)
+            self.assertNotIn(secret, json.dumps(out))
+            entry = out['lib/node_modules/@agegr/pi-web/.next/prerender-manifest.json']
+            self.assertEqual(entry['previewModeId_sha256'], hashlib.sha256(secret.encode()).hexdigest())
+
+    def test_offline_scrubber_masks_device_secrets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            handover = root / 'var/lib/woow-image/handover'
+            handover.mkdir(parents=True)
+            (handover / 'device-handover.json').write_text(json.dumps({'initial_password': 'Init-Pass-1234',
+                                                                       'rustdesk_password': 'Rd-Pass-5678', 'hostname': 'woow-a'}))
+            home = root / 'home/woow'
+            (home / '.config/woow-release').mkdir(parents=True)
+            (home / '.config/woow-release/piweb.env').write_text('PI_WEB_PASSWORD=pw-0123456789abcdef\n')
+            scrub = facts.Scrubber('woow', root=root, home=home, live=False)
+            text = scrub('a Init-Pass-1234 b Rd-Pass-5678 c pw-0123456789abcdef d woow-a')
+            self.assertEqual(text, 'a *** b *** c *** d woow-a')
+
+    def test_listening_ports_and_key_hash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            net = Path(folder) / 'proc/net'
+            net.mkdir(parents=True)
+            (net / 'tcp').write_text('  sl  local_address rem_address   st\n'
+                                     '   0: 00000000:0016 00000000:0000 0A 0\n'
+                                     '   1: 0100007F:2382 00000000:0000 0A 0\n'
+                                     '   2: 0100007F:9999 0100007F:0016 01 0\n')
+            self.assertEqual(facts.listening_ports(folder), [22, 9090])
+        self.assertEqual(facts.key_blob_hash('ssh-ed25519 ' + KEY_BLOB + ' c'), hashlib.sha256(KEY_BLOB.encode()).hexdigest())
+        self.assertIsNone(facts.key_blob_hash('# nothing'))
+
+
+class WorkflowRulesTest(unittest.TestCase):
+    """Public CI rules: own branch only, time limits, cancel-in-progress, no secrets, short retention."""
+
+    def setUp(self):
+        self.text = WORKFLOW.read_text()
+
+    def test_triggers_only_on_this_branch(self):
+        self.assertRegex(self.text, r'on:\n  push:\n    branches: \[' + re.escape(BRANCH) + r'\]\n  workflow_dispatch:\n')
+        self.assertNotIn('pull_request', self.text)
+
+    def test_every_job_has_a_time_limit_and_concurrency_cancels(self):
+        jobs = re.findall(r'^  ([a-z0-9-]+):\n    (?:needs: [a-z0-9-]+\n    )?runs-on:', self.text, re.M)
+        limits = re.findall(r'^    timeout-minutes: (\d+)$', self.text, re.M)
+        self.assertEqual(len(jobs), len(limits))
+        self.assertTrue(all(int(v) <= 330 for v in limits))
+        self.assertIn('cancel-in-progress: true', self.text)
+        self.assertIn('group: golden-image-vm-e2e-${{ github.ref }}', self.text)
+
+    def test_no_secrets_and_short_retention(self):
+        self.assertNotIn('secrets.', self.text)
+        self.assertIn('permissions:\n  contents: read', self.text)
+        retention = re.findall(r'retention-days: (\d+)', self.text)
+        self.assertTrue(retention and all(int(v) <= 7 for v in retention))
+        self.assertNotRegex(self.text, r'(?i)woowtechbot|antigravity')
+
+    def test_cloud_image_is_pinned_to_a_dated_release_folder(self):
+        url = re.search(r'CLOUD_IMAGE_URL: (\S+)', self.text)[1]
+        self.assertRegex(url, r'^https://cloud-images\.ubuntu\.com/releases/noble/release-\d{8}/')
+        self.assertRegex(re.search(r'CLOUD_IMAGE_SHA256: (\S+)', self.text)[1], r'^[0-9a-f]{64}$')
+
+    def test_shell_scripts_parse(self):
+        for script in sorted(HARNESS.glob('*.sh')) + sorted(HARNESS.glob('guest/*.sh')):
+            result = subprocess.run(['bash', '-n', str(script)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, f'{script.name}: {result.stderr}')
+
+    def test_no_documentation_range_violations_in_the_harness(self):
+        # Only documentation ranges (and loopback) appear as addresses in the harness.
+        for path in sorted(HARNESS.rglob('*')):
+            if path.is_file() and path.suffix in ('.sh', '.py', '.service') and '__pycache__' not in path.parts:
+                for address in re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', path.read_text()):
+                    self.assertTrue(address.startswith(('192.0.2.', '198.51.100.', '203.0.113.', '127.0.0.')),
+                                    f'{path.name}: {address}')
+
+
+if __name__ == '__main__':
+    unittest.main()

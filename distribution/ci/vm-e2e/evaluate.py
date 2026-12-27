@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""CI only: turn the results of the golden-image VM end-to-end run into checklist results.
+
+Reads the JSON files the harness wrote to RESULTS and writes checklist.json and
+checklist.md (also appended to the GitHub job summary). Every row names the
+checklist ID of distribution/docs/golden-image-acceptance.md (or a VM-* ID for a
+harness check), the result, the workflow step whose log proves it, and the detail.
+
+Results: pass, fail, partial (what can run without a screen or a person passed;
+the rest is named), not-covered (this run cannot check it; the reason is named),
+not-run (the data is missing, usually because an earlier step failed).
+
+Known lock gaps: a fail that the pinned release is known to cause stays a fail in
+every report; it only does not turn the job red, so the rest of the run stays
+readable. Exit code 1 when any other row failed or was not run.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+STAGE1_APPS_OUT_OF_SCOPE = ('ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm')
+KNOWN_LOCK_GAPS = {
+    '2026.11.15-rc1': {
+        'piweb-preview-key-rotation': 'release 2026.11.15-rc1 pins Pi Web 0.10.0, which keeps the preview keys of its '
+                                      'build (rotation needs Pi Web 0.25.0 or later, pinned by lock 2026.12.27-rc1)',
+    },
+}
+STEP = {
+    'cloud': 'Cloud image (dated release folder, signed SHA256SUMS)',
+    'create': 'Build VM: create (cloud-init seed, throwaway access)',
+    'prepare': 'Build VM: prepare (desktop disk layout)',
+    'build': 'Build VM: build (preflight, build.py)',
+    'seal': 'Build VM: seal',
+    'capture': 'Capture and static verification',
+    'device': 'Flash and boot the device VM',
+}
+
+
+class Results:
+    def __init__(self, folder):
+        self.folder = Path(folder)
+
+    def load(self, name):
+        path = self.folder / name
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+
+    def wrapped(self, name):
+        """(exit code, output, stderr tail) of a tool result saved by save_json, or (None, None, '')."""
+        data = self.load(name)
+        if not isinstance(data, dict):
+            return None, None, ''
+        return data.get('exit_code'), data.get('output'), data.get('stderr_tail') or ''
+
+
+def checks_by_name(report):
+    return {c['name']: c for c in (report or {}).get('checks', [])}
+
+
+def status_of(report, name):
+    check = checks_by_name(report).get(name)
+    return check['status'] if check else None
+
+
+class Checklist:
+    def __init__(self, release, stage):
+        self.rows = []
+        self.release = release
+        self.stage = stage
+        self.gaps = KNOWN_LOCK_GAPS.get(release, {})
+
+    def add(self, ident, title, result, step, detail, known_gap=None):
+        row = {'id': ident, 'title': title, 'result': result, 'evidence_step': STEP.get(step, step), 'detail': detail}
+        if known_gap:
+            row['known_lock_gap'] = known_gap
+        self.rows.append(row)
+
+    def ok(self, ident, title, condition, step, detail):
+        """condition None means the data is missing (not-run)."""
+        result = 'not-run' if condition is None else ('pass' if condition else 'fail')
+        self.add(ident, title, result, step, detail)
+
+    def not_covered(self, ident, title, reason):
+        self.add(ident, title, 'not-covered', '-', reason)
+
+    def failing(self):
+        return [r for r in self.rows if r['result'] in ('fail', 'not-run') and not r.get('known_lock_gap')]
+
+
+def verify_report_rows(checklist, ident, title, step, code, report, mode):
+    """One row for a verify.py report: failures explained by stage 1 or a known lock gap are named, not hidden."""
+    if report is None:
+        checklist.ok(ident, title, None, step, f'no verify.py {mode} output (exit {code})')
+        return
+    fails = [c for c in report.get('checks', []) if c['status'] == 'fail']
+    warns = [c['name'] for c in report.get('checks', []) if c['status'] == 'warn']
+    unexplained, stage1, gaps = [], [], []
+    for check in fails:
+        name = check['name']
+        if name in checklist.gaps:
+            gaps.append(name)
+        elif checklist.stage == 1 and name == 'podman-secrets-created':
+            stage1.append(name + ' (stage 1 installs no application, so no service secret exists)')
+        elif checklist.stage == 1 and name == 'http-entry-points':
+            bad = [item.split('=')[0] for item in check.get('detail', '').split(', ') if '=' in item]
+            if bad and all(b in STAGE1_APPS_OUT_OF_SCOPE for b in bad):
+                stage1.append(name + ' (only entry points of applications outside stage 1: ' + ', '.join(bad) + ')')
+            else:
+                unexplained.append(name + ': ' + check.get('detail', ''))
+        else:
+            unexplained.append(name + (': ' + check['detail'] if check.get('detail') else ''))
+    passed = sum(1 for c in report.get('checks', []) if c['status'] == 'pass')
+    detail = f'{passed} pass, {len(fails)} fail, {len(warns)} warn'
+    if warns:
+        detail += '; warn: ' + ', '.join(warns)
+    if stage1:
+        detail += '; not applicable to stage 1: ' + '; '.join(stage1)
+    if unexplained:
+        detail += '; FAIL: ' + '; '.join(unexplained)
+    if gaps:
+        detail += '; known lock gap: ' + ', '.join(gaps)
+    if unexplained:
+        checklist.add(ident, title, 'fail', step, detail)
+    elif gaps:
+        checklist.add(ident, title, 'fail', step, detail, known_gap='; '.join(checklist.gaps[g] for g in gaps))
+    else:
+        checklist.add(ident, title, 'pass' if not stage1 else 'partial', step, detail)
+
+
+def refused(code, stderr, *words):
+    if code is None:
+        return None
+    return code == 2 and 'REFUSED' in stderr and all(w.lower() in stderr.lower() for w in words)
+
+
+def evaluate(folder, commit=None, stage=1):
+    res = Results(folder)
+    manifest = res.load('image-manifest.json') or {}
+    harness = res.load('harness.json') or {}
+    release = manifest.get('release') or (res.load('build-record.json') or {}).get('release')
+    c = Checklist(release, stage)
+
+    # -- A. build machine ------------------------------------------------------------------------
+    code, pre, _ = res.wrapped('preflight.json')
+    pre_checks = checks_by_name(pre)
+
+    def pre_ok(*names):
+        if pre is None:
+            return None
+        return all(pre_checks.get(n, {}).get('ok') for n in names)
+
+    c.not_covered('A1', 'Hardware', 'virtual machine on a GitHub runner, not an N100 (firmware and hardware not covered)')
+    c.ok('A2', 'Fresh Ubuntu 24.04 Desktop', pre_ok('desktop', 'fresh'), 'build',
+         'preflight desktop and fresh checks; the desktop is ubuntu-desktop-minimal installed on the noble cloud image')
+    c.ok('A3', 'Service account', pre_ok('sudo', 'normal-user'), 'build', 'preflight sudo and normal-user checks')
+    c.not_covered('A4', 'Stable address', 'QEMU user network (documentation range 198.51.100.0/24); no router')
+    c.ok('A5', 'Preflight', None if code is None else (code == 0 and bool(pre and pre.get('passed'))), 'build',
+         f'preflight.py exit {code}, default thresholds')
+    c.not_covered('A6', 'Image materials', 'stage 1 uses no private image material (public images only)')
+    _, dry, _ = res.wrapped('build-dry-run.json')
+    plan = (dry or {}).get('plan') or {}
+    if dry is None:
+        c.ok('A7', 'Reviewed commit', None, 'build', 'no build.py --dry-run output')
+    else:
+        same = commit is None or plan.get('repo_commit') == commit
+        c.ok('A7', 'Reviewed commit', same and plan.get('repo_dirty') is False, 'build',
+             f"checkout {str(plan.get('repo_commit'))[:12]} of this workflow run, dirty {plan.get('repo_dirty')}")
+    c.ok('A8', 'Disk layout', pre_ok('uefi', 'root-ext4-partition', 'one-ext-partition', 'fat-only-efi-partition',
+                                     'no-other-partitions', 'no-swap-partition'), 'build',
+         'preflight layout checks (the cloud image /boot partition was merged into the root first)')
+    boot1 = res.load('device/boot1/device.json') or {}
+    boot2 = res.load('device/boot2/device.json') or {}
+    neg = boot1.get('negative') or {}
+    a9 = neg.get('A9_build_refuses')
+    c.ok('A9', 'Preflight cannot be skipped (on the device)',
+         None if a9 is None else (a9['exit_code'] == 2 and a9['refused'] and a9['no_marker'] and a9['no_sudo_rule']),
+         'device', json.dumps(a9) if a9 else 'not run')
+
+    # -- B. build ----------------------------------------------------------------------------------
+    scope = (res.load('build-checks.json') or {}).get('ci_scope_without_flag')
+    c.ok('VM-CI-SCOPE', 'build.py refuses --ci-scope without --ci-throwaway-vm (in the build VM)',
+         None if scope is None else (scope.get('exit_code') == 2 and scope.get('refused')), 'build', json.dumps(scope))
+    c.ok('B1', 'Dry run', None if dry is None else bool((dry.get('preflight') or {}).get('passed')), 'build',
+         'build.py --dry-run (CI scope stage1): plan printed, preflight passed')
+    record = res.load('build-record.json')
+    if record is None:
+        c.ok('B2', 'Build finished', None, 'build', 'no build record')
+        c.ok('B4', 'Build record', None, 'build', 'no build record')
+    else:
+        states = record.get('steps', {})
+        bad = {k: v for k, v in states.items() if v not in ('done', 'outside-ci-scope')}
+        outside = sorted(k for k, v in states.items() if v == 'outside-ci-scope')
+        c.ok('B2', 'Build finished', not bad, 'build',
+             (f'every in-scope step done; outside the CI scope: {", ".join(outside)}' if not bad else f'not done: {bad}'))
+        eligible = record.get('release_eligible')
+        c.add('B4', 'Build record', 'pass' if eligible is False and record.get('ci_scope') else
+              ('pass' if eligible else 'fail'), 'build',
+              f"release_eligible {eligible}; lab build: CI scope {record.get('ci_scope')} is never release eligible")
+    c.not_covered('B3', 'Release verification', 'release-verify needs every application; outside the stage 1 scope')
+    vmc = res.load('build-checks-vm.json')
+    if vmc is None:
+        for ident, title in (('B5', 'All containers healthy'), ('B6', 'First-boot tools installed, not enabled'),
+                             ('B7', 'Logs private'), ('B8', 'Canary planted'), ('B9', 'popularity-contest purged'),
+                             ('C1', 'Desktop logged out'), ('F11', 'First boot refuses the build machine')):
+            c.ok(ident, title, None, 'build', 'no checks from the build VM')
+    else:
+        rows = vmc.get('B5_containers') or []
+        healthy = bool(rows) and all(r[1].startswith('Up') and not re.search(r'unhealthy|starting', r[1]) for r in rows)
+        c.ok('B5', 'All containers healthy', healthy, 'build', '; '.join(' '.join(r) for r in rows) or 'no containers')
+        c.ok('B6', 'First-boot tools installed, not enabled',
+             vmc.get('B6_first_boot_enabled') == 'disabled' and vmc.get('B6_image_json'), 'build',
+             f"woow-first-boot.service {vmc.get('B6_first_boot_enabled')}, image.json {vmc.get('B6_image_json')}")
+        c.ok('B7', 'Logs private', vmc.get('B7_logs_private'), 'build', json.dumps(vmc.get('B7_logs')))
+        canary = vmc.get('B8_canary') or {}
+        locations = canary.get('locations') or []
+        c.ok('B8', 'Canary planted', canary.get('recorded') and len(locations) == 5, 'build',
+             f'recorded {canary.get("recorded")}, {len(locations)} locations')
+        popcon = vmc.get('B9_popularity_contest') or ''
+        c.ok('B9', 'popularity-contest purged', vmc.get('B9_step_done') and 'install ok installed' not in popcon, 'build',
+             f'step done {vmc.get("B9_step_done")}; dpkg: {popcon}')
+        c.ok('C1', 'Desktop logged out', not vmc.get('C1_desktop_session_of_service_account'), 'build',
+             f"sessions before sealing: {vmc.get('C1_sessions')}")
+        f11 = vmc.get('F11_first_boot_on_build_machine') or {}
+        c.ok('F11', 'First boot refuses the build machine', f11.get('exit_code') == 1 and f11.get('refused') and
+             f11.get('unchanged'), 'build', f11.get('message', ''))
+
+    # -- C. seal -----------------------------------------------------------------------------------
+    code, sdry, _ = res.wrapped('seal-dry-run.json')
+    c.ok('C2', 'Seal dry run', None if code is None else code == 0 and bool(sdry), 'seal',
+         f"seal.py --dry-run exit {code}; {len((sdry or {}).get('actions', {}))} action groups")
+    code, seal, _ = res.wrapped('seal.json')
+    if seal is None:
+        c.ok('C3', 'Seal ran', None, 'seal', f'no seal report (exit {code})')
+        c.ok('C5', 'Seal is the last step over SSH', None, 'seal', 'no seal report')
+    else:
+        warnings = seal.get('warnings') or []
+        c.add('C3', 'Seal ran', 'pass' if seal.get('mode') == 'build-machine' and not warnings else
+              ('partial' if seal.get('mode') == 'build-machine' else 'fail'), 'seal',
+              f"mode {seal.get('mode')}, warnings {warnings}; the VM powered off")
+        ssh_line = json.dumps(seal.get('ssh'))
+        c.ok('C5', 'Seal is the last step over SSH', 'masked' in ssh_line, 'seal', ssh_line)
+    c4 = neg.get('C4_seal_refuses')
+    c.ok('C4', 'Seal refuses elsewhere (on the device)',
+         None if c4 is None else (c4['exit_code'] == 2 and c4['refused'] and c4['unchanged']), 'device',
+         c4.get('message', '') if c4 else 'not run')
+
+    tree = res.load('sealed-tree.json')
+    if tree is None:
+        c.ok('VM-ACCESS-SEALED', 'Build access gone after seal (sealed tree)', None, 'capture', 'no sealed-tree output')
+    else:
+        user = (tree.get('shadow') or {}).get('woow') or {}
+        hashed = [n for n, s in (tree.get('shadow') or {}).items() if s.get('has_hash')]
+        problems = []
+        if tree.get('throwaway_key_in_ssh_dirs'):
+            problems.append('throwaway key still authorized')
+        if any(k['key_blob_sha256'] for k in tree.get('ssh_dir_files', [])):
+            problems.append('public keys left in .ssh: ' + ', '.join(k['path'] for k in tree['ssh_dir_files']))
+        if hashed:
+            problems.append('password hashes: ' + ', '.join(hashed))
+        if 'woow-image-build' in tree.get('sudoers_d', []) or tree.get('sudoers_nopasswd_files'):
+            problems.append('sudo rule left: ' + ', '.join(tree.get('sudoers_nopasswd_files') or ['woow-image-build']))
+        others = [a['name'] for a in tree.get('accounts', []) if a['name'] != 'woow']
+        if others:
+            problems.append('other accounts: ' + ', '.join(others))
+        cloud = tree.get('cloud_init') or {}
+        if not cloud.get('disabled_file') or cloud.get('var_lib_cloud_entries'):
+            problems.append(f'cloud-init not off: {cloud}')
+        if tree.get('build_marker'):
+            problems.append('build marker left')
+        c.ok('VM-ACCESS-SEALED', 'Build access gone after seal (sealed tree)', not problems, 'capture',
+             ('; '.join(problems) if problems else
+              f"no authorized key, service account {'locked without a hash' if not user.get('has_hash') else 'HASHED'}, "
+              f"no NOPASSWD rule, only the service account, cloud-init off; sudoers.d: {tree.get('sudoers_d')}"))
+        elsewhere = tree.get('throwaway_key_elsewhere') or []
+        c.add('VM-ACCESS-COPIES', 'No copy of the throwaway public key elsewhere in the sealed tree',
+              'pass' if not elsewhere else 'fail', 'capture',
+              'none found' if not elsewhere else 'found in: ' + ', '.join(elsewhere[:10]))
+
+    # -- D. static verification and capture -------------------------------------------------------------
+    code, static, _ = res.wrapped('verify-static.json')
+    verify_report_rows(c, 'D1', 'Static verification', 'capture', code, static, 'static')
+    code, _, err = res.wrapped('negative-d2.json')
+    c.ok('D2', 'Capture refuses a mounted disk', refused(code, err, 'in use'), 'capture', err.strip()[-300:])
+    code, cdry, err = res.wrapped('capture-dry-run.json')
+    layout = json.dumps((cdry or {}).get('layout'))
+    c.ok('D3', 'Capture plan', None if code is None else code == 0 and 'raw' in layout, 'capture',
+         f'exit {code}; layout {layout[:400]}')
+    code, _, err = res.wrapped('capture.json')
+    c.ok('D3b', 'Capture', None if code is None else (code == 0 and manifest.get('canary_checked') is True and
+                                                        manifest.get('canary_found') is False and
+                                                        manifest.get('seal_state') == 'sealed' and
+                                                        manifest.get('started_since_seal_checked') is True), 'capture',
+         f"exit {code}; canary_checked {manifest.get('canary_checked')}, canary_found {manifest.get('canary_found')}, "
+         f"seal_state {manifest.get('seal_state')}, compressed {manifest.get('compressed_bytes')} bytes, "
+         f"raw {manifest.get('raw_bytes')} bytes")
+    code, ver, _ = res.wrapped('capture-verify.json')
+    c.ok('D4', 'Image verification', None if code is None else code == 0 and bool(ver and ver.get('passed')), 'capture',
+         f"exit {code}; problems {(ver or {}).get('problems')}; seal_state {(ver or {}).get('seal_state')}")
+    hits = harness.get('independent_canary_hits')
+    c.ok('D4b', 'Independent canary search', None if hits is None else int(hits) == 0, 'capture',
+         f'zstd -dc | grep -c -a -F <canary>: {hits}')
+    c.ok('D5', 'Internal-only marking', None if not manifest else manifest.get('internal_only') is True, 'capture',
+         f"internal_only {manifest.get('internal_only')}; the workflow uploads no disk image")
+    snapd = checks_by_name(static).get('snapd-device-identity')
+    if snapd is None:
+        c.ok('D6', 'snapd device identity (open blocker for an external release)', None, 'capture',
+             'no snapd-device-identity check in the D1 output')
+    else:
+        c.add('D6', 'snapd device identity (open blocker for an external release)',
+              'pass' if snapd['status'] in ('pass', 'warn') else 'fail', 'capture',
+              f"{snapd['status']}: {snapd.get('detail', '')} (internal image: warn accepted)")
+    if static is None:
+        c.ok('D7', 'SSH masked in the image', None, 'capture', 'no D1 output')
+        c.ok('D8', 'popularity-contest not in the image', None, 'capture', 'no D1 output')
+    else:
+        names = ('ssh-masked', 'ssh-package-kept', 'ssh-host-keys-absent')
+        units = (tree or {}).get('ssh_units')
+        c.ok('D7', 'SSH masked in the image', all(status_of(static, n) == 'pass' for n in names), 'capture',
+             ', '.join(f'{n} {status_of(static, n)}' for n in names) + f'; unit links {units}')
+        c.ok('D8', 'popularity-contest not in the image', status_of(static, 'package-absent:popularity-contest') == 'pass',
+             'capture', f"package-absent:popularity-contest {status_of(static, 'package-absent:popularity-contest')}")
+
+    # -- E. flash ------------------------------------------------------------------------------------------
+    e1 = res.load('negative-e1.json') or {}
+    written = e1.get('nothing_written') or {}
+    c.ok('E1', 'Flash needs the confirmation', None if not e1 else (refused(e1.get('exit_code'), e1.get('stderr_tail') or '')
+                                                                     and written.get('allocated_blocks') == 0
+                                                                     and written.get('first_64_mib_zero')), 'device',
+         f"{(e1.get('stderr_tail') or '').strip()[-200:]}; target {written}")
+    code, flash, _ = res.wrapped('flash.json')
+    c.ok('E2', 'Flash', None if code is None else code == 0 and bool(flash and flash.get('raw_sha256_matches')
+                                                                       and flash.get('readback_checked')), 'device',
+         f"exit {code}; {json.dumps(flash)}; {harness.get('flash_seconds')} s")
+    facts1 = boot1.get('facts') or {}
+    fb1 = boot1.get('first_boot') or {}
+    records = fb1.get('system_step_records') or {}
+    grow = records.get('grow-root') or {}
+    disk = boot1.get('disk') or {}
+    sg = disk.get('sgdisk_verify') or {}
+    dyn1 = (res.load('device/boot1/verify-dynamic.json') or {}).get('output')
+    if not boot1:
+        c.ok('E3', 'Larger target disk', None, 'device', 'no boot 1 report')
+    else:
+        c.ok('E3', 'Larger target disk', status_of(dyn1, 'root-fills-disk') == 'pass' and sg.get('problems_found') is False
+             and grow.get('grown') is True and not grow.get('problems'), 'device',
+             f"device disk {harness.get('device_disk_bytes')} bytes, image {harness.get('image_raw_bytes')} bytes; "
+             f"root-fills-disk {status_of(dyn1, 'root-fills-disk')}; sgdisk -v problems {sg.get('problems_found')}; "
+             f"grow-root grown {grow.get('grown')}, problems {grow.get('problems')}")
+
+    # -- F. first boot ---------------------------------------------------------------------------------------
+    status = fb1.get('status') or {}
+    units1 = boot1.get('units') or {}
+    if not boot1:
+        for ident, title in (('F1', 'Boots'), ('F2', 'First boot finished'), ('F3', 'No temporary sudo left'),
+                             ('F4', 'Initial password and forced change'), ('F6', 'Hand-over file private'),
+                             ('F7', 'Dynamic verification'), ('F8', 'No image pulled'), ('F10', 'Disk growth record'),
+                             ('F13', 'The seal record says the disk has started'), ('F15', 'No SSH on the delivered device'),
+                             ('G1', 'machine-id'), ('G2', 'SSH host keys'), ('G3', 'Hostname'), ('G5', 'Service secrets'),
+                             ('G7', 'Agent logins'), ('G8', 'Tunnels'), ('G9', 'Owner data and history'),
+                             ('G10', 'Build address'), ('G11', 'Network profiles'), ('G12', 'Passwords'), ('G13', 'Swap'),
+                             ('H1', 'Cockpit'), ('H16', 'Cockpit PWA'), ('H18', 'Native Pi Web and gateway'),
+                             ('VM-PREVIEW', 'Pi Web preview keys differ from the build'),
+                             ('VM-CANARY-DEVICE', 'Canary absent on the device'),
+                             ('VM-ACCESS-DEVICE', 'The throwaway build key cannot reach the device')):
+            c.ok(ident, title, None, 'device', 'no boot 1 report (see the offline journal in the device step)')
+    else:
+        c.ok('F1', 'Boots', status.get('first_boot_done') is True and units1.get('gdm.service') == 'active', 'device',
+             f"first boot done after about {boot1.get('seconds_until_settled')} s of the check unit's wait; "
+             f"gdm {units1.get('gdm.service')}; boot took {harness.get('boot1_seconds')} s in all")
+        c.ok('F2', 'First boot finished', status.get('first_boot_done') is True and status.get('user_done') is True,
+             'device', json.dumps(status))
+        leftovers = [n for n in ('woow-first-boot', 'woow-image-build', '.woow-first-boot.partial', '.woow-image-build.partial')
+                     if n in (facts1.get('sudoers_d') or [])]
+        c.ok('F3', 'No temporary sudo left', not leftovers and not facts1.get('sudoers_nopasswd_files'), 'device',
+             f"sudoers.d {facts1.get('sudoers_d')}")
+        hand = boot1.get('handover') or {}
+        screen = boot1.get('login_screen') or {}
+        account_ok = (hand.get('must_change_at_first_login') is True and hand.get('shadow_last_change') == '0'
+                      and hand.get('initial_password_matches_shadow') is True and screen.get('banner_enabled') is True)
+        c.add('F4', 'Initial password and forced change', 'partial' if account_ok else 'fail', 'device',
+              f"option A: initial password in the hand-over file matches the account {hand.get('initial_password_matches_shadow')}, "
+              f"password change forced (last change {hand.get('shadow_last_change')}), login screen banner "
+              f"{screen.get('banner_enabled')} (compiled into the GDM database {screen.get('compiled_database')}); "
+              'the login screen itself and a real login were not looked at (no screen in CI)')
+        c.ok('F6', 'Hand-over file private', hand.get('mode') == '0o600' and hand.get('owner') == 'root', 'device',
+             f"mode {hand.get('mode')}, owner {hand.get('owner')}, folder {hand.get('dir_mode')}")
+        verify_report_rows(c, 'F7', 'Dynamic verification', 'device',
+                           (res.load('device/boot1/verify-dynamic.json') or {}).get('exit_code'), dyn1, 'dynamic')
+        c.ok('F8', 'No image pulled', status_of(dyn1, 'no-image-pulled') == 'pass', 'device',
+             f"no-image-pulled {status_of(dyn1, 'no-image-pulled')}")
+        c.ok('F10', 'Disk growth record', grow.get('grown') is True and grow.get('problems') == [], 'device',
+             f"grown {grow.get('grown')}, unused before {grow.get('unused_mib_before')} MiB, problems {grow.get('problems')}")
+        c.ok('F13', 'The seal record says the disk has started', status.get('seal_state') == 'booted' and
+             status_of(dyn1, 'seal-state-booted') == 'pass', 'device', f"seal_state {status.get('seal_state')}")
+        probes = probe_summary(res.folder / 'ssh-probes-boot1.tsv')
+        ssh_units = facts1.get('ssh_units') or {}
+        f15 = (all(v == 'masked' for v in ssh_units.values()) and len(ssh_units) == 2
+               and 22 not in (facts1.get('tcp_listen_ports') or []) and not facts1.get('ssh_host_key_files'))
+        c.ok('F15', 'No SSH on the delivered device', f15 and status_of(dyn1, 'ssh-masked') == 'pass'
+             and status_of(dyn1, 'no-ssh-listener') == 'pass', 'device',
+             f"units {ssh_units}; listening ports {facts1.get('tcp_listen_ports')}; host key files "
+             f"{facts1.get('ssh_host_key_files')}")
+        c.ok('VM-ACCESS-DEVICE', 'The throwaway build key cannot reach the device',
+             None if probes is None else probes['attempts'] > 0 and probes['succeeded'] == 0, 'device',
+             json.dumps(probes))
+
+        build = res.load('build-facts.json') or {}
+        mid = facts1.get('machine_id_sha256')
+        c.ok('G1', 'machine-id', bool(mid) and mid != build.get('machine_id_sha256') and
+             status_of(dyn1, 'machine-id-new') == 'pass', 'device', 'hashes differ from the build VM (values never printed)')
+        same_keys = set(facts1.get('ssh_host_keys_sha256') or []) & set(build.get('ssh_host_keys_sha256') or [])
+        c.ok('G2', 'SSH host keys', not same_keys and not facts1.get('ssh_host_key_files'), 'device',
+             f"device host key files {facts1.get('ssh_host_key_files')}; shared with the build VM {len(same_keys)}")
+        host = facts1.get('hostname') or ''
+        c.ok('G3', 'Hostname', bool(re.fullmatch(r'woow-[a-z0-9]{6}', host)) and host != build.get('hostname'), 'device',
+             f'{host} (build VM: {build.get("hostname")})')
+        dev_secrets = facts1.get('secret_files_sha256') or {}
+        same = sorted(k for k, v in dev_secrets.items() if (build.get('secret_files_sha256') or {}).get(k) == v)
+        c.add('G5', 'Service secrets', ('partial' if dev_secrets and not same else 'fail') if dev_secrets else 'fail',
+              'device', f'{len(dev_secrets)} secret files, same as the build: {same or "none"}; Podman secrets '
+              f"{facts1.get('podman_secret_names')} (stage 1 has no application secrets)")
+        c.ok('G7', 'Agent logins', not facts1.get('agent_logins_present'), 'device', f"present: {facts1.get('agent_logins_present')}")
+        c.ok('G8', 'Tunnels', not facts1.get('tunnel_dirs_non_empty'), 'device', f"non-empty: {facts1.get('tunnel_dirs_non_empty')}")
+        c.ok('G9', 'Owner data and history', not facts1.get('user_folders_non_empty') and not facts1.get('bash_history_bytes'),
+             'device', f"non-empty folders {facts1.get('user_folders_non_empty')}, history {facts1.get('bash_history_bytes')} bytes")
+        c.ok('G10', 'Build address', status_of(dyn1, 'no-build-address') == 'pass', 'device',
+             f"no-build-address {status_of(dyn1, 'no-build-address')}")
+        c.ok('G11', 'Network profiles', facts1.get('netplan') == ['01-network-manager-all.yaml'] and
+             (tree or {}).get('nm_system_connections') == 0, 'device',
+             f"netplan {facts1.get('netplan')}; image kept {(tree or {}).get('nm_system_connections')} NetworkManager "
+             f"profiles; device connections {facts1.get('nm_connections')}")
+        c.ok('G12', 'Passwords', status_of(static, 'no-password-hashes') == 'pass' and
+             (facts1.get('passwd_status') or [None])[0] == 'P', 'device',
+             f"image no-password-hashes {status_of(static, 'no-password-hashes')}; device passwd -S {facts1.get('passwd_status')}")
+        c.ok('G13', 'Swap', bool(facts1.get('swap')) and status_of(static, 'swap-cleared') == 'pass', 'device',
+             f"device swap {facts1.get('swap')}; image swap-cleared {status_of(static, 'swap-cleared')}")
+        http1 = boot1.get('http') or {}
+        c.add('H1', 'Cockpit (platform)', 'partial' if http1.get('cockpit') == 200 else 'fail', 'device',
+              f"http://127.0.0.1:9090/ping -> {http1.get('cockpit')}; logging in and the application list need a browser")
+        c.add('H16', 'Cockpit PWA', 'partial' if http1.get('cockpit-pwa') == 200 else 'fail', 'device',
+              f"woow-cockpit-pwa -> {http1.get('cockpit-pwa')}; the apporo PWA and apporo-cockpit-tunnel are not in stage 1")
+        lock_pi = None
+        try:
+            lock_pi = json.loads((Path(__file__).resolve().parents[2] / 'releases' / str(release) / 'lock.json')
+                                 .read_text()).get('native_pi_version')
+        except (OSError, ValueError):
+            pass
+        gates_off = all((boot1.get('units') or {}).get(u) in ('inactive', None, '') for u in
+                        ('woowtech-piweb-gateway-vpn.service', 'woowtech-piweb-gateway-public.service'))
+        pi_ok = http1.get('pi-web') == 200 and facts1.get('pi_version') == lock_pi and gates_off
+        c.add('H18', 'Native Pi Web and gateway', 'partial' if pi_ok else 'fail', 'device',
+              f"Pi Web -> {http1.get('pi-web')}, LAN gateway :19094 -> {http1.get('piweb-lan-gateway')}, pi "
+              f"{facts1.get('pi_version')} (lock {lock_pi}), VPN and public gateways off {gates_off}; logging in needs a browser")
+        build_preview = build.get('piweb_preview') or {}
+        device_preview = facts1.get('piweb_preview') or {}
+        shared = sorted(f for f, v in device_preview.items() if v.get('previewModeId_sha256') and
+                        v.get('previewModeId_sha256') == (build_preview.get(f) or {}).get('previewModeId_sha256'))
+        if not device_preview:
+            c.ok('VM-PREVIEW', 'Pi Web preview keys differ from the build', None, 'device', 'no preview key files found')
+        elif shared:
+            gap = c.gaps.get('piweb-preview-key-rotation')
+            c.add('VM-PREVIEW', 'Pi Web preview keys differ from the build', 'fail', 'device',
+                  f'same previewModeId hash as the build VM in: {", ".join(shared)}', known_gap=gap)
+        else:
+            c.ok('VM-PREVIEW', 'Pi Web preview keys differ from the build', True, 'device',
+                 f'{len(device_preview)} files, no previewModeId hash shared with the build VM')
+        canary = boot1.get('canary') or {}
+        c.ok('VM-CANARY-DEVICE', 'Canary absent on the device', canary.get('searched') and not canary.get('files_with_canary'),
+             'device', f"{canary.get('files_searched')} files searched, found in {canary.get('files_with_canary')}")
+    gates = (boot1.get('gates') or {}).get('gates') or []
+    tested = [g for g in gates if 'with_marker' in g]
+    if not gates:
+        c.ok('F12', 'An account service starts once its account is set up', None, 'device', 'no gate data')
+    elif tested:
+        good = all(g['without_marker']['active'] != 'active' and g['with_marker']['active'] in ('active', 'activating')
+                   for g in tested)
+        c.ok('F12', 'An account service starts once its account is set up', good, 'device', json.dumps(tested)[:500])
+    else:
+        dropins = all('10-woow-account-gate.conf' in g['dropins'] and g['gate_condition_names_marker'] for g in gates)
+        c.add('F12', 'An account service starts once its account is set up', 'not-covered' if dropins else 'fail', 'device',
+              f"none of the {len(gates)} account-gated units is installed in stage 1 ({', '.join(g['unit'] for g in gates)}); "
+              f"their gate drop-ins name the .ready marker: {dropins}")
+    code, _, err = res.wrapped('negative-f14-dry.json')
+    code2, _, err2 = res.wrapped('negative-f14-real.json')
+    f14 = res.load('negative-f14-real.json') or {}
+    c.ok('F14', 'A started disk is never captured', None if code is None or code2 is None else
+         bool(refused(code, err) and refused(code2, err2) and f14.get('output_written') is False), 'device',
+         f'dry run: {err.strip()[-200:]}; real: {err2.strip()[-200:]}')
+    c.not_covered('F5', 'Banner removed after change', 'needs a person to change the password at the login screen')
+    c.not_covered('F9', 'Offline first boot (optional)', 'not run')
+    c.not_covered('F16', 'SSH can be turned on for one device (optional)', 'not run')
+    c.not_covered('G4', 'RustDesk', 'RustDesk is a pending-new-lock component; not in release ' + str(release))
+    c.not_covered('G6', 'Tailscale', 'Tailscale is a pending-new-lock component; not in release ' + str(release))
+    for ident, title in (('H2', 'Home Assistant'), ('H3', 'EMQX'), ('H4', 'n8n'), ('H5', 'LiteLLM'), ('H6', 'Hermes'),
+                         ('H7', 'Open Design'), ('H8', 'Omnigent'), ('H9', 'Nextcloud'), ('H10', 'Odoo'), ('H11', 'Headscale'),
+                         ('H12', 'Cloudflare tunnel web GUI'), ('H13', 'code-server'), ('H14', 'MCP management'),
+                         ('H15', 'MCP edge'), ('H17', 'woowtechbot (internal only)'), ('H19', 'Backup'),
+                         ('H20', 'Health-check watchdog'), ('H21', 'RustDesk'), ('H22', 'Tailscale')):
+        reason = ('internal-only image; never built or pulled in public CI' if ident == 'H17' else
+                  'stage 1 has no application containers or components (stage 2 adds the public-image packages)')
+        c.not_covered(ident, title, reason)
+
+    # -- I. reboot --------------------------------------------------------------------------------------------
+    if not boot2:
+        for ident, title in (('I1', 'Services return'), ('I2', 'First boot does not run again'),
+                             ('I3', 'Verification still passes')):
+            c.ok(ident, title, None, 'device', 'no boot 2 report')
+    else:
+        http2 = boot2.get('http') or {}
+        users2 = boot2.get('user_units') or {}
+        c.ok('I1', 'Services return', http2.get('cockpit') == 200 and http2.get('pi-web') == 200 and
+             http2.get('cockpit-pwa') == 200, 'device', f'http {http2}; user units {users2}')
+        fb2 = boot2.get('first_boot') or {}
+        unit2 = fb2.get('woow-first-boot.service') or {}
+        identity2 = fb2.get('woow-first-boot-identity.service') or {}
+        hand1 = (boot1.get('handover') or {}).get('sha256')
+        hand2 = (boot2.get('handover') or {}).get('sha256')
+        not_again = (unit2.get('ActiveState') != 'activating' and unit2.get('UnitFileState') in ('disabled', '')
+                     and identity2.get('UnitFileState') in ('disabled', '') and hand1 and hand1 == hand2)
+        c.ok('I2', 'First boot does not run again', bool(not_again), 'device',
+             f"woow-first-boot.service {unit2}; identity {identity2}; hand-over unchanged {hand1 == hand2}")
+        dyn2 = (res.load('device/boot2/verify-dynamic.json') or {})
+        verify_report_rows(c, 'I3', 'Verification still passes', 'device', dyn2.get('exit_code'), dyn2.get('output'), 'dynamic')
+
+    for ident, title, reason in (('J1', 'Previous image kept', 'one image per run; D4 verifies this one'),
+                                 ('J2', 'Re-flash', 'not run'), ('J3', 'Customer data warning', 'document review, not a run')):
+        c.not_covered(ident, title, reason)
+    unchanged = harness.get('image_unchanged')
+    c.ok('VM-IMAGE-UNCHANGED', 'The captured image is unchanged at the end', unchanged, 'device',
+         f"sha256 after capture {harness.get('image_sha256_after_capture')}, at the end {harness.get('image_sha256_at_end')}")
+    return c
+
+
+def probe_summary(path):
+    try:
+        lines = [line.split('\t') for line in Path(path).read_text().splitlines() if line]
+    except OSError:
+        return None
+    kinds = {}
+    for line in lines:
+        message = line[2] if len(line) > 2 else ''
+        kind = re.sub(r'\d+', 'N', message)[:80]
+        kinds[kind] = kinds.get(kind, 0) + 1
+    return {'attempts': len(lines), 'succeeded': sum(1 for line in lines if len(line) > 1 and line[1] == '0'),
+            'outcomes': kinds}
+
+
+def markdown(checklist, run_url=None):
+    lines = [f'## Golden image VM end-to-end: release {checklist.release}, stage {checklist.stage}', '']
+    if run_url:
+        lines += [f'Run: {run_url}', '']
+    counts = {}
+    for row in checklist.rows:
+        counts[row['result']] = counts.get(row['result'], 0) + 1
+    lines += ['Results: ' + ', '.join(f'{k} {v}' for k, v in sorted(counts.items())), '',
+              '| ID | Check | Result | Log step | Detail |', '| --- | --- | --- | --- | --- |']
+    for row in checklist.rows:
+        result = row['result'].upper() + (' (known lock gap)' if row.get('known_lock_gap') else '')
+        detail = str(row['detail']).replace('|', '/').replace('\n', ' ')
+        lines.append(f"| {row['id']} | {row['title']} | {result} | {row['evidence_step']} | {detail[:600]} |")
+    gaps = [r for r in checklist.rows if r.get('known_lock_gap')]
+    if gaps:
+        lines += ['', 'Known lock gaps (failures, reported as failures):']
+        lines += [f"- {r['id']}: {r['known_lock_gap']}" for r in gaps]
+    return '\n'.join(lines) + '\n'
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('results', type=Path)
+    parser.add_argument('--commit', default=os.environ.get('GITHUB_SHA'))
+    parser.add_argument('--stage', type=int, default=1)
+    parser.add_argument('--run-url')
+    args = parser.parse_args(argv)
+    checklist = evaluate(args.results, args.commit, args.stage)
+    data = {'release': checklist.release, 'stage': checklist.stage, 'run_url': args.run_url, 'rows': checklist.rows,
+            'failing': [r['id'] for r in checklist.failing()],
+            'known_lock_gaps': {r['id']: r['known_lock_gap'] for r in checklist.rows if r.get('known_lock_gap')}}
+    (args.results / 'checklist.json').write_text(json.dumps(data, indent=2) + '\n')
+    text = markdown(checklist, args.run_url)
+    (args.results / 'checklist.md').write_text(text)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary, 'a') as stream:
+            stream.write(text)
+    print(text)
+    if data['failing']:
+        print('failing or not run: ' + ', '.join(data['failing']), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
