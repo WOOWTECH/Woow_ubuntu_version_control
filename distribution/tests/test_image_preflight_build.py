@@ -26,7 +26,8 @@ FRESH = {'os': {'ID': 'ubuntu', 'VERSION_ID': '24.04'}, 'machine': 'x86_64', 'ui
          'desktop_packages': ['ubuntu-desktop-minimal'], 'markers': [], 'containers': 0, 'images': 0,
          'occupied_ports': [], 'build_marker_matches': False, 'in_sudo_group': True, 'uefi': True,
          'root_fs': {'fstype': 'ext4', 'plain_partition': True}, 'swap_partitions': [],
-         'root_disk_ext_partitions': ['/dev/nvme0n1p2']}
+         'root_disk_ext_partitions': ['/dev/nvme0n1p2'],
+         'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'}]}
 USED = dict(FRESH, free_bytes=16 * 1024 ** 3, markers=['existing Quadlet directory with units'], containers=55, images=60,
             occupied_ports=[9090, 8123])
 MOUNTINFO = '22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n25 22 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n'
@@ -34,13 +35,21 @@ SWAPS = 'Filename Type Size Used Priority\n/swap.img file 4194300 0 -2\n'
 
 
 def lsblk(*parts, disk='/dev/nvme0n1'):
-    """'lsblk --json --list --paths --output NAME,TYPE,FSTYPE,PKNAME' output: (name, type, fstype, pkname)."""
-    devices = [{'name': disk, 'type': 'disk', 'fstype': None, 'pkname': None}]
-    devices += [{'name': name, 'type': kind, 'fstype': fstype, 'pkname': parent} for name, kind, fstype, parent in parts]
+    """'lsblk --json --list --paths --output NAME,TYPE,FSTYPE,PKNAME,PARTTYPE' output.
+
+    Each part is (name, type, fstype, pkname) or (name, type, fstype, pkname, parttype).
+    """
+    devices = [{'name': disk, 'type': 'disk', 'fstype': None, 'pkname': None, 'parttype': None}]
+    devices += [{'name': p[0], 'type': p[1], 'fstype': p[2], 'pkname': p[3], 'parttype': p[4] if len(p) > 4 else None}
+                for p in parts]
     return json.dumps({'blockdevices': devices})
 
 
-UBUNTU_DEFAULT = (('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1'), ('/dev/nvme0n1p2', 'part', 'ext4', '/dev/nvme0n1'))
+ESP = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+LINUX_FS = '0fc63daf-8483-4772-8e79-3d69d8477de4'
+BASIC_DATA = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+UBUNTU_DEFAULT = (('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1', ESP),
+                  ('/dev/nvme0n1p2', 'part', 'ext4', '/dev/nvme0n1', LINUX_FS))
 
 
 class PreflightTests(unittest.TestCase):
@@ -67,7 +76,13 @@ class PreflightTests(unittest.TestCase):
                              ({'swap_partitions': ['/dev/nvme0n1p3']}, 'no-swap-partition'),
                              ({'root_disk_ext_partitions': ['/dev/nvme0n1p2', '/dev/nvme0n1p3']}, 'one-ext-partition'),
                              ({'root_disk_ext_partitions': []}, 'one-ext-partition'),
-                             ({'root_disk_ext_partitions': None}, 'one-ext-partition')):
+                             ({'root_disk_ext_partitions': None}, 'one-ext-partition'),
+                             ({'root_disk_fat_partitions': None}, 'fat-only-efi-partition'),
+                             ({'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': BASIC_DATA}]},
+                              'fat-only-efi-partition'),
+                             ({'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': ESP},
+                                                            {'name': '/dev/nvme0n1p3', 'parttype': ESP}]},
+                              'fat-only-efi-partition')):
             report = preflight.evaluate(dict(FRESH, **change))
             self.assertFalse(report['passed'], change)
             self.assertEqual({c['name'] for c in report['checks'] if not c['ok']}, {name})
@@ -97,9 +112,50 @@ class PreflightTests(unittest.TestCase):
         for text, source in ((lsblk(*lvm), '/dev/mapper/vg-root'), (lsblk(*UBUNTU_DEFAULT), '/dev/sdz9'),
                              ('not json', '/dev/nvme0n1p2'), ('', '/dev/nvme0n1p2'), ('[]', '/dev/nvme0n1p2')):
             self.assertIsNone(preflight.root_disk_ext_partitions(text, source), (text, source))
-        detail = next(c['detail'] for c in preflight.evaluate(dict(FRESH, root_disk_ext_partitions=None))['checks']
-                      if c['name'] == 'one-ext-partition')
-        self.assertIn('lsblk could not list the root disk', detail)
+        report = preflight.evaluate(dict(FRESH, root_disk_ext_partitions=None))
+        check = next(c for c in report['checks'] if c['name'] == 'one-ext-partition')
+        self.assertIn('lsblk could not list the root disk', check['detail'])
+        self.assertIs(check['ok'], False)  # an unknown layout is refused, never treated as one partition
+        self.assertIs(report['passed'], False)
+        self.assertIn(check['detail'], report['reasons'])
+
+    def test_fat_only_as_the_one_efi_system_partition(self):
+        # capture.py copies FAT whole, deleted files included: only the EFI system partition may be FAT.
+        self.assertEqual(preflight.root_disk_fat_partitions(lsblk(*UBUNTU_DEFAULT), '/dev/nvme0n1p2'),
+                         [{'name': '/dev/nvme0n1p1', 'parttype': ESP}])
+        usb = (('/dev/sda', 'disk', None, None), ('/dev/sda1', 'part', 'vfat', '/dev/sda', BASIC_DATA))
+        self.assertEqual(len(preflight.root_disk_fat_partitions(lsblk(*UBUNTU_DEFAULT, *usb), '/dev/nvme0n1p2')), 1)
+        upper = (('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1', ESP.upper()), UBUNTU_DEFAULT[1])
+        found = preflight.root_disk_fat_partitions(lsblk(*upper), '/dev/nvme0n1p2')
+        self.assertTrue(preflight.evaluate(dict(FRESH, root_disk_fat_partitions=found))['passed'])
+        data = ('/dev/nvme0n1p3', 'part', 'vfat', '/dev/nvme0n1', BASIC_DATA)
+        cases = {'second FAT data partition': ((*UBUNTU_DEFAULT, data), '2 FAT partitions', '/dev/nvme0n1p3'),
+                 'FAT root-disk data partition only': ((UBUNTU_DEFAULT[1], data), '1 FAT partition', '/dev/nvme0n1p3'),
+                 'FAT without a partition type': (((*UBUNTU_DEFAULT[1:], ('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1'))),
+                                                  '1 FAT partition', '/dev/nvme0n1p1'),
+                 'two EFI system partitions': ((*UBUNTU_DEFAULT, ('/dev/nvme0n1p3', 'part', 'vfat', '/dev/nvme0n1', ESP)),
+                                               '2 FAT partitions', None)}
+        for case, (parts, count, not_esp) in cases.items():
+            found = preflight.root_disk_fat_partitions(lsblk(*parts), '/dev/nvme0n1p2')
+            report = preflight.evaluate(dict(FRESH, root_disk_fat_partitions=found))
+            check = next(c for c in report['checks'] if c['name'] == 'fat-only-efi-partition')
+            self.assertIs(check['ok'], False, case)
+            self.assertIs(report['passed'], False, case)
+            self.assertIn('only as one EFI system partition', check['detail'], case)
+            self.assertIn(count, check['detail'], case)
+            if not_esp:
+                self.assertIn('not an EFI system partition: ' + not_esp, check['detail'], case)
+            else:
+                self.assertNotIn('not an EFI system partition', check['detail'], case)
+        for text, source in ((lsblk(*UBUNTU_DEFAULT), '/dev/sdz9'), ('not json', '/dev/nvme0n1p2')):
+            self.assertIsNone(preflight.root_disk_fat_partitions(text, source))
+        report = preflight.evaluate(dict(FRESH, root_disk_fat_partitions=None))
+        check = next(c for c in report['checks'] if c['name'] == 'fat-only-efi-partition')
+        self.assertIs(check['ok'], False)
+        self.assertIs(report['passed'], False)
+        self.assertIn('lsblk could not list the root disk', check['detail'])
+        # no FAT partition on the root disk at all is not a FAT problem (the uefi check covers booting)
+        self.assertTrue(preflight.evaluate(dict(FRESH, root_disk_fat_partitions=[]))['passed'])
 
     def test_marked_build_machine_may_resume(self):
         report = preflight.evaluate(dict(FRESH, containers=52, images=39, markers=['x'], build_marker_matches=True))
@@ -128,6 +184,8 @@ class PreflightTests(unittest.TestCase):
                                      mountinfo=MOUNTINFO, swaps=SWAPS + '/dev/nvme0n1p3 partition 1000 0 -3\n')
             self.assertIn(preflight.LSBLK, calls)  # read-only listing of the block devices
             self.assertEqual(facts['root_disk_ext_partitions'], ['/dev/nvme0n1p2'])
+            self.assertEqual(facts['root_disk_fat_partitions'], [{'name': '/dev/nvme0n1p1', 'parttype': ESP}])
+            self.assertEqual(preflight.LSBLK[-1], 'NAME,TYPE,FSTYPE,PKNAME,PARTTYPE')
             self.assertEqual(facts['root_fs'], {'fstype': 'ext4', 'plain_partition': True})
             self.assertTrue(facts['uefi'])
             self.assertEqual(facts['swap_partitions'], ['/dev/nvme0n1p3'])
@@ -293,6 +351,23 @@ class BuildTests(unittest.TestCase):
             again.run()
         self.assertEqual(again.runner.calls, [])
         self.assertIn('[done] desktop-extras', out.getvalue())
+
+    def test_popularity_contest_is_purged_right_after_the_desktop_extras(self):
+        # Opt-in usage reporting with a per-machine host ID; the image does not carry it.
+        view = self.make().view()
+        order = [row['id'] for row in view['steps']]
+        self.assertEqual(order.index('purge-unneeded-packages'), order.index('desktop-extras') + 1)
+        row = next(r for r in view['steps'] if r['id'] == 'purge-unneeded-packages')
+        self.assertEqual(row['commands'], ['sudo apt-get purge -y popularity-contest'])
+        self.assertIsNone(row['blocked'])
+        builder = self.make(allow_pending=True, only=['purge-unneeded-packages'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            builder.run()
+        self.assertEqual(builder.runner.calls, [['sudo', 'apt-get', 'purge', '-y', 'popularity-contest']])
+        # the manifest makes verify.py static fail while any of it is on the sealed tree
+        manifest = json.loads((IMAGE / 'seal-manifest.json').read_text())
+        self.assertEqual([e['package'] for e in manifest['packages_not_in_image']], ['popularity-contest'])
+        self.assertNotIn('popcon-host-id', [b['id'] for b in manifest['open_release_blockers']])
 
     def test_changed_commands_invalidate_a_done_step(self):
         first = self.make(allow_pending=True, only=['release-apps'], address='198.51.100.9')

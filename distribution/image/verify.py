@@ -3,11 +3,13 @@
 
 static   a sealed tree before capture (the build disk mounted read-only from the
          live USB, or a fake tree in tests): no identities, logins, service
-         secrets, logs or history; images, unit files, gates and first-boot
+         secrets, logs or history; SSH masked (release setting, default no
+         SSH); no popularity-contest; images, unit files, gates and first-boot
          units present.
 dynamic  a flashed device after its first boot (run with sudo on the device):
-         new identities, services healthy, account services still off, no
-         image pulled, no build-machine address left.
+         new identities, SSH still masked with nothing listening on port 22,
+         services healthy, account services still off, no image pulled, no
+         build-machine address left.
 
 Reports carry check names, paths, counts and hashes only, never file contents.
 Exit 0 when nothing failed, 1 when a check failed, 2 when the check was refused.
@@ -32,6 +34,8 @@ _spec.loader.exec_module(lib)
 MANIFEST = lib.IMAGE_DIR / 'seal-manifest.json'
 PLAN = lib.IMAGE_DIR / 'first-boot-plan.json'
 FIRST_BOOT_UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service')
+# Files of the openssh-server package that must stay, so SSH can be turned on for one device later.
+SSH_PACKAGE_FILES = ('usr/sbin/sshd', 'usr/lib/systemd/system/ssh.socket')
 LOG_WARN_BYTES = 64 * 1024
 LOG_FAIL_BYTES = 1024 * 1024
 IPV4 = re.compile(rb'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])')
@@ -176,13 +180,52 @@ def blocker_findings(ctx, blocker):
                 continue
             if path.name == 'state.json':
                 hit = b'"serial"' in data or b'"key-id"' in data
-            elif path.name == 'popularity-contest.conf':
-                hit = re.search(rb'^\s*MY_HOSTID\s*=\s*"?[0-9A-Fa-f]{8,}', data, re.M) is not None
             else:
                 hit = bool(data.strip())
             if hit:
                 found.append(ctx.rel(path))
     return found
+
+
+def dpkg_status(root, package):
+    """The Status field of a package in the tree's dpkg database, or None when dpkg does not list it."""
+    path = lib.under(root, 'var/lib/dpkg/status')
+    if path.is_symlink() or not path.is_file():
+        return None
+    statuses = []
+    for stanza in path.read_text(errors='replace').split('\n\n'):
+        fields = dict(line.split(': ', 1) for line in stanza.splitlines()
+                      if ': ' in line and not line.startswith((' ', '\t')))
+        if fields.get('Package') == package and fields.get('Status'):
+            statuses.append(fields['Status'])
+    present = [s for s in statuses if s.split()[-1] != 'not-installed']
+    return (present or statuses or [None])[0]
+
+
+def package_traces(ctx, entry):
+    """What shows that a package that must not ship is on the tree, or left its configuration there (names only)."""
+    found = []
+    status = dpkg_status(ctx.root, entry['package'])
+    if status and status.split()[-1] != 'not-installed':
+        found.append(f'dpkg status "{status}"')
+    found += [ctx.rel(p) for pattern in entry.get('paths', []) for p in ctx.paths(pattern) if lib.exists(p)]
+    return found
+
+
+def listening_tcp_ports(root):
+    """TCP ports in LISTEN state from /proc/net/tcp and /proc/net/tcp6, or None when neither can be read."""
+    ports, readable = set(), False
+    for name in ('proc/net/tcp', 'proc/net/tcp6'):
+        try:
+            lines = lib.under(root, name).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        readable = True
+        for line in lines:
+            fields = line.split()
+            if len(fields) > 3 and fields[3] == '0A' and ':' in fields[1]:
+                ports.add(int(fields[1].rsplit(':', 1)[1], 16))
+    return ports if readable else None
 
 
 def start_traces(ctx):
@@ -223,6 +266,34 @@ def kept_program_trees(manifest):
     """
     return [pattern for entry in manifest.get('keep', []) if entry.get('secret_scan') == 'skip-program-files'
             for pattern in entry['paths']]
+
+
+def kept_program_dirs(ctx):
+    """The folders the key-format scan skips, by their names inside the tree.
+
+    A kept program path that is a symlink (node -> node-v22.12.0-linux-x64, the
+    usual layout of a versioned install) is followed inside the tree, the way the
+    device sees it. Its target is skipped only when it is a folder next to the
+    link that no remove entry names, holds or contains, so a link never hides
+    other data from the scan.
+    """
+    removed = [r for entry in ctx.manifest.get('remove', []) for pattern in entry.get('paths', [])
+               for p in ctx.paths(pattern) for r in [lib.resolve_in_root(ctx.root, p)] if r is not None]
+    found = set()
+    for pattern in kept_program_trees(ctx.manifest):
+        for path in ctx.paths(pattern):
+            if not path.is_symlink():
+                if path.is_dir():
+                    found.add(ctx.rel(path))
+                continue
+            target = lib.resolve_in_root(ctx.root, path)
+            parent = lib.resolve_in_root(ctx.root, path.parent)
+            if target is None or parent is None or target.parent != parent or not target.is_dir():
+                continue
+            if any(r == target or target in r.parents or r in target.parents for r in removed):
+                continue
+            found.add(ctx.rel(target))
+    return sorted(found)
 
 
 def contains(path, needle):
@@ -267,6 +338,17 @@ def static_checks(ctx):
         report.ok('machine-id-empty', machine_id.stat().st_size == 0, 'must be an empty file so every device creates its own')
     keys = sorted(p.name for p in lib.under(ctx.root, 'etc/ssh').glob('ssh_host_*')) if lib.under(ctx.root, 'etc/ssh').is_dir() else []
     report.ok('ssh-host-keys-absent', not keys, f'{len(keys)} host key files')
+    if lib.ssh_setting(ctx.plan, seal) == 'off':
+        unmasked = [unit for unit in lib.SSH_UNITS if not lib.ssh_masked(ctx.root, unit)]
+        report.ok('ssh-masked', not unmasked, ('not masked: ' + ', '.join(unmasked)) if unmasked else
+                  'ssh.service and ssh.socket link to /dev/null: delivered devices have no SSH (release setting)')
+        missing = ['/' + rel for rel in SSH_PACKAGE_FILES if not lib.exists(lib.under(ctx.root, rel))]
+        report.ok('ssh-package-kept', not missing,
+                  ('missing ' + ', '.join(missing) + ': turning SSH on for one device later needs openssh-server')
+                  if missing else 'openssh-server stays installed, so SSH can be turned on for one device later',
+                  warn_only=True)
+    else:
+        report.add('ssh-masked', 'warn', "release setting ssh 'on': this image keeps SSH, every device listens on port 22")
     traces = start_traces(ctx)
     report.ok('not-booted', not traces, ('started since sealing: ' + ', '.join(traces)) if traces else
               'no trace of a start since sealing (the same list capture.py refuses)')
@@ -369,8 +451,7 @@ def static_checks(ctx):
     # Folders skipped only while walking 'paths' (never for canary_extra_paths).
     walk_excluded = excluded | {ctx.rel(p) for pattern in scan.get('exclude_under_paths', []) for p in ctx.paths(pattern)}
     # Kept program trees are skipped by the key-format scan only; the canary search below still reads them.
-    programs = sorted({ctx.rel(p) for pattern in kept_program_trees(ctx.manifest) for p in ctx.paths(pattern)
-                       if p.is_dir() and not p.is_symlink()})
+    programs = kept_program_dirs(ctx)
     hits, searched = [], 0
     for pattern in scan['paths']:
         for base in ctx.paths(pattern):
@@ -411,12 +492,19 @@ def static_checks(ctx):
         report.ok('no-build-address', not found, ', '.join(found[:10]), warn_only=True)
     else:
         report.add('no-build-address', 'warn', 'the seal record has no build addresses to compare')
-    # Known identities without a tested reset method: warnings, and open release blockers (checklist D6).
+    # Packages the image must not carry (build.py purges them): a failure.
+    for entry in ctx.manifest.get('packages_not_in_image', []):
+        found = package_traces(ctx, entry)
+        report.ok('package-absent:' + entry['id'], not found,
+                  ('present: ' + ', '.join(found) + '; build.py purges it: rebuild and seal again') if found else
+                  'not installed')
+    # Known identities without a tested reset method: warnings (checklist D6). They block an
+    # external release; internal images accept them until a reset is tested on the build machine.
     for blocker in ctx.manifest.get('open_release_blockers', []):
         present = blocker_findings(ctx, blocker)
         report.add(blocker['id'], 'warn' if present else 'pass',
-                   ('present: ' + ', '.join(present) + '; open release blocker, no tested reset method yet (checklist D6)')
-                   if present else 'not present')
+                   ('present: ' + ', '.join(present) + '; open blocker for an external release, accepted for internal '
+                    'images until a reset is tested on the build machine (checklist D6)') if present else 'not present')
     return report.result()
 
 
@@ -443,12 +531,32 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
     current = lib.machine_id_sha256(ctx.root)
     report.ok('machine-id-new', bool(current) and current != build.get('machine_id_sha256'))
     etc_ssh = lib.under(ctx.root, 'etc/ssh')
-    keys = []
-    for pub in sorted(etc_ssh.glob('ssh_host_*_key.pub')) if etc_ssh.is_dir() else []:
-        fields = pub.read_bytes().split()
-        if len(fields) > 1:
-            keys.append(lib.sha256_bytes(fields[1]))
-    report.ok('ssh-host-keys-new', bool(keys) and not set(keys) & set(build.get('ssh_host_key_sha256', [])), f'{len(keys)} keys')
+    if lib.ssh_setting(ctx.plan, seal) == 'off':
+        # Release setting (decided 2026-12-27): delivered devices have no SSH.
+        unmasked = [unit for unit in lib.SSH_UNITS if not lib.ssh_masked(ctx.root, unit)]
+        report.ok('ssh-masked', not unmasked, ('not masked: ' + ', '.join(unmasked)) if unmasked else
+                  'ssh.service and ssh.socket link to /dev/null')
+        ports = listening_tcp_ports(ctx.root)
+        if ports is None:
+            report.add('no-ssh-listener', 'warn', 'could not read /proc/net/tcp or /proc/net/tcp6')
+        else:
+            report.ok('no-ssh-listener', 22 not in ports,
+                      'a program listens on TCP port 22' if 22 in ports else 'nothing listens on TCP port 22')
+        host_keys = sorted(p.name for p in etc_ssh.glob('ssh_host_*')) if etc_ssh.is_dir() else []
+        # First boot creates none. An openssh-server update creates the missing keys on the device (its postinst
+        # 'configure') while both units stay masked, so keys alone are a warning; the image itself had none.
+        report.ok('ssh-host-keys-absent', not host_keys,
+                  (f'{len(host_keys)} host key files, made on this device (the sealed image had none): first boot '
+                   'creates none, an openssh-server update does while SSH stays masked') if host_keys else
+                  'no host key files; first boot creates none while SSH is off', warn_only=True)
+    else:
+        keys = []
+        for pub in sorted(etc_ssh.glob('ssh_host_*_key.pub')) if etc_ssh.is_dir() else []:
+            fields = pub.read_bytes().split()
+            if len(fields) > 1:
+                keys.append(lib.sha256_bytes(fields[1]))
+        report.ok('ssh-host-keys-new', bool(keys) and not set(keys) & set(build.get('ssh_host_key_sha256', [])),
+                  f'{len(keys)} keys')
     hostname = lib.under(ctx.root, 'etc/hostname').read_text().strip() if lib.under(ctx.root, 'etc/hostname').is_file() else ''
     report.ok('hostname-set', bool(hostname) and hostname != seal.get('placeholder_hostname', 'woow-sealed'))
     if lib.under(ctx.root, 'usr/bin/rustdesk').exists():

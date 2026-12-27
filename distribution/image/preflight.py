@@ -69,7 +69,20 @@ def swap_partitions(swaps):
 
 
 EXT_TYPES = ('ext2', 'ext3', 'ext4')
-LSBLK = ['lsblk', '--json', '--list', '--paths', '--output', 'NAME,TYPE,FSTYPE,PKNAME']
+FAT_TYPES = ('vfat',)
+LSBLK = ['lsblk', '--json', '--list', '--paths', '--output', 'NAME,TYPE,FSTYPE,PKNAME,PARTTYPE']
+
+
+def root_disk_partitions(lsblk_json, source):
+    """Every partition on the disk that holds the root partition, from LSBLK output; None if unknown."""
+    try:
+        devices = json.loads(lsblk_json or '{}').get('blockdevices') or []
+    except (ValueError, AttributeError):
+        return None
+    root = next((d for d in devices if isinstance(d, dict) and d.get('name') == source), None)
+    if not root or root.get('type') != 'part' or not root.get('pkname'):
+        return None
+    return [d for d in devices if isinstance(d, dict) and d.get('type') == 'part' and d.get('pkname') == root['pkname']]
 
 
 def root_disk_ext_partitions(lsblk_json, source):
@@ -78,15 +91,19 @@ def root_disk_ext_partitions(lsblk_json, source):
     capture.py copies only a disk with one ext file system (the root): the seal
     record and the checks for a start since sealing are read from it alone.
     """
-    try:
-        devices = json.loads(lsblk_json or '{}').get('blockdevices') or []
-    except (ValueError, AttributeError):
-        return None
-    root = next((d for d in devices if isinstance(d, dict) and d.get('name') == source), None)
-    if not root or root.get('type') != 'part' or not root.get('pkname'):
-        return None
-    return sorted(d['name'] for d in devices if isinstance(d, dict) and d.get('type') == 'part'
-                  and d.get('pkname') == root['pkname'] and d.get('fstype') in EXT_TYPES)
+    parts = root_disk_partitions(lsblk_json, source)
+    return None if parts is None else sorted(d['name'] for d in parts if d.get('fstype') in EXT_TYPES)
+
+
+def root_disk_fat_partitions(lsblk_json, source):
+    """The FAT partitions on the root disk as {'name', 'parttype'} (GPT type, lower case); None if unknown.
+
+    capture.py copies a FAT partition whole, deleted files included, so it accepts
+    exactly one: the EFI system partition.
+    """
+    parts = root_disk_partitions(lsblk_json, source)
+    return None if parts is None else [{'name': d['name'], 'parttype': (d.get('parttype') or '').lower()}
+                                       for d in sorted(parts, key=lambda d: d['name']) if d.get('fstype') in FAT_TYPES]
 
 
 def read_text(path):
@@ -110,10 +127,11 @@ def gather(root='/', home=None, runner=default_runner, port_probe=listening, mou
              'uefi': lib.under(root, 'sys/firmware/efi').is_dir(),
              'root_fs': {'fstype': fstype, 'plain_partition': plain},
              'swap_partitions': swap_partitions(read_text('/proc/swaps') if swaps is None else swaps),
-             'root_disk_ext_partitions': None}
+             'root_disk_ext_partitions': None, 'root_disk_fat_partitions': None}
     listed = runner(LSBLK) if source else None
     if listed is not None and listed.returncode == 0:
         facts['root_disk_ext_partitions'] = root_disk_ext_partitions(listed.stdout, source)
+        facts['root_disk_fat_partitions'] = root_disk_fat_partitions(listed.stdout, source)
     for pattern, reason in WOOW_MARKERS:
         path = lib.under(root, home_rel + pattern[1:]) if pattern.startswith('~') else lib.under(root, pattern)
         if path.is_dir() and pattern.endswith('systemd'):
@@ -168,6 +186,15 @@ def evaluate(facts, min_free_gib=MIN_FREE_GIB):
           'no separate /home, /var or /boot); found ' +
           ('an unknown layout (lsblk could not list the root disk)' if ext_parts is None else
            f'{len(ext_parts)}' + (f' ({", ".join(ext_parts)})' if ext_parts else '')))
+    fat_parts = facts.get('root_disk_fat_partitions')
+    not_esp = [p['name'] for p in fat_parts or [] if (p.get('parttype') or '').lower() != lib.ESP_TYPE.lower()]
+    check('fat-only-efi-partition', fat_parts is not None and len(fat_parts) <= 1 and not not_esp,
+          'FAT is allowed on the root disk only as one EFI system partition (GPT type ' + lib.ESP_TYPE + '): capture '
+          'copies FAT whole, deleted files included; found ' +
+          ('an unknown layout (lsblk could not list the root disk)' if fat_parts is None else
+           f'{len(fat_parts)} FAT ' + ('partition' if len(fat_parts) == 1 else 'partitions') +
+           (f' ({", ".join(p["name"] for p in fat_parts)})' if fat_parts else '') +
+           (f'; not an EFI system partition: {", ".join(not_esp)}' if not_esp else '')))
     resuming = facts['build_marker_matches']
     if resuming:
         check('fresh', True, 'resuming a build on this marked build machine')

@@ -29,6 +29,7 @@ MOUNTINFO = """22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
 SECTOR = 512
 MIB = 1024 * 1024
 LINUX = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
+BASIC_DATA = 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7'
 SWAP = '0657FD6D-A4AB-43C4-84E5-0933C84B4F4F'
 NEEDLE = ('WOOW-SEAL-CANARY-' + '0123456789abcdef' * 2).encode()
 CANARY = {'needle_reversed': NEEDLE.decode()[::-1]}
@@ -289,6 +290,43 @@ class CapturePlanTests(unittest.TestCase):
         fake_ext(self.disk, self.ext_start, 59392 * SECTOR)
         self.assertEqual([s['partition'] for s in plan_of(self.disk)['segments'] if s['kind'] == 'ext'], [2])
 
+    def test_only_the_efi_system_partition_may_be_fat(self):
+        # A FAT partition is copied whole, deleted files included: exactly one is allowed, the ESP.
+        layouts = {
+            'a second FAT data partition': ([(cap.ESP_TYPE, 2048, 10239), (LINUX, 10240, 69631), (BASIC_DATA, 69632, 129023)],
+                                            [2048, 69632], '2 FAT partitions', 'partition 3 (type ' + BASIC_DATA + ')'),
+            'FAT with a data type': ([(BASIC_DATA, 2048, 10239), (LINUX, 10240, 69631)], [2048], '1 FAT partition',
+                                     'partition 1 (type ' + BASIC_DATA + ')'),
+            'two EFI system partitions': ([(cap.ESP_TYPE, 2048, 10239), (LINUX, 10240, 69631), (cap.ESP_TYPE, 69632, 129023)],
+                                          [2048, 69632], '2 FAT partitions', 'partition 3 (type ' + cap.ESP_TYPE + ')'),
+        }
+        for case, (parts, fats, count, named) in layouts.items():
+            make_gpt_disk(self.disk, self.size, parts)
+            for start in fats:
+                fake_fat(self.disk, start * SECTOR)
+            fake_ext(self.disk, self.ext_start, 59392 * SECTOR)
+            with self.assertRaises(lib.Refusal) as refused:
+                plan_of(self.disk)
+            message = str(refused.exception)
+            self.assertIn('The disk has ' + count, message, case)
+            self.assertIn(named, message, case)
+            self.assertIn('exactly one: the EFI system partition (GPT type ' + cap.ESP_TYPE + ')', message, case)
+            self.assertIn('Nothing was written', message, case)
+        # the default layout: one FAT EFI system partition is copied raw
+        make_gpt_disk(self.disk, self.size, [(cap.ESP_TYPE, 2048, 10239), (LINUX, 10240, 69631)])
+        fake_fat(self.disk, 2048 * SECTOR)
+        fake_ext(self.disk, self.ext_start, 59392 * SECTOR)
+        segment = next(s for s in plan_of(self.disk)['segments'] if s.get('partition') == 1)
+        self.assertEqual((segment['kind'], segment['what']), ('raw', 'partition 1 EFI system partition (FAT)'))
+
+    def test_dry_run_help_says_the_canary_check_needs_a_real_capture(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cap.main(['capture', '--help'])
+        text = ' '.join(out.getvalue().split())
+        self.assertIn('The canary check (searching the copied stream for the build canary) only runs during a real '
+                      'capture, so a dry run cannot prove the copy clean', text)
+
     def test_refuses_damaged_or_missing_tables(self):
         put(self.disk, (self.size // SECTOR - 1) * SECTOR + 30, b'\xff')  # backup header
         with self.assertRaises(lib.Refusal):
@@ -430,6 +468,28 @@ class CaptureStreamTests(unittest.TestCase):
             self.assertFalse(lib.exists(self.dir / 'missing'))
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
                          ['disk.img', 'not-a-folder', 'woow-test.img.zst', 'woow-test.img.zst.sha256', 'woow-test.manifest.json'])
+
+    @unittest.skipIf(os.geteuid() == 0, 'root may write into a read-only folder')
+    def test_verify_with_a_read_only_work_folder_reports_a_problem(self):
+        plan = plan_of(self.disk)
+        image = self.dir / 'woow-test.img.zst'
+        raw_sha, size = cap.capture(self.disk, plan, image, level=1, needle=NEEDLE, check_seal=False)
+        cap.write_sidecars(image, raw_sha, size, None, {'canary': CANARY}, level=1, plan=plan, canary_checked=True)
+        work = self.dir / 'read-only'
+        work.mkdir()
+        work.chmod(0o500)
+        self.addCleanup(work.chmod, 0o700)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cap.main(['verify', '--image', str(image), '--work-dir', str(work)])
+        self.assertEqual(code, 1)  # a failed check, not a crash
+        self.assertEqual(err.getvalue(), '')
+        report = json.loads(out.getvalue())
+        self.assertFalse(report['passed'])
+        self.assertFalse(report['disk_checked'])
+        self.assertTrue(report['canary_absent'])
+        self.assertTrue(any(f'the work folder {work} is not writable' in p for p in report['problems']), report['problems'])
+        self.assertEqual(list(work.iterdir()), [])
 
 
 SEALED = {'state': 'sealed', 'release': 'r1', 'service_user': 'woow', 'uid': 1000, 'canary': CANARY}

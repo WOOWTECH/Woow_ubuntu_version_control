@@ -64,6 +64,14 @@ FORBIDDEN_TEST_ROOTS = {'/', '/home', '/etc', '/var', '/usr', '/root', '/boot', 
 GATE_DROPIN = '05-woow-first-boot-gate.conf'
 ACCOUNT_DROPIN = '10-woow-account-gate.conf'
 
+# Release setting "ssh" in first-boot-plan.json (decided 2026-12-27): delivered
+# devices have no SSH. seal.py masks both units in the sealed tree, first boot
+# creates no host keys. The openssh-server package stays installed.
+SSH_UNITS = ('ssh.service', 'ssh.socket')
+SSH_SETTINGS = ('off', 'on')
+# GPT type of the EFI system partition: the only FAT partition the image may carry.
+ESP_TYPE = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+
 # Patterns for values that must never be inside an image or a public report.
 # Matches are reported by pattern name and file path only, never by value.
 SECRET_PATTERNS = {
@@ -184,6 +192,61 @@ def expand(root, pattern, home):
     if any(ch in rel for ch in '*?['):
         return sorted(base.glob(rel))
     return [base / rel]
+
+
+def resolve_in_root(root, path, limit=40):
+    """Where path leads inside root, following symlinks the way the device sees them.
+
+    An absolute link target starts at root and '..' never climbs above it, so the
+    result is always inside root. None when the path does not exist, is not under
+    root, or its links loop or chain more than limit times.
+    """
+    base = Path(root)
+    try:
+        parts = list(Path(path).relative_to(base).parts)
+    except ValueError:
+        return None
+    current, hops = base, 0
+    while parts:
+        part = parts.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            current = current.parent if current != base else base
+            continue
+        candidate = current / part
+        if candidate.is_symlink():
+            hops += 1
+            if hops > limit:
+                return None
+            target = os.readlink(candidate)
+            if target.startswith('/'):
+                current = base
+            parts = [p for p in Path(target).parts if p != '/'] + parts
+            continue
+        if not os.path.lexists(candidate):
+            return None
+        current = candidate
+    return current
+
+
+def ssh_setting(plan=None, seal=None):
+    """'off' (delivered devices have no SSH, the default) or 'on'.
+
+    The seal record wins, because it says what seal.py did to this disk; then the
+    release setting in first-boot-plan.json. Anything but exactly 'on' is 'off'.
+    """
+    if isinstance(seal, dict) and seal.get('ssh') in SSH_SETTINGS:
+        return seal['ssh']
+    setting = plan.get('ssh') if isinstance(plan, dict) else None
+    value = setting.get('delivered_devices') if isinstance(setting, dict) else None
+    return 'on' if value == 'on' else 'off'
+
+
+def ssh_masked(root, unit):
+    """True when the unit is masked in the tree itself: /etc/systemd/system/<unit> links to /dev/null."""
+    path = under(root, 'etc/systemd/system/' + unit)
+    return path.is_symlink() and os.readlink(path) == '/dev/null'
 
 
 def exists(path):

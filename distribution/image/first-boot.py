@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """First boot of a device flashed from the WOOW golden image.
 
-identity     (root, before SSH and the login screen) first marks the seal record
+identity     (root, before the login screen) first marks the seal record
              'booted' (capture.py refuses a booted disk from then on), then new
              machine-id check, grow the root partition onto a larger disk, SSH
-             host keys, self-signed certificate, hostname, a new password for
-             the service account. Refuses unless the disk carries a sealed
-             golden image.
+             host keys only when the release keeps SSH (default: no SSH, the
+             units stay masked and no keys are made), self-signed certificate,
+             hostname, a new password for the service account. Refuses unless
+             the disk carries a sealed golden image.
 run          (root) RustDesk password, then the user phase through runuser with
              a temporary sudo grant, then opens the system first-boot gates.
 user-phase   (service account) new device record, then the release installer
@@ -281,8 +282,12 @@ class FirstBoot:
         results['machine-id'] = self.step('system', 'machine-id', self.machine_id)
         if identity.get('grow_root', True):
             results['grow-root'] = self.step('system', 'grow-root', self.grow_root)
-        if identity.get('ssh_host_keys', True):
+        if lib.ssh_setting(self.plan, self.seal) == 'on':
             results['ssh-host-keys'] = self.step('system', 'ssh-host-keys', self.ssh_host_keys)
+        else:
+            # Release setting (decided 2026-12-27): seal masked ssh.service and ssh.socket. First boot
+            # creates no host keys and never unmasks SSH; golden-image.md shows how to turn it on later.
+            results['ssh'] = 'off'
         if identity.get('snakeoil_certificate', True):
             results['snakeoil'] = self.step('system', 'snakeoil', self.snakeoil)
         results['hostname'] = self.step('system', 'hostname', self.hostname)

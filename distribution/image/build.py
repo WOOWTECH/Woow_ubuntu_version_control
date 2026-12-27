@@ -111,7 +111,14 @@ class Build:
         if step['kind'] == 'release':
             return self.release_command(step)
         if step['kind'] == 'apt':
-            return [['sudo', 'apt-get', 'update'], ['sudo', 'apt-get', 'install', '-y', *step['packages']]]
+            commands = []
+            if step.get('packages'):
+                commands += [['sudo', 'apt-get', 'update'], ['sudo', 'apt-get', 'install', '-y', *step['packages']]]
+            if step.get('purge'):
+                # apt-get purge leaves a package that is not installed alone (exit 0) and also removes
+                # the configuration files a removed (not purged) package left behind.
+                commands.append(['sudo', 'apt-get', 'purge', '-y', *step['purge']])
+            return commands
         return []
 
     def blocked(self, step):

@@ -33,7 +33,7 @@
         "/etc/ssh/ssh_host_*"
       ],
       "action": "remove",
-      "reason": "Every device needs its own SSH host keys."
+      "reason": "The build machine's SSH host keys must never reach a device: delivered devices have no SSH (release setting ssh), and a device that turns SSH on creates its own keys."
     },
     {
       "id": "tls-self-signed",
@@ -179,6 +179,16 @@
       ],
       "action": "remove",
       "reason": "Pi sessions, CLI logins, Omnigent host identity and Pi Web credentials; the Pi programs stay."
+    },
+    {
+      "id": "native-pi-update-history",
+      "category": "history",
+      "paths": [
+        "~/.local/share/pi-agent/.shared-helper-history",
+        "~/.local/share/pi-agent/.shared-runtime-completed-*"
+      ],
+      "action": "remove",
+      "reason": "Hidden history and rollback copies that the shared Pi runtime's helper updates leave behind (change plans, replaced helper files). Build-machine history, not needed on a device; the shared runtime itself is kept."
     },
     {
       "id": "developer-logins",
@@ -560,6 +570,14 @@
       "reason": "Runtimes the native Pi installer sets up and seal never removed: the Python and virtual environment of the native Omnigent host and the Paseo runtime releases (program files, no user data). Vendor files: see secret_scan.kept_program_files_reason."
     },
     {
+      "id": "native-pi-shared-runtime",
+      "paths": [
+        "~/.local/share/pi-agent/shared-runtime"
+      ],
+      "secret_scan": "skip-program-files",
+      "reason": "The shared Pi runtime (its programs, skills, tests and node_modules; no user data). Its node_modules carry vendor test files with example keys (jose, zod): see secret_scan.kept_program_files_reason. Its hidden update history is removed (native-pi-update-history)."
+    },
+    {
       "id": "image-tools",
       "paths": [
         "~/.local/share/woow-image/repo",
@@ -595,14 +613,21 @@
         "/var/lib/snapd/device/private-keys-v1",
         "/var/lib/snapd/state.json"
       ],
-      "reason": "snapd's device key and the serial the Snap Store issued for it. Every flashed device would share one Snap Store device identity. No tested reset method yet, so seal does not touch it; verify.py static reports it as a warning and the image must not ship until it is resolved (checklist D6)."
-    },
+      "reason": "snapd's device key and the serial the Snap Store issued for it. Every flashed device would share one Snap Store device identity. No tested reset method yet, so seal does not touch it; verify.py static reports it as a warning. Open blocker for any external release; accepted for internal images (the image is internal-only anyway because of the woowtechbot terms) until a reset is tested on the real build machine (checklist D6)."
+    }
+  ],
+  "packages_not_in_image": [
     {
-      "id": "popcon-host-id",
+      "id": "popularity-contest",
+      "package": "popularity-contest",
       "paths": [
-        "/etc/popularity-contest.conf"
+        "/usr/sbin/popularity-contest",
+        "/etc/popularity-contest.conf",
+        "/etc/cron.daily/popularity-contest",
+        "/etc/cron.d/popularity-contest",
+        "/var/lib/popularity-contest"
       ],
-      "reason": "The popularity-contest host ID (MY_HOSTID), when the package is installed. Every flashed device would report as one host. No tested reset method yet; verify.py static reports it as a warning (checklist D6)."
+      "reason": "Opt-in usage reporting that writes a per-machine host ID (MY_HOSTID) into /etc/popularity-contest.conf, so every flashed device would report as one host. The image does not need it: build.py purges it (step purge-unneeded-packages) and verify.py static fails while the package, its configuration or its files are on the sealed tree."
     }
   ],
   "secret_scan": {
