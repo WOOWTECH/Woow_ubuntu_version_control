@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Build the WOOW golden image on a fresh Ubuntu 24.04 Desktop build machine (before sealing).
+
+Application installs reuse distribution/installer/woow-release.py actions. Each
+step is logged to a private file and recorded as done with a digest of its
+commands, so a rerun skips finished steps and resumes at the first unfinished
+one. --dry-run prints the plan and the preflight verdict and changes nothing.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+_here = Path(__file__).resolve().parent
+
+
+def _load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, _here / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+lib = _load('imagelib', 'imagelib.py')
+preflight = _load('golden_preflight', 'preflight.py')
+
+PLAN = lib.IMAGE_DIR / 'build-plan.json'
+RELEASE_INSTALLER = lib.DISTRIBUTION / 'installer/woow-release.py'
+TOOLS_DIR = '/usr/local/lib/woow-image'
+USER_REPO = '.local/share/woow-image/repo'
+SUDOERS_BUILD = '/etc/sudoers.d/woow-image-build'
+UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service',
+         'woow-first-login-check.service', 'woow-first-login-check.timer')
+
+
+def load_release():
+    """The release installer's own lock; importing it has no side effects."""
+    module = _load('woow_release', '../installer/woow-release.py')
+    return module.RELEASE, module.LOCK, lib.DISTRIBUTION / 'releases' / module.RELEASE / 'lock.json'
+
+
+def git(*args):
+    return subprocess.run(['git', '-C', str(lib.REPO), *args], capture_output=True, text=True)
+
+
+def repo_identity():
+    head = git('rev-parse', 'HEAD')
+    dirty = git('status', '--porcelain', '--untracked-files=normal')
+    return (head.stdout.strip() if head.returncode == 0 else None,
+            bool(dirty.stdout.strip()) if dirty.returncode == 0 else True)
+
+
+class Build:
+    def __init__(self, args, runner=None, home=None, plan=None, release=None, identity=None):
+        self.args = args
+        self.home = Path(home or Path.home())
+        self.state = self.home / lib.USER_STATE / 'build'
+        self.plan = plan or lib.load_json(PLAN)
+        self.release, self.lock, self.lock_path = release or load_release()
+        self.lock_sha256 = lib.sha256_file(self.lock_path) if Path(self.lock_path).is_file() else None
+        self.commit, self.dirty = identity or repo_identity()
+        self.runner = runner or lib.Runner(dry_run=args.dry_run)
+        self.user = os.environ.get('USER') or self.home.name
+
+    # -- plan -------------------------------------------------------------
+    def release_command(self, step):
+        command = ['python3', RELEASE_INSTALLER, step['action']]
+        if step.get('materials'):
+            command += ['--materials', self.args.materials]
+        if step.get('address') and self.args.address:
+            command += ['--address', self.args.address]
+        if step['action'] == 'cockpit' and self.args.brand:
+            command += ['--brand', self.args.brand]
+        return [command]
+
+    def commands(self, step):
+        if step['kind'] == 'release':
+            return self.release_command(step)
+        if step['kind'] == 'apt':
+            return [['sudo', 'apt-get', 'update'], ['sudo', 'apt-get', 'install', '-y', *step['packages']]]
+        return []
+
+    def blocked(self, step):
+        if step.get('status') == 'pending-new-lock':
+            return 'pending-new-lock: ' + step.get('repo', step['id']) + ' has no pinned installer in release ' + self.release
+        if step['kind'] == 'component' and step.get('repo') not in self.lock.get('sources', {}):
+            return 'repository not pinned in the release lock: ' + step.get('repo', '?')
+        return None
+
+    def digest(self, step):
+        payload = {'step': step, 'commands': [[str(a) for a in c] for c in self.commands(step)],
+                   'commit': self.commit, 'lock_sha256': self.lock_sha256}
+        return lib.sha256_bytes(json.dumps(payload, sort_keys=True).encode())
+
+    def marker(self, step):
+        return self.state / 'steps' / (step['id'] + '.json')
+
+    def done(self, step):
+        path = self.marker(step)
+        if not path.is_file():
+            return False
+        try:
+            return lib.load_json(path).get('digest') == self.digest(step)
+        except (ValueError, OSError):
+            return False
+
+    def view(self):
+        rows = []
+        for number, step in enumerate(self.plan['steps'], 1):
+            rows.append({'n': number, 'id': step['id'], 'kind': step['kind'], 'summary': step.get('summary'),
+                         'commands': [' '.join(str(a) for a in c) for c in self.commands(step)],
+                         'blocked': self.blocked(step), 'done': self.done(step)})
+        return {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
+                'repo_commit': self.commit, 'repo_dirty': self.dirty, 'steps': rows,
+                'release_eligible': not any(r['blocked'] for r in rows) and not self.dirty}
+
+    # -- execution ----------------------------------------------------------
+    def sudo_write(self, path, text, mode='0644'):
+        self.runner.run(['sudo', 'install', '-d', '-m', '0755', str(Path(path).parent)])
+        self.runner.run(['sudo', 'tee', path], input=text, capture=True)
+        self.runner.run(['sudo', 'chmod', mode, path])
+
+    def builtin(self, step):
+        if step['id'] == 'preflight':
+            report = preflight.evaluate(preflight.gather(home=self.home), self.args.min_free_gib)
+            if not report['passed']:
+                raise lib.Refusal('Preflight refused: ' + '; '.join(report['reasons']))
+        elif step['id'] == 'mark-build-machine':
+            record = {'schema_version': lib.SCHEMA, 'purpose': 'golden-image build machine',
+                      'marked_utc': lib.utc_now(), 'machine_id_sha256': lib.machine_id_sha256('/'),
+                      'service_user': self.user, 'repo_commit': self.commit, 'release': self.release,
+                      'temporary_sudo': bool(self.args.temporary_sudo)}
+            if not record['machine_id_sha256']:
+                raise lib.Refusal('This machine has no machine-id; it cannot be marked.')
+            self.sudo_write('/' + lib.BUILD_MARKER, json.dumps(record, indent=2) + '\n')
+            if self.args.temporary_sudo:
+                # Lets long unattended steps call sudo; seal always removes it.
+                self.runner.run(['sudo', 'tee', SUDOERS_BUILD], input=f'{self.user} ALL=(ALL) NOPASSWD: ALL\n', capture=True)
+                self.runner.run(['sudo', 'chmod', '0440', SUDOERS_BUILD])
+                self.runner.run(['sudo', 'visudo', '-cf', SUDOERS_BUILD])
+        elif step['id'] == 'install-first-boot':
+            self.install_first_boot()
+        elif step['id'] == 'build-record':
+            record = {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
+                      'repo_commit': self.commit, 'completed_utc': lib.utc_now(),
+                      'steps': {s['id']: ('done' if self.done(s) else (self.blocked(s) or 'not-run'))
+                                for s in self.plan['steps'] if s['id'] != 'build-record'},
+                      'release_eligible': self.view()['release_eligible']}
+            lib.write_json(self.state / 'record.json', record, mode=0o644)
+            self.sudo_write('/' + lib.SYSTEM_STATE + '/build-record.json', json.dumps(record, indent=2) + '\n')
+        else:
+            raise lib.Refusal('Unknown builtin step: ' + step['id'])
+
+    def install_first_boot(self):
+        run = self.runner.run
+        run(['sudo', 'install', '-d', '-m', '0755', TOOLS_DIR, TOOLS_DIR + '/systemd'])
+        for path in sorted(lib.IMAGE_DIR.iterdir()):
+            if path.suffix in ('.py', '.json') and path.is_file():
+                run(['sudo', 'install', '-m', '0755' if path.suffix == '.py' else '0644', path, TOOLS_DIR + '/' + path.name])
+        for unit in UNITS:
+            run(['sudo', 'install', '-m', '0644', lib.IMAGE_DIR / 'systemd' / unit, TOOLS_DIR + '/systemd/' + unit])
+            run(['sudo', 'install', '-m', '0644', lib.IMAGE_DIR / 'systemd' / unit, '/etc/systemd/system/' + unit])
+        # Installed, never enabled here: a reboot during the build must not run first boot.
+        run(['sudo', 'systemctl', 'daemon-reload'])
+        dest = self.home / USER_REPO
+        if not dest.exists():
+            run(['git', 'clone', '--no-hardlinks', '--quiet', lib.REPO, dest])
+            run(['git', '-C', dest, 'checkout', '--quiet', '--detach', self.commit])
+        if not self.args.dry_run:
+            head = subprocess.run(['git', '-C', str(dest), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+            if head != self.commit:
+                raise lib.Refusal('The service-account repository copy is not at the build commit; remove it and resume.')
+        image = {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
+                 'repo_commit': self.commit, 'service_user': self.user, 'uid': os.getuid(),
+                 'tools_dir': TOOLS_DIR, 'user_repo': USER_REPO,
+                 'first_boot_plan_sha256': lib.sha256_file(lib.IMAGE_DIR / 'first-boot-plan.json')}
+        self.sudo_write('/etc/woow-image/image.json', json.dumps(image, indent=2) + '\n')
+
+    def execute(self, step, number):
+        logs = self.state / 'logs'
+        logs.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.state, 0o700)
+        log_path = logs / f'{number:02d}-{step["id"]}.log'
+        with open(log_path, 'a') as log:
+            os.chmod(log_path, 0o600)
+            log.write(f'== {lib.utc_now()} {step["id"]}\n')
+            log.flush()
+            self.runner.log = log
+            try:
+                if step['kind'] == 'builtin':
+                    self.builtin(step)
+                for command in self.commands(step):
+                    self.runner.run(command, timeout=self.args.step_timeout)
+            finally:
+                self.runner.log = None
+        lib.write_json(self.marker(step), {'step': step['id'], 'digest': self.digest(step), 'completed_utc': lib.utc_now()})
+
+    def run(self):
+        if os.getuid() == 0:
+            raise lib.Refusal('Run the build as the image service account, not root.')
+        if self.dirty and not self.args.allow_dirty:
+            raise lib.Refusal('The repository checkout has uncommitted changes; a golden image must come from a commit.')
+        blocked = [s['id'] + ' (' + self.blocked(s) + ')' for s in self.plan['steps'] if self.blocked(s)]
+        if blocked and not self.args.allow_pending:
+            raise lib.Refusal('Release build blocked until the new lock pins these steps: ' + '; '.join(blocked) +
+                              '. Use --allow-pending only for a lab build that is never shipped.')
+        for number, step in enumerate(self.plan['steps'], 1):
+            if self.args.only and step['id'] not in self.args.only:
+                continue
+            if self.blocked(step):
+                print(f'[skip] {step["id"]}: {self.blocked(step)}', flush=True)
+                continue
+            if self.done(step) and step['id'] not in (self.args.force or []):
+                print(f'[done] {step["id"]}', flush=True)
+                continue
+            print(f'[run]  {step["id"]}', flush=True)
+            try:
+                self.execute(step, number)
+            except subprocess.CalledProcessError as error:
+                raise lib.Refusal(f'Step {step["id"]} failed (exit {error.returncode}); see its private log under {self.state / "logs"}. Fix the cause and rerun.')
+            except subprocess.TimeoutExpired:
+                raise lib.Refusal(f'Step {step["id"]} timed out; see its private log and rerun.')
+        print('Build steps finished. Next: run seal.py on this machine, power off, capture from a live USB.', flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--materials', type=Path, default=Path('/mnt/materials/images'),
+                        help='Authorized image materials directory (same as woow-release.py --materials)')
+    parser.add_argument('--address', help='LAN IPv4 of the build machine; detected when omitted')
+    parser.add_argument('--brand', choices=['woowtech', 'apporo'], help='Cockpit brand for the build')
+    parser.add_argument('--dry-run', action='store_true', help='Print the plan and preflight verdict; change nothing')
+    parser.add_argument('--plan-only', action='store_true', help='Print the plan without probing this machine (CI)')
+    parser.add_argument('--only', action='append', help='Run only this step id (repeatable)')
+    parser.add_argument('--force', action='append', help='Rerun this step even if recorded as done (repeatable)')
+    parser.add_argument('--allow-pending', action='store_true', help='Lab build: skip pending-new-lock steps (never ship it)')
+    parser.add_argument('--allow-dirty', action='store_true', help='Lab build from an uncommitted checkout (never ship it)')
+    parser.add_argument('--temporary-sudo', action='store_true', help='Install a NOPASSWD sudo drop-in for unattended steps; seal removes it')
+    parser.add_argument('--min-free-gib', type=int, default=preflight.MIN_FREE_GIB)
+    parser.add_argument('--step-timeout', type=int, default=4 * 3600)
+    args = parser.parse_args(argv)
+    build = Build(args)
+    if args.plan_only:
+        print(json.dumps(build.view(), indent=2))
+        return 0
+    if args.dry_run:
+        report = preflight.evaluate(preflight.gather(), args.min_free_gib)
+        print(json.dumps({'plan': build.view(), 'preflight': report, 'changes_made': False}, indent=2))
+        return 0 if report['passed'] else 2
+    try:
+        build.run()
+    except lib.Refusal as error:
+        print('REFUSED: ' + str(error), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

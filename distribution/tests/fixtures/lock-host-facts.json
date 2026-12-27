@@ -1,0 +1,254 @@
+{
+  "os": {
+    "id": "ubuntu",
+    "version": "24.04"
+  },
+  "architecture": "x86_64",
+  "containers": [
+    {
+      "name": "homeassistant",
+      "image_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "image": "localhost/woowtech/ha-preinstalled:1.0",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "homeassistant.service",
+        "io.woowtech.app": "homeassistant"
+      }
+    },
+    {
+      "name": "homeassistant-mcp",
+      "image_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "image": "localhost/woowtech/ha-preinstalled:1.0",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "homeassistant-mcp.service",
+        "io.woowtech.app": "homeassistant"
+      }
+    },
+    {
+      "name": "n8n-postgres",
+      "image_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "image": "docker.io/library/postgres:16-alpine",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "n8n-postgres.service",
+        "io.woowtech.app": "n8n"
+      }
+    },
+    {
+      "name": "hermes-agent",
+      "image_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "image": "localhost/woow-hermes-agent:v1",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "hermes-agent.service",
+        "io.woowtech.stack": "hermes",
+        "org.opencontainers.image.source": "https://github.com/WOOWTECH/Woow_podman_hermes"
+      }
+    },
+    {
+      "name": "emqx-mcp-admin",
+      "image_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "image": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "emqx-mcp-admin.service"
+      }
+    },
+    {
+      "name": "odoo-mcp-admin",
+      "image_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "image": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "odoo-mcp-admin.service"
+      }
+    },
+    {
+      "name": "mystery",
+      "image_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "image": "docker.io/library/busybox:1",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "mystery.service"
+      }
+    },
+    {
+      "name": "portable-odoo",
+      "image_id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "image": "registry.example.invalid/odoo@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "state": "running",
+      "labels": {
+        "PODMAN_SYSTEMD_UNIT": "portable-odoo.service"
+      }
+    }
+  ],
+  "images": {
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "repo_tags": [
+        "localhost/woowtech/ha-preinstalled:1.0"
+      ],
+      "repo_digests": [],
+      "size": 1000,
+      "manifest_type": "application/vnd.oci.image.manifest.v1+json",
+      "labels": {}
+    },
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "repo_tags": [
+        "docker.io/library/postgres:16-alpine"
+      ],
+      "repo_digests": [
+        "docker.io/library/postgres@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+        "docker.io/library/postgres@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+      ],
+      "size": 200,
+      "manifest_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "labels": {}
+    },
+    "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc": {
+      "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "repo_tags": [
+        "localhost/woow-hermes-agent:v1"
+      ],
+      "repo_digests": [],
+      "size": 300,
+      "manifest_type": "application/vnd.oci.image.manifest.v1+json",
+      "labels": {
+        "org.opencontainers.image.source": "https://github.com/WOOWTECH/Woow_podman_hermes",
+        "org.opencontainers.image.revision": "1234abc"
+      }
+    },
+    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+      "digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "repo_tags": [],
+      "repo_digests": [],
+      "size": 40,
+      "manifest_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "labels": {
+        "io.woowtech.canonical-source": "7777777777777777777777777777777777777777",
+        "io.woowtech.release-build": "local-build-1",
+        "org.opencontainers.image.revision": "8888888888888888888888888888888888888888",
+        "org.opencontainers.image.source": "https://github.com/WOOWTECH/Woow_podman__mcp_server"
+      }
+    },
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+      "digest": "sha256:9999999999999999999999999999999999999999999999999999999999999999",
+      "repo_tags": [],
+      "repo_digests": [],
+      "size": 41,
+      "manifest_type": "application/vnd.docker.distribution.manifest.v2+json",
+      "labels": {
+        "io.woowtech.canonical-source": "7777777777777777777777777777777777777777",
+        "io.woowtech.release-build": "local-build-2",
+        "org.opencontainers.image.revision": "0000000000000000000000000000000000000000"
+      }
+    },
+    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff": {
+      "digest": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "repo_tags": [
+        "docker.io/library/busybox:1"
+      ],
+      "repo_digests": [],
+      "size": 5,
+      "manifest_type": "application/vnd.oci.image.manifest.v1+json",
+      "labels": {}
+    }
+  },
+  "quadlets": {
+    "homeassistant": {
+      "container_name": "homeassistant",
+      "documentation": [
+        "https://github.com/WOOWTECH/Woow_podman_homeassistant"
+      ]
+    },
+    "n8n-postgres": {
+      "container_name": "n8n-postgres",
+      "documentation": []
+    },
+    "mystery": {
+      "container_name": "mystery",
+      "documentation": [
+        "https://example.invalid/docs"
+      ]
+    }
+  },
+  "checkouts": [
+    {
+      "kind": "package-dir",
+      "app": "n8n",
+      "path": "~/woow-n8n-0c8ac412d0aa",
+      "repo": "Woow_podman_n8n",
+      "head": "0c8ac412d0aa0000000000000000000000000000",
+      "branch": "HEAD",
+      "dirty": false,
+      "tags": []
+    },
+    {
+      "kind": "pinned",
+      "path": "~/woow-n8n-111111111111",
+      "repo": "Woow_podman_n8n",
+      "head": "1111111111111111111111111111111111111111",
+      "branch": "HEAD",
+      "dirty": false,
+      "tags": []
+    },
+    {
+      "kind": "working",
+      "path": "~/Woow_podman_homeassistant",
+      "repo": "Woow_podman_homeassistant",
+      "head": "ffffffffffffffffffffffffffffffffffffffff",
+      "branch": "fix/branding",
+      "dirty": false,
+      "tags": []
+    },
+    {
+      "kind": "working",
+      "path": "~/Woow_cockpit",
+      "repo": "Woow_cockpit",
+      "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "branch": "feat/x",
+      "dirty": true,
+      "tags": []
+    }
+  ],
+  "platform_packages": {
+    "cockpit": "362-1~bpo24.04.1",
+    "podman": "4.9.3+ds1-1ubuntu0.2",
+    "cockpit-ws": null
+  },
+  "native": {
+    "pi_version": "1.4.0",
+    "artifact_version": "0.2.23",
+    "piweb_version": "0.10.0"
+  },
+  "version_hints": {
+    "Woow_native_os_pi_agent": {
+      "version": "0.2.23",
+      "from": "installed Pi artifact manifest"
+    },
+    "Woow_cockpit": {
+      "version": "2026.12.12.2",
+      "from": "installed Cockpit backup engine VERSION"
+    }
+  },
+  "user_units": [
+    "pi-web.service"
+  ],
+  "online": {
+    "refs": {
+      "Woow_native_os_pi_agent": {
+        "refs/tags/v0.2.23": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "refs/tags/v0.2.23^{}": "cccccccccccccccccccccccccccccccccccccccc"
+      },
+      "Woow_cockpit": {
+        "refs/heads/release/2026.12.12.2": "dddddddddddddddddddddddddddddddddddddddd"
+      }
+    },
+    "piweb_sha256": null
+  },
+  "expanded": {
+    "1234abc": "1234abc000000000000000000000000000000000"
+  }
+}

@@ -1,0 +1,242 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import types
+import unittest
+
+IMAGE = Path(__file__).resolve().parents[1] / 'image'
+spec = importlib.util.spec_from_file_location('golden_first_boot', IMAGE / 'first-boot.py')
+fb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fb)
+lib = fb.lib
+
+BUILD_ID = '0123456789abcdef0123456789abcdef'
+NEW_ID = 'fedcba9876543210fedcba9876543210'
+BUILD_KEY = b'AAAAC3NzaBUILDKEY'
+
+
+class FakeRunner:
+    """Simulates the system commands first boot uses, inside the fake root."""
+
+    def __init__(self, root, uid=1000):
+        self.root = Path(root)
+        self.uid = uid
+        self.calls, self.inputs, self.log = [], [], None
+        self.new_machine_id = NEW_ID
+        self.rustdesk_id = '987654321'
+        self.runuser_rc = 0
+        self.release_rc = {}
+        self.images = ['a' * 64]
+        self.keygen = 0
+
+    def run(self, args, check=True, input=None, env=None, capture=False, timeout=None, cwd=None):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        if input is not None:
+            self.inputs.append((args[0], input))
+        out, rc = '', 0
+        if args[0] == 'systemd-machine-id-setup':
+            (self.root / 'etc/machine-id').write_text(self.new_machine_id + '\n')
+        elif args[:2] == ['ssh-keygen', '-A']:
+            self.keygen += 1
+            (self.root / 'etc/ssh').mkdir(parents=True, exist_ok=True)
+            (self.root / 'etc/ssh/ssh_host_ed25519_key').write_text('private')
+            (self.root / 'etc/ssh/ssh_host_ed25519_key.pub').write_text(f'ssh-ed25519 AAAANEWKEY{self.keygen} root@device\n')
+        elif args[:2] == ['rustdesk', '--get-id']:
+            out = self.rustdesk_id
+        elif args[:2] == ['systemctl', 'start'] and args[2].startswith('user@'):
+            bus = self.root / f'run/user/{self.uid}/bus'
+            bus.parent.mkdir(parents=True, exist_ok=True)
+            bus.write_text('')
+        elif args[0] == 'runuser':
+            rc = self.runuser_rc
+        elif args[:2] == ['podman', 'images']:
+            out = '\n'.join('sha256:' + i for i in self.images)
+        elif len(args) > 2 and args[1].endswith('woow-release.py'):
+            rc = self.release_rc.get(args[2], 0)
+        if check and rc:
+            raise subprocess.CalledProcessError(rc, args[:2])
+        return subprocess.CompletedProcess(args, rc, out, '')
+
+    def count(self, *prefix):
+        return sum(1 for c in self.calls if c[:len(prefix)] == list(prefix))
+
+
+def write(root, rel, text=''):
+    path = Path(root) / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+class FirstBootTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / 'root'
+        self.plan = json.loads((IMAGE / 'first-boot-plan.json').read_text())
+        seal = {'state': 'sealed', 'service_user': 'woow', 'uid': 1000, 'placeholder_hostname': 'woow-sealed',
+                'images': ['a' * 64], 'first_boot_gated_system_units': ['woowtech-piweb-gateway.service'],
+                'build_identity': {'machine_id_sha256': lib.sha256_bytes(BUILD_ID.encode()),
+                                   'ssh_host_key_sha256': [lib.sha256_bytes(BUILD_KEY)],
+                                   'rustdesk_id_sha256': [lib.sha256_bytes(b'123456789')], 'ipv4_sha256': []}}
+        write(self.root, lib.SEAL_RECORD, json.dumps(seal))
+        write(self.root, 'etc/woow-image/image.json', json.dumps({'service_user': 'woow', 'release': 'test-release',
+                                                                  'tools_dir': '/usr/local/lib/woow-image',
+                                                                  'user_repo': '.local/share/woow-image/repo'}))
+        write(self.root, 'etc/machine-id', '')
+        write(self.root, 'etc/hostname', 'woow-sealed\n')
+        write(self.root, 'etc/hosts', '127.0.0.1\tlocalhost\n127.0.1.1\twoow-sealed\n')
+        write(self.root, 'etc/shadow', 'woow:!$6$x:0:0:99999:7:::\n')
+        write(self.root, 'usr/bin/rustdesk', '')
+        (self.root / 'etc/ssh').mkdir(parents=True)
+        write(self.root, 'etc/systemd/system/woowtech-piweb-gateway.service.d/' + lib.GATE_DROPIN, '[Unit]\n')
+        self.runner = FakeRunner(self.root)
+
+    def boot(self, **kw):
+        return fb.FirstBoot(self.root, runner=self.runner, plan=self.plan, home='/srv/woow', uid=1000, gid=1000,
+                            sleep=lambda seconds: None, **kw)
+
+    def test_run_gives_the_device_its_own_identities_and_finishes(self):
+        self.boot().run()
+        r = self.root
+        self.assertTrue((r / lib.FIRST_BOOT_DONE).is_file())
+        self.assertEqual((r / 'etc/machine-id').read_text().strip(), NEW_ID)
+        self.assertEqual((r / 'etc/hostname').read_text().strip(), 'woow-' + NEW_ID[:6])
+        self.assertIn('127.0.1.1\twoow-' + NEW_ID[:6], (r / 'etc/hosts').read_text())
+        self.assertTrue((r / 'etc/ssh/ssh_host_ed25519_key.pub').is_file())
+        handover = json.loads((r / fb.HANDOVER / 'device-handover.json').read_text())
+        password = handover['initial_password']
+        self.assertTrue(password and handover['rustdesk_id'] == '987654321' and handover['rustdesk_password'])
+        self.assertEqual((r / fb.HANDOVER / 'device-handover.json').stat().st_mode & 0o077, 0)
+        # the account password travels only on stdin
+        self.assertIn(('chpasswd', f'woow:{password}\n'), self.runner.inputs)
+        self.assertFalse(any(password in ' '.join(c) for c in self.runner.calls))
+        self.assertEqual(self.runner.count('chage', '-d', '0', 'woow'), 1)
+        self.assertIn(password, (r / fb.GDM_BANNER).read_text())
+        self.assertFalse((r / fb.SUDOERS).exists())
+        self.assertFalse((r / 'etc/systemd/system/woowtech-piweb-gateway.service.d' / lib.GATE_DROPIN).exists())
+        self.assertEqual(self.runner.count('runuser', '-u', 'woow'), 1)
+        self.assertEqual(self.runner.count('systemctl', 'start', '--no-block', 'woowtech-piweb-gateway.service'), 1)
+        self.assertTrue(self.runner.count('systemctl', 'disable'))
+
+    def test_second_run_is_a_no_op(self):
+        self.boot().run()
+        calls = len(self.runner.calls)
+        self.assertEqual(self.boot().run(), {'skipped': 'first boot already done'})
+        self.assertEqual(self.boot().identity(), {'skipped': 'first boot already done'})
+        self.assertEqual(len(self.runner.calls), calls)
+
+    def test_failed_user_phase_resumes_without_new_identities(self):
+        self.runner.runuser_rc = 1
+        with self.assertRaises(fb.Failure):
+            self.boot().run()
+        self.assertFalse((self.root / lib.FIRST_BOOT_DONE).exists())
+        self.assertFalse((self.root / lib.FIRST_BOOT_RUNNING).exists())
+        self.assertFalse((self.root / fb.SUDOERS).exists())
+        first_password = json.loads((self.root / fb.HANDOVER / 'device-handover.json').read_text())['initial_password']
+        self.runner.runuser_rc = 0
+        self.boot().run()
+        self.assertTrue((self.root / lib.FIRST_BOOT_DONE).is_file())
+        self.assertEqual(self.runner.count('systemd-machine-id-setup'), 1)
+        self.assertEqual(self.runner.count('chpasswd'), 1)
+        self.assertEqual(self.runner.keygen, 1)
+        self.assertEqual(json.loads((self.root / fb.HANDOVER / 'device-handover.json').read_text())['initial_password'], first_password)
+
+    def test_build_machine_identity_is_never_accepted(self):
+        (self.root / 'etc/machine-id').write_text(BUILD_ID + '\n')
+        self.runner.new_machine_id = BUILD_ID
+        with self.assertRaises(fb.Failure):
+            self.boot().identity()
+
+    def test_build_ssh_keys_are_replaced(self):
+        write(self.root, 'etc/ssh/ssh_host_ed25519_key', 'old private')
+        write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 ' + BUILD_KEY.decode() + ' build\n')
+        self.boot().identity()
+        self.assertEqual(self.runner.keygen, 1)
+        self.assertNotIn(BUILD_KEY.decode(), (self.root / 'etc/ssh/ssh_host_ed25519_key.pub').read_text())
+
+    def test_cloned_rustdesk_id_is_refused(self):
+        self.runner.rustdesk_id = '123456789'
+        with self.assertRaises(fb.Failure):
+            self.boot().run()
+
+    def release(self):
+        state = Path(self.tmp.name) / 'state'
+
+        def save_json(path, data):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(json.dumps(data))
+
+        return types.SimpleNamespace(STATE=state, RELEASE='test-release', save_json=save_json,
+                                     device_address=lambda requested=None: '198.51.100.20')
+
+    def user_boot(self, release):
+        home = self.root / 'srv/woow'
+        write(home, '.config/systemd/user/app.service.d/' + lib.GATE_DROPIN, '[Unit]\n')
+        return self.boot(release_loader=lambda repo: release)
+
+    def test_user_phase_regenerates_secrets_with_release_actions_and_opens_gates(self):
+        release = self.release()
+        self.user_boot(release).user_phase()
+        home = self.root / 'srv/woow'
+        device = json.loads((release.STATE / 'device.json').read_text())
+        self.assertEqual(device['address'], '198.51.100.20')
+        actions = [c[2:] for c in self.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
+        self.assertEqual(actions, [['apps', '--address', '198.51.100.20'], ['office', '--address', '198.51.100.20'],
+                                   ['native'], ['cockpit', '--address', '198.51.100.20'], ['mcp'], ['local-links'],
+                                   ['backup-catalog']])
+        self.assertFalse((home / '.config/systemd/user/app.service.d' / lib.GATE_DROPIN).exists())
+        self.assertTrue((home / '.config/systemd/user/headscale-ngrok.service.d' / lib.ACCOUNT_DROPIN).is_file())
+        self.assertTrue((home / lib.USER_DONE).is_file())
+        self.assertFalse((home / lib.USER_RUNNING).exists())
+        self.assertEqual(self.runner.count('systemctl', '--user', 'start', 'default.target'), 1)
+        for log in (home / lib.USER_STATE / 'logs').iterdir():
+            self.assertEqual(log.stat().st_mode & 0o077, 0)
+        calls = len(self.runner.calls)
+        self.assertEqual(self.user_boot(release).user_phase(), {'skipped': 'user phase already done'})
+        self.assertEqual(len(self.runner.calls), calls)
+
+    def test_failed_release_step_resumes_at_that_step(self):
+        release = self.release()
+        self.runner.release_rc = {'office': 1}
+        with self.assertRaises(fb.Failure):
+            self.user_boot(release).user_phase()
+        home = self.root / 'srv/woow'
+        self.assertFalse((home / lib.USER_DONE).exists())
+        self.assertFalse((home / lib.USER_RUNNING).exists())
+        self.runner.release_rc = {}
+        self.user_boot(release).user_phase()
+        ran = [c[2] for c in self.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
+        self.assertEqual(ran.count('apps'), 1)
+        self.assertEqual(ran.count('office'), 2)
+        self.assertTrue((home / lib.USER_DONE).is_file())
+
+    def test_pulled_image_fails_the_user_phase(self):
+        self.runner.images = ['a' * 64, 'b' * 64]
+        with self.assertRaises(fb.Failure):
+            self.user_boot(self.release()).user_phase()
+        self.assertFalse((self.root / 'srv/woow' / lib.USER_DONE).exists())
+
+    def test_login_check_hides_the_initial_password_only_after_it_changed(self):
+        self.boot().run()
+        self.assertEqual(self.boot().login_check()['banner'], 'kept until the initial password is changed')
+        self.assertTrue((self.root / fb.GDM_BANNER).exists())
+        (self.root / 'etc/shadow').write_text('woow:$6$new:19500:0:99999:7:::\n')
+        self.assertEqual(self.boot().login_check()['banner'], 'removed')
+        self.assertFalse((self.root / fb.GDM_BANNER).exists())
+        handover = json.loads((self.root / fb.HANDOVER / 'device-handover.json').read_text())
+        self.assertIsNone(handover['initial_password'])
+
+    def test_system_phases_require_root(self):
+        if os.geteuid() == 0:
+            self.skipTest('running as root')
+        self.assertEqual(fb.main(['identity']), 2)
+        self.assertEqual(fb.main(['run']), 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

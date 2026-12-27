@@ -1,0 +1,15 @@
+[Unit]
+Description=WOOW golden image: this device's own identities (first boot)
+Documentation=https://github.com/WOOWTECH/Woow_ubuntu_version_control/blob/main/distribution/docs/golden-image.md
+After=local-fs.target systemd-machine-id-commit.service
+Before=ssh.service display-manager.service rustdesk.service tailscaled.service
+ConditionPathExists=!/var/lib/woow-image/first-boot.done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/lib/woow-image/first-boot.py identity
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

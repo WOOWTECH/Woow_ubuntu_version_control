@@ -1,0 +1,18 @@
+[Unit]
+Description=WOOW golden image: per-device secrets and first start of the applications
+Documentation=https://github.com/WOOWTECH/Woow_ubuntu_version_control/blob/main/distribution/docs/golden-image.md
+Requires=woow-first-boot-identity.service
+After=woow-first-boot-identity.service network-online.target systemd-user-sessions.service rustdesk.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/woow-image/first-boot.done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I /usr/local/lib/woow-image/first-boot.py run
+# The script removes its temporary sudo grant itself; this also covers a crash.
+ExecStopPost=/bin/rm -f /etc/sudoers.d/woow-first-boot
+TimeoutStartSec=6h
+
+[Install]
+WantedBy=multi-user.target

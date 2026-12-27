@@ -1,0 +1,7 @@
+[Unit]
+Description=WOOW golden image: hide the initial password after it has been changed
+ConditionPathExists=/var/lib/woow-image/handover/initial-password-shown
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/woow-image/first-boot.py login-check

@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "description": "What first-boot.py does on every flashed device. Identities are created by the system phase; per-device service secrets come from re-running the release installer actions as the service account, from the preinstalled images, with no image pulls.",
+  "hostname_prefix": "woow",
+  "network_wait_seconds": 900,
+  "user_manager_wait_seconds": 300,
+  "step_timeout_seconds": 5400,
+  "account": {
+    "mode": "expire-random",
+    "show_on_login_screen": true,
+    "note": "The service account gets a new random password that must be changed at the first login. It is stored root-only in the handover file and shown on the local login screen until it is changed."
+  },
+  "identity": {
+    "ssh_host_keys": true,
+    "snakeoil_certificate": true,
+    "rustdesk_password": true
+  },
+  "user_steps": [
+    {"id": "device-record", "builtin": "device-record", "summary": "New device ID and this device's LAN address for the release installer."},
+    {"id": "apps", "release_action": "apps", "address": true, "summary": "Re-run every application package installer: new Podman secrets, fresh databases, new admin accounts."},
+    {"id": "office", "release_action": "office", "address": true, "summary": "Collabora secret and the device address for WOPI."},
+    {"id": "native", "release_action": "native", "summary": "New Pi Web password; Pi programs from the cached artifact."},
+    {"id": "cockpit", "release_action": "cockpit", "address": true, "summary": "Pi Web gateway and Cockpit origins for this device's address."},
+    {"id": "mcp", "release_action": "mcp", "summary": "New MCP management tokens."},
+    {"id": "local-links", "release_action": "local-links", "summary": "HA to EMQX with the new MQTT password; native Pi to local Omnigent with the new operator password."},
+    {"id": "backup-catalog", "release_action": "backup-catalog", "summary": "Backup catalog; the engine creates this device's own emergency key when first needed."}
+  ],
+  "account_gated": [
+    {"id": "headscale-ngrok", "scope": "user", "unit": "headscale-ngrok.service", "account": "this device's own ngrok account"},
+    {"id": "apporo-tunnel", "scope": "user", "unit": "apporo-cockpit-tunnel.service", "account": "this device's own Apporo tunnel identity"},
+    {"id": "piweb-public", "scope": "system", "unit": "woowtech-piweb-gateway-public.service", "account": "a public route (Cloudflare or PaaS) for this device"},
+    {"id": "piweb-vpn", "scope": "system", "unit": "woowtech-piweb-gateway-vpn.service", "account": "this device joined to the VPN"},
+    {"id": "apporo-pi-public", "scope": "system", "unit": "cockpit-apporo-pi-public.service", "account": "a public Apporo route for this device"}
+  ]
+}

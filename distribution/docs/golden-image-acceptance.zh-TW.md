@@ -1,0 +1,145 @@
+# 母片驗收清單
+
+> **只限公司內部使用。** 母片裡有內建 Google Antigravity 的 woowtechbot，也有公司私有的程式映像檔。
+> 母片檔只能放在公司內部的儲存空間；在 Google 書面同意之前，不可以公開、不可以交給客戶。
+
+每做一次母片都要照這份清單走一遍。每一項都要記錄結果（通過／不通過／沒做）和證據
+（指令輸出要把密碼遮掉，或截圖）。全部通過，或老闆書面同意例外，母片才可以使用。
+**紀錄裡絕對不要貼密碼、權杖或私鑰**；要比對密碼是否不同時，只比對 `sha256sum` 算出來的指紋。
+
+代號：`<build>` 是做母片的備用機；`<A>`、`<B>` 是用同一份母片燒出來的兩台
+（如果只有一台第二號 N100，就燒兩次，兩次的數值都記下來）。例子裡的服務帳號叫 `woow`。
+說明文件：[golden-image.zh-TW.md](golden-image.zh-TW.md)。英文版：[golden-image-acceptance.md](golden-image-acceptance.md)。
+
+## A. 準備做母片的備用機
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| A1 | 硬體 | 備用 N100，內建硬碟至少 256 GB，接有線網路 | 符合 |
+| A2 | 全新的 Ubuntu 24.04 桌面版 | `lsb_release -ds`；`dpkg -l ubuntu-desktop-minimal` | 是 24.04、有桌面、沒有手動多裝其他東西 |
+| A3 | 服務帳號 | `id woow` | 帳號存在，而且在 `sudo` 群組 |
+| A4 | 固定網路位址 | 在路由器上看 | 已幫這台保留固定位址 |
+| A5 | 體檢 | `python3 distribution/image/preflight.py` | 顯示 `Preflight passed` |
+| A6 | 映像檔材料 | 材料硬碟已接上；大小和校驗碼跟該版本的 `materials.json` 一致 | 全部一致 |
+| A7 | 程式版本 | `git rev-parse HEAD`、`git status` | 跟發佈說明寫的版本一樣，而且沒有未存的修改 |
+
+## B. 安裝
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| B1 | 先看計畫 | `build.py --dry-run --address <備用機位址>` | 工程師看過計畫；體檢通過 |
+| B2 | 安裝完成 | 執行 `build.py ...`（失敗就修好再跑，直到結束） | 最後顯示 `Build steps finished`；正式母片不能有 `[skip]` |
+| B3 | 版本驗證 | `release-verify` 步驟和 `verification.json` | `passed: true` |
+| B4 | 安裝紀錄 | `~/.local/state/woow-image/build/record.json` | `release_eligible: true`（實驗用的母片要寫下為什麼不是） |
+| B5 | 所有程式都健康 | `podman ps -a --format '{{.Names}} {{.Status}}'` | 每個都是 `Up`，沒有 `unhealthy` 或 `starting` |
+| B6 | 第一次開機程式已裝但還沒啟用 | `systemctl is-enabled woow-first-boot.service` | 顯示 `disabled`；有 `/etc/woow-image/image.json` |
+| B7 | 安裝紀錄檔是私密的 | `ls -l ~/.local/state/woow-image/build/logs` | 只有服務帳號自己能讀 |
+
+## C. 清場（seal）
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| C1 | 桌面已登出 | 從文字畫面（Ctrl+Alt+F3）或 SSH 執行 | 服務帳號沒有登入桌面 |
+| C2 | 先看要刪哪些東西 | `sudo python3 distribution/image/seal.py --dry-run` | 清單裡沒有不該刪的檔案，檢查人同意 |
+| C3 | 執行清場 | `sudo python3 distribution/image/seal.py --yes-seal-this-build-machine --poweroff` | 報告寫 `mode: build-machine`，`warnings` 是空的或已說明；自動關機 |
+| C4 | 在別台會拒絕（反向測試，在測試用虛擬機或燒錄前的第二號機） | 在沒有標記的機器上執行 `sudo python3 distribution/image/seal.py --user woow` | 顯示 `REFUSED`，什麼都沒改 |
+
+## D. 清場檢查和翻模（備用機用 Ubuntu 開機隨身碟開機）
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明 |
+| D2 | 硬碟使用中時會拒絕（反向測試） | `/mnt` 還掛著時執行 `capture.py capture --dry-run` | 顯示 `REFUSED ... in use` |
+| D3 | 翻模 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json` |
+| D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>` | `passed: true` |
+| D5 | 「只限內部」標記 | 打開說明檔（manifest） | 寫著 `internal_only: true`；檔案只放在公司內部 |
+
+## E. 燒到第二台 N100（`<A>` 用開機隨身碟開機）
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| E1 | 一定要確認（反向測試） | `--confirm-erase` 故意寫另一顆硬碟 | 顯示 `REFUSED`，什麼都沒寫 |
+| E2 | 燒錄 | `sudo python3 <隨身硬碟>/woow-image/capture.py flash --image <母片檔> --device /dev/<硬碟> --confirm-erase /dev/<硬碟>` | `raw_sha256_matches: true`、`readback_checked: true` |
+
+## F. 第一次開機（`<A>`）
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| F1 | 能開機 | 接著網路，從內建硬碟開機 | 出現登入畫面；記下到第一次開機完成花了幾分鐘 |
+| F2 | 第一次開機完成 | `sudo python3 /usr/local/lib/woow-image/first-boot.py status` | `first_boot_done: true`、`user_done: true` |
+| F3 | 沒有留下臨時權限 | `ls /etc/sudoers.d/` | 沒有 `woow-first-boot`、沒有 `woow-image-build` |
+| F4 | 顯示初始密碼並強制改密碼 | 看登入畫面上的提示，用它登入 | 系統要求設定新密碼；改完可以登入 |
+| F5 | 改完後提示消失 | 等 3 分鐘再看登入畫面 | 提示不見了；交機資料裡 `initial_password` 變成 `null` |
+| F6 | 交機資料是私密的 | `sudo ls -l /var/lib/woow-image/handover/` | 擁有者是 root，權限 `-rw-------` |
+| F7 | 開機後總檢查 | `sudo python3 /usr/local/lib/woow-image/verify.py dynamic --with-release-verify` | `passed: true` |
+| F8 | 沒有偷偷下載映像檔 | F7 裡的 `no-image-pulled` | 通過 |
+| F9 | 沒網路時第一次開機（選做，重燒一次時做） | 開機前拔網路線；等它等待一陣子後插回；`sudo systemctl restart woow-first-boot.service` | 沒網路時清楚顯示失敗原因；重新啟動後完成；密碼沒有重複產生 |
+
+## G. 身分和密碼（`<A>` 對 `<B>`、對備用機）
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| G1 | 機器身分編號 | A 和 B 都看 `cat /etc/machine-id` | 兩台不同；F7 的 `machine-id-new` 通過 |
+| G2 | SSH 主機金鑰 | `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` | A、B、備用機三者的指紋都不同 |
+| G3 | 主機名稱 | `hostname` | `woow-` 加六個字元；A、B 不同 |
+| G4 | RustDesk | `sudo rustdesk --get-id` | A、B 的 ID 不同；交機資料裡的密碼可以連線 |
+| G5 | 服務密碼 | `podman secret ls --format '{{.Name}} {{.ID}}'`、`sha256sum ~/.config/*/*.env` | 名稱一樣，但 ID 和指紋在 A、B 上都不同 |
+| G6 | Tailscale | `tailscale status` | 顯示未登入 |
+| G7 | AI 工具登入 | `ls -a ~ ~/.config` | 沒有 `.claude`、`.codex`、`.gemini`、`antigravity`，也沒有備用機帶來的瀏覽器資料 |
+| G8 | 對外通道 | `ls ~/.cloudflared ~/.config/ngrok ~/.config/apporo-cockpit-tunnel` | 不存在或是空的；`headscale-ngrok`、`apporo-cockpit-tunnel` 沒有在跑 |
+| G9 | 資料和操作紀錄 | 看桌面、文件、下載資料夾；`cat ~/.bash_history`；Cockpit 備份清單 | 都是空的，沒有備用機的操作紀錄或備份 |
+| G10 | 備用機的網路位址 | F7 裡的 `no-build-address` | 通過 |
+
+## H. 每個應用程式都能用（`<A>`）
+
+從 Cockpit 的應用程式頁（`https://<A 的位址>:9090`，用服務帳號登入）一個一個打開。
+第一次開機產生的各程式管理員帳密，在服務帳號的 `~/.config/<程式名稱>/` 檔案裡，只在機器上查看。
+
+| 編號 | 應用程式（容器） | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| H1 | Cockpit（平台） | 登入；打開應用程式頁 | 每個程式的連結都在而且打得開 |
+| H2 | Home Assistant（homeassistant、homeassistant-mcp、homeassistant-matter） | 用這台的管理員登入；設定 > 裝置與服務 | 打得開；MQTT 已連到本機 EMQX；Matter 伺服器在跑；MCP 容器健康 |
+| H3 | EMQX（woow-emqx、woow-emqx-entrance） | 用這台的密碼登入儀表板 | 打得開；用戶端清單看得到 Home Assistant |
+| H4 | n8n（n8n、n8n-worker、n8n-webhook、n8n-runners、n8n-worker-runners、n8n-postgres、n8n-valkey） | 建立擁有者或登入；做一個手動測試流程並執行 | 執行成功；七個容器都健康 |
+| H5 | LiteLLM（litellm、litellm-postgres） | `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4000/health/liveliness`；登入管理頁 | 顯示 `200`；能登入；沒有任何 AI 供應商金鑰 |
+| H6 | Hermes（hermes-agent、hermes-postgresql、hermes-redis） | 打開 Hermes 頁面 | 打得開；客戶加金鑰之前沒有任何供應商金鑰 |
+| H7 | Open Design（open-design、open-design-mcp、open-design-nginx、open-design-terminal） | 打開頁面；打開終端機 | 打得開；四個容器都健康 |
+| H8 | Omnigent（omnigent-server、omnigent-runner、omnigent-postgres） | 打開頁面；Pi 顯示已連到本機 Omnigent | 打得開；runner 已連線 |
+| H9 | Nextcloud（nextcloud-app、nextcloud-db、nextcloud-redis、nextcloud-gateway、nextcloud-office） | `curl -s http://127.0.0.1:18081/status.php`；登入；用 Nextcloud Office 新增文件打一行字 | 顯示 `"installed":true`；文件能開啟和存檔 |
+| H10 | Odoo（odoo18-web、odoo18-db、odoo18-gateway） | 打開 `/web/login`；用這台的管理員登入 | 打得開；能登入 |
+| H11 | Headscale（headscale、headplane、headscale-entrance；headscale-ngrok 要帳號） | 打開 Headplane | 打得開；`headscale-ngrok` 沒有在跑 |
+| H12 | Cloudflare 通道管理頁（woow-cf-tunnel） | 打開頁面 | 打得開；沒有設定任何通道 |
+| H13 | code-server | 打開頁面；用這台的密碼登入 | 編輯器打得開 |
+| H14 | MCP 管理（9 個 `*-mcp-admin` 容器） | `podman ps --filter name=mcp-admin` | 9 個都健康；權杖檔的指紋在 A、B 上不同 |
+| H15 | MCP 入口（woow-mcp-edge） | `podman ps --filter name=woow-mcp-edge` | 健康；私密路徑在 A、B 上不同 |
+| H16 | Cockpit 手機版（woow-cockpit-pwa、apporo-cockpit-pwa；apporo-cockpit-tunnel 要帳號） | 打開兩個手機版頁面 | 打得開；`apporo-cockpit-tunnel` 沒有在跑 |
+| H17 | woowtechbot（只限內部） | 打開頁面 | 打得開；沒有帶著備用機的 Google 登入 |
+| H18 | Pi Web 和閘道 | 在區網打開 Pi Web；用這台的密碼登入 | 打得開；Pi 版本跟清單的 `native_pi_version` 一樣；對外和 VPN 閘道保持關閉 |
+| H19 | 備份 | Cockpit 備份頁；做一次測試備份 | 清單列出各程式；產生這台自己的備份金鑰（A、B 指紋不同） |
+| H20 | 健康檢查看門狗 | `systemctl --user status podman-hc-watchdog.timer` | 啟用中 |
+| H21 | RustDesk | 從另一台電腦用交機資料裡的 ID 和密碼連線 | 連得上 |
+| H22 | Tailscale | `tailscale status` | 已安裝、未登入 |
+
+## I. 重新開機測試（`<A>`）
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| I1 | 服務會自己回來 | `sudo reboot`；等 10 分鐘；`podman ps -a` | 不需帳號的容器全部啟動而且健康 |
+| I2 | 第一次開機不會再跑 | `journalctl -b -u woow-first-boot.service` | 因條件不符被略過；交機資料沒有新密碼 |
+| I3 | 總檢查還是通過 | `sudo python3 /usr/local/lib/woow-image/verify.py dynamic` | `passed: true` |
+
+## J. 退回舊版和重新燒錄
+
+| 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
+| --- | --- | --- | --- |
+| J1 | 保留上一版母片 | 上一版 `.img.zst` 和說明檔在公司內部；`capture.py verify` | 通過 |
+| J2 | 重新燒錄 | 把同一份母片再燒一次到 `<A>` | 第一次開機重新執行；身分和密碼都換新（G1 到 G5 跟第一次不同） |
+| J3 | 客戶資料提醒 | 交機說明 | 有寫明：重燒會清掉整台機器，要先用 Cockpit 備份 |
+
+## K. 簽名
+
+| 角色 | 姓名 | 日期 | 結果 | 備註 |
+| --- | --- | --- | --- | --- |
+| 製作人（做 A 到 E） | | | | |
+| 驗收人（做 F 到 J） | | | | |
+| 老闆（同意使用；確認只在公司內部使用） | | | | |

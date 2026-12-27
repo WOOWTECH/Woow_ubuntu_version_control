@@ -14,9 +14,18 @@ jobs:
       - name: Validate immutable references and installer safety
         run: python3 -m unittest discover -s distribution/tests -v
       - name: Compile Python sources
-        run: python3 -m compileall -q distribution/installer distribution/tests
+        run: python3 -m compileall -q distribution/installer distribution/tests distribution/image
       - name: Render installation plan without changing the runner
         run: python3 distribution/installer/woow-release.py plan
+      - name: Render golden-image build plan without probing or changing the runner
+        run: python3 distribution/image/build.py --plan-only > /dev/null
+      - name: Check shell scripts
+        run: |
+          if command -v shellcheck >/dev/null; then
+            shellcheck -S warning distribution/installer/*.sh
+          else
+            echo 'shellcheck is not installed on this runner; skipped'
+          fi
   brand-plan:
     runs-on: ubuntu-24.04
     strategy:
