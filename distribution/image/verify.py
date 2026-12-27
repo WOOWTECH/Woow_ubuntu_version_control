@@ -41,7 +41,20 @@ SSH_PACKAGE_FILES = ('usr/sbin/sshd', 'usr/lib/systemd/system/ssh.socket')
 # origin checks, so the build machine's values must never serve on a device.
 PIWEB_LAUNCHER = '~/.local/share/pi-agent/piweb/lib/node_modules/@agegr/pi-web/bin/pi-web.js'
 PIWEB_ROTATION_HELPER = 'rotate-preview-secrets.js'
-PIWEB_ROTATION_CALL = 'preparePreviewSecrets('
+# A call statement of the rotation function in the launcher's code, searched after comments are removed
+# and string contents emptied (js_code): Pi Web 0.25.0 has 'if (!preparePreviewSecrets(nextDir)) return;'.
+# A plain or awaited call statement also counts; a mention in a comment or a string, the import, a
+# function or method definition do not.
+PIWEB_ROTATION_CALL = re.compile(r'''
+    (?:^|[;{}])[ \t]*                    # where a statement starts
+    (?:if[ \t]*\([ \t]*![ \t]*)?         # optionally inside the launcher's guard: if (!
+    (?:await[ \t]+)?
+    preparePreviewSecrets[ \t]*\(        # the call
+    (?![^()\n]*\)[ \t]*\{)               # not a method definition: preparePreviewSecrets(nextDir) {
+''', re.M | re.X)
+# JavaScript comments and string literals, matched in source order: '//' inside a string is not a
+# comment, and a quote inside a comment does not start a string. An unclosed block comment runs to the end.
+JS_COMMENT_OR_STRING = re.compile(r'''//[^\n]*|/\*.*?(?:\*/|\Z)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`''', re.S)
 LOG_WARN_BYTES = 64 * 1024
 LOG_FAIL_BYTES = 1024 * 1024
 IPV4 = re.compile(rb'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])')
@@ -302,11 +315,21 @@ def kept_program_dirs(ctx):
     return sorted(found)
 
 
+def js_code(text):
+    """JavaScript TEXT with its comments removed and its string literals emptied; line breaks stay."""
+    def blank(match):
+        token = match.group(0)
+        lines = '\n' * token.count('\n')
+        return token[0] * 2 + lines if token[0] in '"\'`' else ' ' + lines
+    return JS_COMMENT_OR_STRING.sub(blank, text)
+
+
 def piweb_rotation(ctx):
     """None when the tree has no Pi Web launcher, else True when the launcher replaces the preview keys at start.
 
-    Looks for the call into Pi Web's own rotation module next to the launcher
-    (bin/rotate-preview-secrets.js). Paths are followed inside the tree only.
+    Looks for a call statement of Pi Web's own rotation function in the launcher's code (not in a
+    comment or a string), with its module next to the launcher (bin/rotate-preview-secrets.js).
+    Paths are followed inside the tree only.
     """
     launcher = next((r for p in ctx.paths(PIWEB_LAUNCHER) for r in [lib.resolve_in_root(ctx.root, p)]
                      if r is not None and r.is_file()), None)
@@ -317,7 +340,7 @@ def piweb_rotation(ctx):
         text = launcher.read_text(errors='replace') if launcher.stat().st_size <= 1024 * 1024 else ''
     except OSError:
         text = ''
-    return helper is not None and helper.is_file() and PIWEB_ROTATION_CALL in text
+    return helper is not None and helper.is_file() and PIWEB_ROTATION_CALL.search(js_code(text)) is not None
 
 
 def contains(path, needle):

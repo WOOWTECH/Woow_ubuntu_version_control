@@ -245,6 +245,44 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(facts['occupied_ports'], [9090])
             self.assertTrue(facts['in_sudo_group'])
 
+    def test_gather_lists_a_swap_or_ntfs_partition_on_the_root_disk(self):
+        # gather() hands every partition capture cannot copy to no-other-partitions, also a swap partition
+        # that is not in use: /proc/swaps does not list it, so no-swap-partition cannot see it.
+        def gathered(*extra):
+            with tempfile.TemporaryDirectory() as root:
+                (Path(root) / 'etc').mkdir()
+                (Path(root) / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
+                (Path(root) / 'sys/class/block/nvme0n1p2').mkdir(parents=True)
+                (Path(root) / 'sys/class/block/nvme0n1p2/partition').write_text('2\n')
+                (Path(root) / 'sys/firmware/efi').mkdir(parents=True)
+
+                def runner(args):
+                    out = {'id': 'woow sudo\n', 'lsblk': lsblk(*UBUNTU_DEFAULT, *extra)}.get(args[0], '')
+                    return subprocess.CompletedProcess(args, 0, out, '')
+
+                return preflight.gather(root=root, home='/srv/woow', runner=runner, port_probe=lambda port: False,
+                                        mountinfo=MOUNTINFO, swaps=SWAPS)
+
+        def checks(facts):
+            return {c['name']: c for c in preflight.evaluate(facts)['checks']}
+
+        control = gathered()
+        self.assertEqual(control['root_disk_other_partitions'], [])
+        failed_before = {name for name, c in checks(control).items() if not c['ok']}
+        self.assertNotIn('no-other-partitions', failed_before)
+        for fstype, parttype in (('swap', LINUX_SWAP), ('ntfs', BASIC_DATA)):
+            facts = gathered(('/dev/nvme0n1p3', 'part', fstype, '/dev/nvme0n1', parttype))
+            self.assertEqual(facts['root_disk_other_partitions'],
+                             [{'name': '/dev/nvme0n1p3', 'fstype': fstype, 'parttype': parttype}], fstype)
+            self.assertEqual(facts['root_disk_ext_partitions'], ['/dev/nvme0n1p2'], fstype)
+            self.assertEqual(facts['swap_partitions'], [], fstype)
+            found = checks(facts)
+            self.assertIs(found['no-other-partitions']['ok'], False, fstype)
+            self.assertIn(f'found /dev/nvme0n1p3 ({fstype}, type {parttype})', found['no-other-partitions']['detail'], fstype)
+            # only no-other-partitions changes: the other layout checks and no-swap-partition still pass
+            self.assertEqual({name for name, c in found.items() if not c['ok']} - failed_before, {'no-other-partitions'},
+                             fstype)
+
 
 def args(**kw):
     base = dict(materials=Path('/mnt/materials/images'), address=None, brand=None, dry_run=True, plan_only=False,

@@ -130,7 +130,7 @@ All tools are Python 3 standard library only and live in `distribution/image/`.
 | `capture.py verify` / `flash` | any / live USB on the target | `verify` checks both checksums, searches the image for the canary again, and checks the disk inside the image like capture does (layout, seal state and traces of a start). For that it decompresses into a sparse temporary copy in `--work-dir` (default: the image folder; it must exist and needs free space for the used part of the disk plus 1 GiB, otherwise verify reports a problem and does not pass) and always deletes it. `flash` writes the image only when the disk path is repeated with `--confirm-erase`, holds the disk exclusively, flushes and reads it back. |
 | `first-boot.py` + `systemd/*.service` | every flashed device, automatically | Refuses unless the disk carries a sealed image and no build marker. `identity`: first changes the seal record to `"state": "booted"` (before anything else, so this disk can never be captured again), then the new machine-id check, grows the root partition onto a larger disk, SSH host keys only when the release keeps SSH (by default it creates none and never unmasks SSH), certificate, hostname `woow-xxxxxx`, a new service-account password that must be changed at the first login. `run`: new RustDesk password, then the user phase through `runuser` with a temporary sudo rule (checked with `visudo -cf` in a private temporary file, then installed with mode 0440): new device record, then the release installer actions from `first-boot-plan.json` using the preinstalled images (no pulls), checks that no image was added, then opens the gates and starts the account-free services. The user phase refuses unless the seal record says `booted`. Each step leaves a marker; an interrupted first boot resumes. |
 | `verify.py dynamic` | flashed device after first boot, with sudo | Seal record `booted` (`seal-state-booted`), new identities, SSH still masked with nothing listening on TCP port 22 (`ssh-masked`, `no-ssh-listener`; `ssh-host-keys-absent` warns about host keys made on the device and fails on a build machine key; `ssh-host-keys-new` instead when the release keeps SSH), all non-account containers running and healthy, account services still off, no image pulled, no build address left, Tailscale not joined, the root partition fills the disk; `--with-release-verify` also runs `woow-release.py verify`. |
-| `lock-from-host.py` | reference machine, read-only | Writes a candidate lock in the rc1 lock format plus a gaps report; refuses to write a lock that would contain host details. |
+| `lock-from-host.py` | reference machine, read-only | Writes a candidate lock in the rc1 lock format plus a gaps report; refuses to write a lock that would contain host details (addresses, host or user names, home paths, e-mails), a token-shaped value or private key, or an entry of the optional local deny list `WOOW_HOST_DENYLIST` (this machine's own names, comma-separated; set only in the environment, never written into the repository; reported by position, never by value). |
 
 ## Step by step
 
@@ -361,8 +361,10 @@ and `ssh-host-keys-absent` as a warning on that device; record the exception.
   in the image (from the build machine's last Pi Web start) never serve on a device:
   each device gets its own at its first Pi Web start, and new ones at every restart.
   `verify.py static` fails `piweb-preview-key-rotation` when the kept Pi Web launcher
-  no longer replaces the keys before it starts. Seal must not delete these files: Pi
-  Web refuses to start without them. The server-action key (`encryptionKey` in
+  no longer replaces the keys before it starts (it looks for a call statement in the
+  launcher's code: a call that is commented out or only in a string does not count).
+  Seal must not delete these files: Pi Web refuses to start without them. The
+  server-action key (`encryptionKey` in
   `.next/server/server-reference-manifest.json`) is a per-build value that nothing
   uses: Pi Web has no server actions. It is accepted as it is.
 - The EFI system partition is copied as it is (seal deletes nothing there).

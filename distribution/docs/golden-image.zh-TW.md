@@ -209,7 +209,8 @@ LVM、加密、NTFS、exFAT、看不出內容的）都沒辦法不帶著刪掉�
   當作第二道保險。所以母片裡的值（做母片那台最後一次啟動 Pi Web 時產生的）在新機器上不會被用到：
   每台機器第一次啟動 Pi Web 時就換成自己的，之後每次重新啟動都會再換。
   `verify.py static` 如果發現保留下來的 Pi Web 啟動程式不再更換這些金鑰，就判定
-  `piweb-preview-key-rotation` 不合格。清場不可以刪掉這兩個檔案：少了它們 Pi Web 會拒絕啟動。
+  `piweb-preview-key-rotation` 不合格（它只認程式碼裡真的呼叫；被註解掉、或只寫在字串裡的呼叫都不算）。
+  清場不可以刪掉這兩個檔案：少了它們 Pi Web 會拒絕啟動。
   `.next/server/server-reference-manifest.json` 裡的 server action 金鑰是每次編譯固定的值，
   但沒有任何地方用到（Pi Web 沒有 server action），所以照原樣接受。
 - 開機用的小分割區（EFI）會原樣複製，清場不會刪那裡的東西。

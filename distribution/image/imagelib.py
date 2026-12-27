@@ -96,6 +96,10 @@ HOST_DETAIL_PATTERNS = {
     'email': re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'),
     'home-path': re.compile(r'(?<![\w.-])/(?:home|Users)/[A-Za-z0-9._-]+'),
 }
+# Optional deny list of this machine's own names (host names, nicknames, domains), comma-separated in
+# this environment variable. It is local only: read at every check, never written into the repository,
+# matched case-insensitively as plain text and reported by its position in the list, never by value.
+HOST_DENYLIST_ENV = 'WOOW_HOST_DENYLIST'
 
 
 class Refusal(Exception):
@@ -422,12 +426,27 @@ def scan_secret_patterns(path, limit=1024 * 1024):
     return sorted(name for name, pattern in SECRET_PATTERNS.items() if pattern.search(data))
 
 
+def host_denylist(environ=None):
+    """Entries of the local deny list (WOOW_HOST_DENYLIST, comma-separated); blank entries are ignored."""
+    raw = (os.environ if environ is None else environ).get(HOST_DENYLIST_ENV) or ''
+    return [entry.strip() for entry in raw.split(',') if entry.strip()]
+
+
 def host_detail_findings(text, extra=()):
-    """Names of host-detail patterns (and literal extra values) present in text."""
+    """Names of what must not leave this machine and is present in text, never the values themselves.
+
+    Host-detail patterns, secret patterns (tokens and private keys, SECRET_PATTERNS), literal extra
+    values (reported by their label) and the entries of the local deny list (reported as
+    'local-denylist-<n>', n counted from 1 in WOOW_HOST_DENYLIST).
+    """
     found = sorted(name for name, pattern in HOST_DETAIL_PATTERNS.items() if pattern.search(text))
+    data = text.encode('utf-8', 'replace')
+    found += sorted(name for name, pattern in SECRET_PATTERNS.items() if pattern.search(data))
     for label, value in extra:
         if value and value in text:
             found.append(label)
+    folded = text.casefold()
+    found += [f'local-denylist-{number}' for number, entry in enumerate(host_denylist(), 1) if entry.casefold() in folded]
     return found
 
 

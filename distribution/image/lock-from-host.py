@@ -5,9 +5,12 @@ It reads the running containers and their images, the pinned package checkouts
 (~/.config/<app>/package-dir, ~/woow-<name>-<sha12>, ~/Woow_* clones), the
 platform package versions and the native Pi artifact, and writes a lock with the
 same keys as distribution/releases/2026.11.15-rc1/lock.json. The lock never
-contains host details (addresses, host or user names, home paths, e-mails); the
-writer refuses if it would. Everything that could not be tied to a source and
-commit with confidence goes to a separate gaps report instead of the lock.
+contains host details (addresses, host or user names, home paths, e-mails),
+token-shaped values or private keys, or an entry of the optional local deny list
+WOOW_HOST_DENYLIST (comma-separated names of this machine, never written into
+the repository); the writer refuses if it would. Everything that could not be
+tied to a source and commit with confidence goes to a separate gaps report
+instead of the lock.
 
 Nothing on the host is changed: only podman ps/inspect, git rev-parse/status
 (without optional locks), dpkg-query and file reads. --online additionally asks
@@ -459,7 +462,8 @@ def main(argv=None):
     text = json.dumps(lock, indent=2) + '\n'
     found = lib.host_detail_findings(text, extra)
     if found:
-        print('REFUSED: the lock would contain host details: ' + ', '.join(sorted(set(found))), file=sys.stderr)
+        print('REFUSED: the lock would contain host details or secret values: ' + ', '.join(sorted(set(found))),
+              file=sys.stderr)
         return 3
     if lib.exists(args.output) and args.output.is_symlink():
         print('REFUSED: output is a symlink', file=sys.stderr)

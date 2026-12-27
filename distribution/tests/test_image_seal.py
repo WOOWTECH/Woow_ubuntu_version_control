@@ -455,6 +455,18 @@ class SealTests(unittest.TestCase):
             self.assertEqual(name in result['failed'], fails, state)
             if fails:
                 self.assertIn('dpkg status "' + state + '"', next(c['detail'] for c in result['checks'] if c['name'] == name))
+        # dpkg can list a package in more than one stanza (one per architecture): a stanza other than
+        # 'not-installed' counts in any position, here configuration files left behind
+        purged = '\nPackage: popularity-contest\nStatus: purge ok not-installed\nArchitecture: amd64\n'
+        left = '\nPackage: popularity-contest\nStatus: deinstall ok config-files\nArchitecture: i386\nVersion: 1.77ubuntu1\n'
+        for order, stanzas in (('not-installed first', (purged, left)), ('config-files first', (left, purged))):
+            status.write_text(other + ''.join(stanzas))
+            result = verify.static_checks(context())
+            self.assertIn(name, result['failed'], order)
+            self.assertIn('dpkg status "deinstall ok config-files"',
+                          next(c['detail'] for c in result['checks'] if c['name'] == name), order)
+        status.write_text(other + purged + purged.replace('amd64', 'i386'))
+        self.assertTrue(verify.static_checks(context())['passed'])  # not-installed in every stanza
         status.write_text(other)
         self.assertTrue(verify.static_checks(context())['passed'])
 
@@ -479,14 +491,36 @@ class SealTests(unittest.TestCase):
         self.assertEqual(check()['status'], 'pass')
         self.assertIn('before every start', check()['detail'])
         self.assertNotIn(fake_id, json.dumps(result))  # the keys themselves are never read or shown
+        imported = 'const { preparePreviewSecrets } = require("./rotate-preview-secrets");\n'
         older = {'no rotation (before 0.25.0)': 'function start(nextDir) {\n  spawnNext();\n}\n',
-                 'imported but never called': 'const { preparePreviewSecrets } = require("./rotate-preview-secrets");\n'
-                                              'spawnNext();\n'}
+                 'imported but never called': imported + 'spawnNext();\n',
+                 # only a call in the code rotates: comments are removed and strings emptied before the search
+                 'call commented out with //': imported + 'function start(nextDir) {\n'
+                                               '  // if (!preparePreviewSecrets(nextDir)) return;\n  spawnNext();\n}\n',
+                 'call inside a /* */ comment': imported + '/*\nfunction start(nextDir) {\n'
+                                                '  if (!preparePreviewSecrets(nextDir)) return;\n}\n*/\nspawnNext();\n',
+                 'call commented out after an unclosed /*': imported + 'spawnNext();\n/*\n'
+                                                            'if (!preparePreviewSecrets(nextDir)) return;\n',
+                 'call only in strings': imported + 'const help = `\n  if (!preparePreviewSecrets(nextDir)) return;\n`;\n'
+                                         'console.log("; preparePreviewSecrets(nextDir);");\nspawnNext();\n',
+                 'only a definition': 'function preparePreviewSecrets(nextDir) {\n  return true;\n}\nspawnNext();\n',
+                 'only a method of that name': 'class Rotator {\n  preparePreviewSecrets(nextDir) {\n    return true;\n'
+                                               '  }\n}\nspawnNext();\n'}
         for case, text in older.items():
             launcher.write_text(text)
             result = verify.static_checks(context())
             self.assertIn(name, result['failed'], case)
             self.assertIn('needs Pi Web 0.25.0 or later', check()['detail'], case)
+        # comment and string markers elsewhere do not hide a real call statement
+        for case, text in {'a /* and a // inside strings and comments first':
+                           'const docs = "https://docs.example.test/*"; // see /* there\n' + rotating,
+                           'the guard on one line': imported + 'function start(nextDir) { '
+                                                    'if (!preparePreviewSecrets(nextDir)) return; spawnNext(); }\n',
+                           'a plain call statement': imported + 'preparePreviewSecrets(nextDir);\nspawnNext();\n',
+                           'an awaited call statement': imported + 'async function start(nextDir) {\n'
+                                                        '  await preparePreviewSecrets(nextDir);\n}\n'}.items():
+            launcher.write_text(text)
+            self.assertEqual(check()['status'], 'pass', case)
         launcher.write_text(rotating)
         helper.unlink()
         self.assertIn(name, verify.static_checks(context())['failed'])  # the call has nothing to call
