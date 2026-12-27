@@ -223,7 +223,7 @@ def evaluate(folder, commit=None, stage=1):
     c.ok('VM-CI-SCOPE', 'build.py refuses --ci-scope without --ci-throwaway-vm (in the build VM)',
          None if scope is None else (scope.get('exit_code') == 2 and scope.get('refused')), 'build', json.dumps(scope))
     c.ok('B1', 'Dry run', None if dry is None else bool((dry.get('preflight') or {}).get('passed')), 'build',
-         'build.py --dry-run (CI scope stage1): plan printed, preflight passed')
+         f'build.py --dry-run (CI scope stage{stage}): plan printed, preflight passed')
     record = res.load('build-record.json')
     if record is None:
         c.ok('B2', 'Build finished', None, 'build', 'no build record')
@@ -511,7 +511,8 @@ def evaluate(folder, commit=None, stage=1):
         c.add('H1', 'Cockpit (platform)', 'partial' if http1.get('cockpit') == 200 else 'fail', 'device',
               f"http://127.0.0.1:9090/ping -> {http1.get('cockpit')}; logging in and the application list need a browser")
         c.add('H16', 'Cockpit PWA', 'partial' if http1.get('cockpit-pwa') == 200 else 'fail', 'device',
-              f"woow-cockpit-pwa -> {http1.get('cockpit-pwa')}; the apporo PWA and apporo-cockpit-tunnel are not in stage 1")
+              f"woow-cockpit-pwa -> {http1.get('cockpit-pwa')}; the apporo PWA and apporo-cockpit-tunnel are outside the CI "
+              "scopes (component-apporo-ingress)")
         lock_pi = None
         try:
             lock_pi = json.loads((Path(__file__).resolve().parents[2] / 'releases' / str(release) / 'lock.json')
@@ -551,7 +552,8 @@ def evaluate(folder, commit=None, stage=1):
     else:
         dropins = all('10-woow-account-gate.conf' in g['dropins'] and g['gate_condition_names_marker'] for g in gates)
         c.add('F12', 'An account service starts once its account is set up', 'not-covered' if dropins else 'fail', 'device',
-              f"none of the {len(gates)} account-gated units is installed in stage 1 ({', '.join(g['unit'] for g in gates)}); "
+              f"none of the {len(gates)} account-gated units is installed in stage {stage} "
+              f"({', '.join(g['unit'] for g in gates)}); "
               f"their gate drop-ins name the .ready marker: {dropins}")
     code, _, err = res.wrapped('negative-f14-dry.json')
     code2, _, err2 = res.wrapped('negative-f14-real.json')
