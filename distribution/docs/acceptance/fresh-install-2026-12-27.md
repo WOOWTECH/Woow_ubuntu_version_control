@@ -37,8 +37,9 @@ harness and the per-package entries: [`distribution/ci/fresh-install/`](../../ci
 5. Credentials are generated inside the job by the packages themselves. From head `666b035f6b23`
    every line of every value gets its own `::add-mask::` (and so do credential-like `key = value`
    values and CSV columns), a guard lets nothing else reach the console before the masks are
-   registered, and after each run `public-logs.sh` checks the run's public job logs; the log files
-   are scrubbed before anything is printed or kept. Up to `fea0b2c5630b` multi-line values were not
+   registered, and `public-logs.sh`, a tool run by hand after a run (nothing runs it
+   automatically), checks a run's public job logs; the log files are scrubbed before anything is
+   printed or kept. Up to `fea0b2c5630b` multi-line values were not
    masked properly: see "Throwaway credentials in four public logs of run 1" below.
 
 A job passes only when every required step exits 0 and the checks find no problem (see "How a job
@@ -80,9 +81,9 @@ recorded). Nothing was re-run for this.
   run is red only because of its [public-logs
   job](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161214363131):
   through its token it got no log of the run's own, already finished jobs (six attempts per job, 10
-  s apart), so it found no collect step. The same check run after the run (`public-logs.sh
+  s apart), so it found no collect step. The same check run by hand after the run (`public-logs.sh
   52135114934`) passed for both job logs; the job was then removed from the workflow, and the check
-  is now a step to run after a run (see the harness README).
+  is now a tool run by hand after a run, not an automatic step (see the harness README).
 
 Two runs repeated work that had already passed, one runner each: hc-watchdog in run 3, as the
 end-to-end check of that head's harness changes (the install-step guard, the recipe guard and the
@@ -95,7 +96,7 @@ passed entry: the masking fix is checked by a self-test and by a new entry.
 | n8n | Woow_podman_n8n | `0c8ac412d0aa` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529096) | install-first-run, install (smoke: "all checks passed"; queue mode with webhook processor, 7 containers), checks |
 | emqx-lock | Woow_podman_emqx | `937ab4b15fb7` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529087) | install (`--without-ngrok`, smoke), checks (5 broker ports, dashboard 200) |
 | emqx-main | Woow_podman_emqx | `25a2352d24a7` (main head at 2026-12-27T12:15Z; still the head at 14:17Z) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529162) | install (smoke), settings-engine (`scripts/settings.py get`: engine = the vendored engine version), checks |
-| emqx-backport | Woow_podman_emqx | `937ab4b15fb7` (lock) + the cleanup line of `a0f1eac0f295` as a recorded backport (what the first image ships) | **pass** | [run 7](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252557) | backport (blob checked; the line added after `[Service]`), install (smoke), backport-in-unit (the line once, right after `[Service]`, in the installed `emqx.container`, and once in the generated `emqx.service`), leftover-joiner (a leftover broker with a dependent entrance container: without the line `emqx.service` did not start, exit status 125, and the leftovers stayed; with the line both units started and both containers were healthy; smoke 16 passed, 0 failed, 1 warning: the package's own note that `podman inspect` shows the env-type dashboard secret), checks |
+| emqx-backport | Woow_podman_emqx | `937ab4b15fb7` (lock) + the cleanup line of `a0f1eac0f295` as a recorded backport (the EMQX unit as the first image ships it: one part of that image, not the whole image) | **pass** | [run 7](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252557) | backport (blob checked; the line added after `[Service]`), install (smoke), backport-in-unit (the line once, right after `[Service]`, in the installed `emqx.container`, and once in the generated `emqx.service`), leftover-joiner (a leftover broker with a dependent entrance container: without the line `emqx.service` did not start, exit status 125, and the leftovers stayed; with the line both units started and both containers were healthy; smoke 16 passed, 0 failed, 1 warning: the package's own note that `podman inspect` shows the env-type dashboard secret), checks |
 | homeassistant | Woow_podman_homeassistant | `b0de21826827` (lock = PR #7 merge) | **pass** (with a stand-in image) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529147) | install-first-run, install (`--with-matter --without-mcp`, smoke), checks (`/manifest.json` 200) |
 | litellm | Woow_podman_litellm | `a8e6d748b2ae` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529077) | install (image built from the pinned commit, smoke), checks (`/health/liveliness` 200) |
 | hermes | Woow_podman_hermes | `4fb676c93285` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529120) | install (`--no-llm`, image built in the job, smoke), checks (`/health` 200) |
@@ -114,9 +115,11 @@ passed entry: the masking fix is checked by a self-test and by a new entry.
 
 Images in the passed jobs: every container that runs a public locked image ran **exactly the locked
 image ID** (checked per container). Run 1's result files label n8n-webhook, n8n-worker and
-n8n-worker-runners "built in this job or the package default" although they ran the locked n8n
-image ID (pulled by digest for the n8n container); from `666b035f6b23` `checks.py` labels such
-containers "lock digest". Locally built images (litellm, hermes-agent, nextcloud-app,
+n8n-worker-runners "built in this job or the package default" although n8n-webhook and n8n-worker
+ran the locked n8n image ID (`c8d7cd6bf08e`, pulled by digest for the n8n container) and
+n8n-worker-runners the locked n8n-runners image ID (`28c5a510d762`, pulled by digest for the
+n8n-runners container); from `666b035f6b23` `checks.py` labels such containers "lock digest".
+Locally built images (litellm, hermes-agent, nextcloud-app,
 open-design*, headscale, headplane, woow-cf-tunnel, the 9 MCP admins) were built in the job from
 the pinned public commit; their image IDs differ from the reference machine's because these builds
 are not byte-reproducible.
@@ -150,12 +153,12 @@ plus the value of every credential-like `key = value` or `key: value` line and e
 credential-like CSV column; the joined multi-line value is used only to scrub the log files. Until
 the masks are registered, the guard (`credentials.py guard`) lets nothing but mask commands and the
 "masked N" line reach the console; any other line is withheld and fails the step, and no log is
-printed or kept. After a run, `public-logs.sh` reads the run's public job logs and fails when
-anything is shown between the start of a collect step and its "masked N" line (run 7 had this check
-as a job of the run; that job got no job log of its own run, so it became a step to run after a
-run). Unit tests: `distribution/tests/test_fresh_install_credentials.py`.
+printed or kept. `public-logs.sh`, a tool run by hand after a run (nothing runs it automatically),
+reads the run's public job logs and fails when anything is shown between the start of a collect
+step and its "masked N" line (run 7 had this check as a job of the run; that job got no job log of
+its own run, so it became a tool to run by hand after a run). Unit tests: `distribution/tests/test_fresh_install_credentials.py`.
 
-**Checked in run 7.** The self-test passed all seven checks. Three multi-line podman secrets of the EMQX, code-server and Odoo shapes, an env file and five values generated in the job gave 18 strings that must be masked; the inner `collect.sh` printed 18 single-line mask commands and nothing else before its "masked 21" line, with no mask missing; the log of a container that printed the secrets was collected and scrubbed; none of the 3 collected files held a secret line or value; and the guard stopped the output of the old masking code (negative control). In the public logs, the job's own collect step showed only "masked 21 generated credential values (18 single-line masks)" before its logs, and emqx-backport's only "masked 6 generated credential values (5 single-line masks)"; `public-logs.sh` over both job logs: nothing shown before "masked N". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252402).
+**Checked in run 7.** The self-test passed all seven checks. Three multi-line podman secrets of the EMQX, code-server and Odoo shapes, an env file and five values generated in the job gave 18 strings that must be masked; the inner `collect.sh` printed 18 single-line mask commands and nothing else before its "masked 21" line, with no mask missing; the log of a container that printed the secrets was collected and scrubbed; none of the 3 collected files held a secret line or value; and the guard stopped the output of the old masking code (negative control). In the public logs, the job's own collect step showed only "masked 21 generated credential values (18 single-line masks)" before its logs, and emqx-backport's only "masked 6 generated credential values (5 single-line masks)"; `public-logs.sh` over both job logs (run by hand after the run): nothing shown before "masked N". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252402).
 
 ## Package defects found
 
@@ -404,10 +407,11 @@ MAC when the answers came back.
 - **EMQX as the first image ships it**: emqx-lock tested `937ab4b` alone. The decided first image
   adds the upstream cleanup line of `a0f1eac` as a recorded backport (this supersedes the earlier
   "never re-applied" wording, which meant the reference machine's hand-made variant: that is still
-  never copied). The new entry emqx-backport covers that combination (run 7, pass), including a
-  broker start with a leftover entrance container made by hand; not covered: ngrok, a real unclean
-  shutdown, and the first image build's own patch step (there the build applies the backport; here
-  `apply-backport.py` applies the same recorded line to the same blob).
+  never copied). The new entry emqx-backport covers that combination, the EMQX unit of the first
+  image and not the rest of that image (run 7, pass), including a broker start with a leftover
+  entrance container made by hand; not covered: ngrok, a real unclean shutdown, and the first image
+  build's own patch step (there the build applies the backport; here `apply-backport.py` applies the
+  same recorded line to the same blob).
 - **The signed release path of the MCP admins**: they were installed with
   `manage.sh install --skip-release-signature`, whose gate only checks the image labels against the
   clean checkout; the signed path (`--release-manifest` and `--source-checkout`) never ran.

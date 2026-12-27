@@ -30,7 +30,7 @@
    active；沒有失敗的使用者單元。
 5. 帳密由套件自己在 job 裡產生。從 head `666b035f6b23` 起，每個值的每一行都各有一個 `::add-mask::`
    （看起來像帳密的 `key = value` 的值和 CSV 欄位也是）；遮蔽登記完成之前，守門程式不讓其他任何內容出現在
-   主控台；每一輪結束後由 `public-logs.sh` 檢查這一輪的公開 job 日誌；日誌檔在印出或保留之前先清掉這些值。到
+   主控台；`public-logs.sh` 是一輪結束後手動執行的工具（不會自動執行），用來檢查那一輪的公開 job 日誌；日誌檔在印出或保留之前先清掉這些值。到
    `fea0b2c5630b` 為止，多行的值沒有正確遮蔽：見下方「第 1 輪有四份公開日誌含拋棄式帳密」。
 
 只有所有必要步驟都結束碼 0、而且檢查沒發現問題，job 才算通過（見
@@ -60,7 +60,7 @@ homeassistant）不是步驟，所以沒有檢查結果；沒有「必要的安�
 - 第 6 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122509044>（head `deebc1f891ea`）：在另一台全新 runner 上再跑一次 bridge MAC 實驗，同時端到端檢查
   更嚴格的 runner 準備步驟（通過：Podman = 版本鎖、預設儲存路徑、cgroup v2 加 systemd）。
 - 第 7 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934>（head `666b035f6b23`），非作者驗收之後的修正輪：遮蔽自我測試（`experiment:mask`）和新的
-  項目 emqx-backport。兩者都通過，summary job 也通過。這一輪是紅的，只是因為它的 [public-logs job](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161214363131)：它用自己的 token 拿不到這一輪自己、已經結束的 job 的日誌（每個 job 試 6 次、間隔 10 秒），所以找不到 collect 步驟。同樣的檢查在這一輪結束後執行（`public-logs.sh 52135114934`），兩份 job 日誌都通過；之後這個 job 從 workflow 移除，這項檢查改成在每一輪結束後執行（見測試工具說明）。
+  項目 emqx-backport。兩者都通過，summary job 也通過。這一輪是紅的，只是因為它的 [public-logs job](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161214363131)：它用自己的 token 拿不到這一輪自己、已經結束的 job 的日誌（每個 job 試 6 次、間隔 10 秒），所以找不到 collect 步驟。同樣的檢查在這一輪結束後手動執行（`public-logs.sh 52135114934`），兩份 job 日誌都通過；之後這個 job 從 workflow 移除，這項檢查改成一輪結束後手動執行的工具，不是自動的步驟（見測試工具說明）。
 
 有兩輪重跑了已經通過的項目，各用一台 runner：第 3 輪的 hc-watchdog，用來端到端檢查該 head 的測試工具修改
 （安裝步驟檢查、recipe 檢查和主機名稱清除會影響每個 job）；第 6 輪的 bridge MAC 實驗，用來在另一群 runner 上
@@ -72,7 +72,7 @@ homeassistant）不是步驟，所以沒有檢查結果；沒有「必要的安�
 | n8n | Woow_podman_n8n | `0c8ac412d0aa`（版本鎖） | **通過** | [第 1 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529096) | install-first-run、install（smoke：「all checks passed」；queue 模式加 webhook 處理器，7 個容器）、檢查 |
 | emqx-lock | Woow_podman_emqx | `937ab4b15fb7`（版本鎖） | **通過** | [第 1 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529087) | install（`--without-ngrok`，smoke）、檢查（5 個 broker 埠，儀表板 200） |
 | emqx-main | Woow_podman_emqx | `25a2352d24a7`（2026-12-27T12:15Z 的 main 最新提交；14:17Z 再查仍是最新） | **通過** | [第 1 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529162) | install（smoke）、settings-engine（`scripts/settings.py get`：引擎版本等於套件內附的引擎版本）、檢查 |
-| emqx-backport | Woow_podman_emqx | `937ab4b15fb7`（版本鎖）加上 `a0f1eac0f295` 的清理指令，作為有記錄的回移（第一版映像實際出貨的組合） | **通過** | [第 7 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252557) | backport（檢查 blob；在 `[Service]` 後加上那一行）、install（smoke）、backport-in-unit（安裝後的 `emqx.container` 裡那一行出現一次、緊接在 `[Service]` 後，產生的 `emqx.service` 裡也出現一次）、leftover-joiner（留下的 broker 加上依附它的 entrance 容器：沒有那一行時 `emqx.service` 啟動失敗，結束狀態 125，殘留容器還在；有那一行時兩個 unit 都啟動、兩個容器都健康；smoke 16 項通過、0 項失敗、1 項警告：套件自己註明 `podman inspect` 會顯示 env 類型的儀表板 secret）、檢查 |
+| emqx-backport | Woow_podman_emqx | `937ab4b15fb7`（版本鎖）加上 `a0f1eac0f295` 的清理指令，作為有記錄的回移（第一版映像裡 EMQX 這個單元的出貨組合：只是映像的一部分，不是整個映像） | **通過** | [第 7 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252557) | backport（檢查 blob；在 `[Service]` 後加上那一行）、install（smoke）、backport-in-unit（安裝後的 `emqx.container` 裡那一行出現一次、緊接在 `[Service]` 後，產生的 `emqx.service` 裡也出現一次）、leftover-joiner（留下的 broker 加上依附它的 entrance 容器：沒有那一行時 `emqx.service` 啟動失敗，結束狀態 125，殘留容器還在；有那一行時兩個 unit 都啟動、兩個容器都健康；smoke 16 項通過、0 項失敗、1 項警告：套件自己註明 `podman inspect` 會顯示 env 類型的儀表板 secret）、檢查 |
 | homeassistant | Woow_podman_homeassistant | `b0de21826827`（版本鎖 = PR #7 合併） | **通過**（用替代映像） | [第 1 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529147) | install-first-run、install（`--with-matter --without-mcp`，smoke）、檢查（`/manifest.json` 200） |
 | litellm | Woow_podman_litellm | `a8e6d748b2ae`（版本鎖） | **通過** | [第 1 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529077) | install（映像從鎖定提交建置，smoke）、檢查（`/health/liveliness` 200） |
 | hermes | Woow_podman_hermes | `4fb676c93285`（版本鎖） | **通過** | [第 1 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529120) | install（`--no-llm`，映像在 job 裡建置，smoke）、檢查（`/health` 200） |
@@ -90,9 +90,10 @@ homeassistant）不是步驟，所以沒有檢查結果；沒有「必要的安�
 | hc-watchdog | Woow_podman_hc_watchdog | `f232c9fe6d15`（版本鎖 = PR #1 合併） | **主機上已有容器時通過；完全沒有容器時失敗（套件缺陷 2）** | [第 1 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529289)（失敗：空的 runner）、[第 2 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582466)（通過）、[第 3 輪](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52116532646/job/161151371694)（通過） | empty-host-dry-run（僅供記錄，結束碼 1：重現缺陷 2）、workload-container（一個有健康檢查的容器）、install（smoke：「socket ok; 1 running containers with a healthcheck, 1 healthcheck timers」）、heal-test（看門狗修好被換掉的私有 socket：daemon-reexec、socket 恢復回應、健康檢查 timer 保留，新容器也建立 timer）、檢查 |
 
 通過的 job 裡的映像：每個跑公開鎖定映像的容器，跑的都**正好是版本鎖的映像 ID**（逐一檢查）。第 1 輪的
-結果檔把 n8n-webhook、n8n-worker 和 n8n-worker-runners 標成「built in this job or the package default」，其實它們
-跑的是鎖定的 n8n 映像 ID（為 n8n 容器用 digest 拉的）；從 `666b035f6b23` 起，`checks.py` 會把這種容器標成
-「lock digest」。
+結果檔把 n8n-webhook、n8n-worker 和 n8n-worker-runners 標成「built in this job or the package default」，其實
+n8n-webhook 和 n8n-worker 跑的是鎖定的 n8n 映像 ID（`c8d7cd6bf08e`，為 n8n 容器用 digest 拉的），n8n-worker-runners
+跑的是鎖定的 n8n-runners 映像 ID（`28c5a510d762`，為 n8n-runners 容器用 digest 拉的）；從 `666b035f6b23` 起，
+`checks.py` 會把這種容器標成「lock digest」。
 在本機建置的映像（litellm、hermes-agent、nextcloud-app、open-design*、headscale、headplane、
 woow-cf-tunnel、9 個 MCP 管理器）都在 job 裡從鎖定的公開提交建置；這些建置不是逐位元組可重現的，
 所以映像 ID 和參考機不同。
@@ -119,12 +120,12 @@ emqx-main（MQTT 初始 CSV 裡含 MQTT 密碼的那一行）、odoo（渲染後
 **修正（head `666b035f6b23`）。** `credentials.py` 對每個值的每一行各登記一個 `::add-mask::`，再加上看起來像
 帳密的 `key = value` 或 `key: value` 行的值，以及 CSV 裡像帳密的欄位的每個欄位值；多行合起來的值只用來清除日誌
 檔。遮蔽登記完成之前，守門程式（`credentials.py guard`）只讓遮蔽指令和「masked N」那一行出現在主控台；其他任何
-一行都會被扣下、讓這個步驟失敗，而且不印出、不保留任何日誌。每一輪結束後，`public-logs.sh` 會讀取這一輪的公開
-job 日誌，只要 collect 步驟開始到「masked N」之間顯示了任何內容就失敗（第 7 輪把它當成這一輪裡的一個 job；那個
-job 拿不到這一輪自己的 job 日誌，所以改成在每一輪結束後執行）。單元測試：
+一行都會被扣下、讓這個步驟失敗，而且不印出、不保留任何日誌。`public-logs.sh` 是一輪結束後手動執行的工具（不會
+自動執行），它讀取那一輪的公開 job 日誌，只要 collect 步驟開始到「masked N」之間顯示了任何內容就失敗（第 7 輪把它
+當成這一輪裡的一個 job；那個 job 拿不到這一輪自己的 job 日誌，所以改成一輪結束後手動執行的工具）。單元測試：
 `distribution/tests/test_fresh_install_credentials.py`。
 
-**第 7 輪的檢查。** 自我測試七項檢查全部通過。EMQX、code-server、Odoo 三種形狀的多行 podman secret、一個 env 檔和 job 裡產生的五個值，共有 18 個必須遮蔽的字串；內層的 `collect.sh` 在「masked 21」那一行之前只印出 18 個單行遮蔽指令，沒有其他內容，也沒有缺少的遮蔽；印出 secret 的容器的日誌有收集並清除；收集到的 3 個檔案都不含 secret 的任何一行或值；守門程式擋下了舊遮蔽程式的輸出（反向對照）。公開日誌裡，這個 job 自己的 collect 步驟在日誌之前只顯示「masked 21 generated credential values (18 single-line masks)」，emqx-backport 只顯示「masked 6 generated credential values (5 single-line masks)」；用 `public-logs.sh` 檢查這兩份 job 日誌：「masked N」之前沒有顯示任何內容。 Job：[experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252402)。
+**第 7 輪的檢查。** 自我測試七項檢查全部通過。EMQX、code-server、Odoo 三種形狀的多行 podman secret、一個 env 檔和 job 裡產生的五個值，共有 18 個必須遮蔽的字串；內層的 `collect.sh` 在「masked 21」那一行之前只印出 18 個單行遮蔽指令，沒有其他內容，也沒有缺少的遮蔽；印出 secret 的容器的日誌有收集並清除；收集到的 3 個檔案都不含 secret 的任何一行或值；守門程式擋下了舊遮蔽程式的輸出（反向對照）。公開日誌裡，這個 job 自己的 collect 步驟在日誌之前只顯示「masked 21 generated credential values (18 single-line masks)」，emqx-backport 只顯示「masked 6 generated credential values (5 single-line masks)」；這一輪結束後手動用 `public-logs.sh` 檢查這兩份 job 日誌：「masked N」之前沒有顯示任何內容。 Job：[experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252402)。
 
 ## 發現的套件缺陷
 
@@ -334,7 +335,7 @@ resolution` 失敗（和 omnigent 失敗時的錯誤相同），就是要等 5 �
   上的實際資料。
 - **第一版映像實際出貨的 EMQX**：emqx-lock 只測了 `937ab4b` 本身。已決定的第一版映像會把上游 `a0f1eac` 的
   清理指令當作有記錄的回移加進去（這取代先前「一律不重新套用」的說法；那句話指的是參考機上手動加的版本，
-  那個版本仍然一律不複製）。新項目 emqx-backport 涵蓋了這個組合（第 7 輪，通過），包括有手動製造的殘留 entrance 容器時啟動 broker；沒有涵蓋：ngrok、真正的非正常關機，以及第一版映像建置時自己的修補步驟（那裡由建置套用回移；這裡由 `apply-backport.py` 把同一個記錄的指令套用到同一個 blob）。
+  那個版本仍然一律不複製）。新項目 emqx-backport 涵蓋了這個組合，也就是第一版映像裡的 EMQX 單元，不包括映像的其他部分（第 7 輪，通過），包括有手動製造的殘留 entrance 容器時啟動 broker；沒有涵蓋：ngrok、真正的非正常關機，以及第一版映像建置時自己的修補步驟（那裡由建置套用回移；這裡由 `apply-backport.py` 把同一個記錄的指令套用到同一個 blob）。
 - **MCP 管理器的簽章發佈路徑**：它們是用 `manage.sh install --skip-release-signature` 安裝的，這個檢查只比對
   映像標籤和乾淨的 checkout；簽章路徑（`--release-manifest` 和 `--source-checkout`）沒有跑過。
 - **其他硬體**：runner 是 x86_64 虛擬機；ARM 裝置和實體周邊設備都沒有涵蓋。

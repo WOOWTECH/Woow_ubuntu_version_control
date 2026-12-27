@@ -8,12 +8,15 @@ before the masks are registered. All values here are made up for the test.
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 DIST = Path(__file__).resolve().parents[1]
 HARNESS = DIST / 'ci/fresh-install'
@@ -182,6 +185,191 @@ class CommandLine(unittest.TestCase):
             self.assertIn(f'::add-mask::{PW_DB}\n'.encode(), masks)
 
 
+PW_URL = 'Fake-Url-Pass-1234'  # made up, like every value here
+PW_URL_ENCODED = 'Env%40Url-Fake-5678'
+PW_URL_DECODED = 'Env@Url-Fake-5678'
+
+
+class UrlPasswords(unittest.TestCase):
+    """A password inside a URL gets its own mask whatever key holds the URL (or none)."""
+
+    def masks(self, values):
+        return {line.removeprefix('::add-mask::').replace('%25', '%') for line in cred.mask_lines(values)[:-1]}
+
+    def test_a_url_password_under_any_key_gets_its_own_mask(self):
+        url = f'postgres://woow:{PW_URL}@db/x'
+        cases = {
+            'secret, key = value': values_for(f'db_uri = {url}'),
+            'secret, key: value': values_for(f'database:\n  uri: "{url}"\n'),
+            'secret, the URL alone': values_for(url),
+            'config.json, plain key': values_for(configs=[{'db_uri': url, 'port': 18501}]),
+            'config.json, nested list': values_for(configs=[{'servers': [{'name': 'main', 'url': url}], 'urls': [url]}]),
+            'env file, plain key': values_for(env=f'APP_PORT=18000\nAPP_DATABASE_URL={url}\n'),
+        }
+        for name, values in cases.items():
+            with self.subTest(name):
+                self.assertIn(PW_URL, values)
+                self.assertIn(PW_URL, self.masks(values))
+                self.assertNotIn('woow', self.masks(values))  # the user name is no secret (and short)
+
+    def test_percent_encoded_passwords_are_masked_as_written_and_decoded(self):
+        values = values_for(env=f'APP_DATABASE_URL=postgresql://woow:{PW_URL_ENCODED}@db:5432/app\n')
+        self.assertTrue({PW_URL_ENCODED, PW_URL_DECODED} <= self.masks(values))
+        self.assertIn('::add-mask::Env%2540Url-Fake-5678', cred.mask_lines(values))  # % escaped for the runner
+
+    def test_credential_like_query_parameters_and_the_last_at_sign(self):
+        self.assertEqual(cred.url_secrets(f'https://api.example/x?user=woow&password={PW_URL}&mode=ro'), [PW_URL])
+        self.assertEqual(cred.url_secrets(f'"https://api.example/x?api_token={PW_URL}"'), [PW_URL])
+        self.assertEqual(cred.url_secrets('postgres://woow:p@ss@word-fake@db/x'), ['p@ss@word-fake'])
+        self.assertEqual(cred.url_secrets(f'a=postgres://u:{PW_URL}@h1 b=redis://:Redis-Fake-99@h2/0'),
+                         [PW_URL, 'Redis-Fake-99'])
+
+    def test_urls_without_a_password_give_nothing(self):
+        for text in ('https://example.com/x', 'ssh://git@localhost:22/x', 'redis://default@cache:6379',
+                     'postgres://woow:short@db/x', 'https://example.com/x?page=not-a-secret-at-all',
+                     'http://127.0.0.1:18083/', 'db_host = fresh-postgres'):
+            with self.subTest(text):
+                self.assertEqual(cred.url_secrets(text), [])
+
+    def test_the_scrub_replaces_the_password_inside_any_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            listing, logs = Path(tmp, 'list'), Path(tmp, 'logs')
+            logs.mkdir()
+            values = values_for(f'db_uri = postgres://woow:{PW_URL}@db/x')
+            listing.write_text(''.join(json.dumps(v) + '\n' for v in values))
+            log = Path(logs, 'container-app.log')
+            log.write_text(f'connecting to postgresql://other:{PW_URL}@elsewhere:5432/app?sslmode=disable\n'
+                           'peer 198.51.100.7, local 127.0.0.1, runner fresh-runner-name\n')
+            self.assertEqual(cred.scrub(listing, logs, ['fresh-runner-name']), 1)
+            self.assertEqual(log.read_text(), 'connecting to postgresql://other:***@elsewhere:5432/app?sslmode=disable\n'
+                                              'peer <ip>, local 127.0.0.1, runner <runner-host>\n')
+
+
+class Scrub(unittest.TestCase):
+    def test_a_failing_scrub_exits_1_and_names_only_the_error_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            logs = Path(tmp, 'logs')
+            logs.mkdir()
+            Path(logs, 'install.log').write_text(f'password {PW_DB}\n')
+            listing = Path(tmp, 'list')
+            listing.write_text(json.dumps(PW_DB) + '\n')
+            cases = {
+                'no values list': [str(Path(tmp, 'missing')), str(logs)],
+                'a file cannot be written': [str(listing), str(logs)],
+            }
+            for name, args in cases.items():
+                with self.subTest(name), mock.patch.object(cred.Path, 'write_text',
+                                                           side_effect=OSError(f'disk full near {PW_DB}')):
+                    err = io.StringIO()
+                    with mock.patch.object(cred.sys, 'stderr', err):
+                        self.assertEqual(cred.main(['credentials.py', 'scrub', *args]), 1)
+                    self.assertRegex(err.getvalue(), r'^collect\.sh: the file scrub failed \((FileNotFoundError|OSError)\); '
+                                                     r'no log is printed or kept\n$')
+                    self.assertNotIn(PW_DB, err.getvalue())
+            self.assertEqual(cred.main(['credentials.py', 'scrub', str(listing), str(logs)]), 0)
+            self.assertEqual(Path(logs, 'install.log').read_text(), 'password ***\n')
+
+
+PODMAN_STAND_IN = """case "$1 $2" in
+  'secret ls') echo fresh-db-url ;;
+  'secret inspect') cat "$FAKE/secret" ;;
+  'ps -a') echo fresh-app ;;
+  'logs --tail') cat "$FAKE/container.log" ;;
+esac
+exit 0"""
+
+
+def stand_in(path, body):
+    path.write_text(f'#!{shutil.which("bash")}\n{body}\n')
+    path.chmod(0o755)
+
+
+class CollectRun(unittest.TestCase):
+    """collect.sh itself, run by bash with stand-ins for every outside command (podman, sudo,
+    systemctl, hostname, df, free). PATH holds only the stand-ins and links to the few plain tools
+    the script needs, so no real podman, sudo or systemctl can be reached. All values are made up."""
+
+    TOOLS = ('basename', 'cat', 'chmod', 'dirname', 'find', 'grep', 'head', 'id', 'kill', 'ls', 'mkdir',
+             'mktemp', 'mv', 'rm', 'sleep', 'tail', 'wc')
+    PASSWORDS = (PW_URL, PW_URL_ENCODED, PW_URL_DECODED)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.bin, tools, self.fake = root / 'bin', root / 'tools', root / 'fake'
+        self.home, self.temp = root / 'home', root / 'runner-temp'
+        for d in (self.bin, tools, self.fake, self.home / '.config/fresh-app', self.temp / 'fresh-out/logs'):
+            d.mkdir(parents=True)
+        for name in self.TOOLS:
+            found = shutil.which(name)
+            if found is None:
+                self.skipTest(f'{name} is not installed')
+            os.symlink(found, tools / name)
+        os.symlink(sys.executable, tools / 'python3')
+        stand_in(self.bin / 'podman', PODMAN_STAND_IN)
+        for name in ('sudo', 'systemctl', 'df', 'free'):
+            stand_in(self.bin / name, 'exit 0')
+        stand_in(self.bin / 'hostname', 'echo fresh-runner-name')
+        (self.fake / 'secret').write_text(f'db_uri = postgres://fresh:{PW_URL}@fresh-db:5432/app')
+        (self.home / '.config/fresh-app/fresh-app.env').write_text(
+            f'FRESH_PORT=18000\nFRESH_DATABASE_URL=postgresql://fresh:{PW_URL_ENCODED}@fresh-db/app\n')
+        (self.fake / 'container.log').write_text(
+            f'connecting to postgresql://other:{PW_URL}@elsewhere:5432/app?sslmode=disable\n'
+            f'retrying with {PW_URL_DECODED} and {PW_URL_ENCODED}\n')
+        (self.temp / 'fresh-out/logs/install.log').write_text(f'install printed {PW_URL}\n')
+        (self.temp / 'fresh-out/result.json').write_text('{"result": "pass"}\n')
+        self.env = {'PATH': f'{self.bin}:{tools}', 'HOME': str(self.home), 'RUNNER_TEMP': str(self.temp),
+                    'FAKE': str(self.fake), 'LANG': 'C.UTF-8'}
+
+    def collect(self):
+        return subprocess.run([shutil.which('bash'), HARNESS / 'collect.sh', 'test-pkg'], env=self.env,
+                              capture_output=True, text=True, timeout=120)
+
+    def assert_no_password_outside_the_masks(self, *texts):
+        for text in texts:
+            for line in text.splitlines():
+                if not line.startswith('::add-mask::'):
+                    for value in self.PASSWORDS:
+                        self.assertNotIn(value, line)
+        for path in (self.temp / 'fresh-out').rglob('*'):
+            if path.is_file():
+                for value in self.PASSWORDS:
+                    self.assertNotIn(value, path.read_text(), path.name)
+
+    def test_the_logs_are_printed_and_kept_only_scrubbed(self):
+        run = self.collect()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for value in (PW_URL, PW_URL_DECODED, 'Env%2540Url-Fake-5678'):
+            self.assertIn(f'::add-mask::{value}\n', run.stdout)
+        self.assertIn('::group::container-fresh-app.log', run.stdout)
+        self.assertIn('postgresql://other:***@elsewhere:5432/app?sslmode=disable', run.stdout)
+        self.assertIn('retrying with *** and ***', run.stdout)
+        self.assertEqual((self.temp / 'fresh-out/logs/install.log').read_text(), 'install printed ***\n')
+        self.assertTrue((self.temp / 'fresh-out/result.json').is_file())
+        self.assert_no_password_outside_the_masks(run.stdout, run.stderr)
+
+    def test_a_failed_scrub_prints_and_keeps_no_log(self):
+        stand_in(self.bin / 'python3', f'for a in "$@"; do [[ $a == scrub ]] && exit 3; done\nexec {sys.executable} "$@"')
+        run = self.collect()
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('the file scrub did not exit 0: logs withheld', run.stderr)
+        self.assertNotIn('::group::', run.stdout)
+        self.assertFalse((self.temp / 'fresh-out/logs').exists())  # the upload step finds no log
+        self.assertTrue((self.temp / 'fresh-out/result.json').is_file())  # the result stays
+        self.assertTrue((self.temp / 'withheld-logs/logs/container-fresh-app.log').is_file())
+        self.assert_no_password_outside_the_masks(run.stdout, run.stderr)
+
+    def test_a_step_stopped_during_the_scrub_leaves_no_log_to_upload(self):
+        stand_in(self.bin / 'python3', 'for a in "$@"; do [[ $a == scrub ]] && { exec >/dev/null 2>&1; '
+                                       f'kill -TERM "$PPID"; sleep 1; exit 3; }}; done\nexec {sys.executable} "$@"')
+        run = self.collect()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertNotIn('::group::', run.stdout)
+        self.assertFalse((self.temp / 'fresh-out/logs').exists())
+        self.assert_no_password_outside_the_masks(run.stdout, run.stderr)
+
+
 def code_of(path):
     """A script without its comment lines."""
     return '\n'.join(line for line in path.read_text().splitlines() if not line.lstrip().startswith('#'))
@@ -194,6 +382,7 @@ class CollectScript(unittest.TestCase):
         self.assertRegex(code, r'read_credentials 2>&1 \| python3 -I "\$HERE/credentials.py" guard')
         self.assertRegex(code, r'credentials\.py" values ')
         self.assertRegex(code, r'credentials\.py" masks ')
+        self.assertRegex(code, r'if ! python3 -I "\$HERE/credentials\.py" scrub ')  # its exit status decides
 
     def test_no_other_harness_script_prints_mask_commands(self):
         prints_mask = re.compile(r'''(echo|printf|print\(|write\()\s*f?["']::add-mask::''')

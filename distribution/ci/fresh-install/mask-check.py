@@ -2,11 +2,14 @@
 """Checks of mask-experiment.sh (CI only). Prints and writes counts and verdicts, never values.
 
     mask-check.py <work dir> <exit status of the inner collect.sh> <result json> <config dir>
+                  <exit status of the collect.sh run with the failing file scrub>
 
-<work dir>/expected holds the generated values (value-*) and the secret texts (secret-*);
-<work dir>/console.txt is the captured console output of the inner collect.sh run, whose
-RUNNER_TEMP was <work dir>/inner; <config dir> is the directory whose */*.env files collect.sh
-reads ($HOME/.config on the runner).
+<work dir>/expected holds the generated values (value-*; value-url and value-urlenv are the
+passwords inside the URLs) and the secret texts (secret-*); <work dir>/console.txt is the captured
+console output of the inner collect.sh run, whose RUNNER_TEMP was <work dir>/inner;
+<work dir>/console-broken.txt that of the run with the failing file scrub (RUNNER_TEMP
+<work dir>/inner-broken); <config dir> is the directory whose */*.env files collect.sh reads
+($HOME/.config on the runner).
 """
 import importlib.util
 import io
@@ -22,6 +25,7 @@ spec.loader.exec_module(cred)
 
 def main(argv):
     work, inner_rc, result_path, config_dir = Path(argv[1]), int(argv[2]), Path(argv[3]), Path(argv[4])
+    broken_rc = int(argv[5])
     expected = work / 'expected'
     values = [p.read_text() for p in sorted(expected.glob('value-*'))]
     secrets = {p.name.removeprefix('secret-'): p.read_text() for p in sorted(expected.glob('secret-*'))}
@@ -41,6 +45,8 @@ def main(argv):
     masks = {c[len(cred.MASK_PREFIX):].replace('%25', '%') for c in commands}
     missing = sorted(must_mask - masks)
     checks['every secret line and generated value has its own mask'] = not missing
+    url_passwords = {(expected / f'value-{name}').read_text() for name in ('url', 'urlenv')}
+    checks['the passwords inside the URLs (secret, env file) have their own masks'] = url_passwords <= masks
 
     logs = work / 'inner/fresh-out'
     files = [p for p in logs.rglob('*') if p.is_file()]
@@ -62,6 +68,20 @@ def main(argv):
              if not line.startswith(cred.MASK_PREFIX) and line.strip() in must_mask]
     checks['negative control: the guard stops the output of the masking code before this fix'] = old_rc == 1 and not shown
 
+    # The run whose file scrub failed: no log printed, none left in the artifact directory.
+    broken_console = (work / 'console-broken.txt').read_text(errors='replace').splitlines()
+    broken_other = [line for line in broken_console
+                    if not line.startswith(cred.MASK_PREFIX) and not cred.SUMMARY.fullmatch(line)]
+    broken_out = work / 'inner-broken/fresh-out'
+    broken_files = [p for p in broken_out.rglob('*') if p.is_file()]
+    checks['failing file scrub: collect.sh failed'] = broken_rc != 0
+    checks['failing file scrub: no log printed'] = (
+        not any(line.startswith('::group::') for line in broken_console)
+        and not any(v in line for line in broken_other for v in must_mask))
+    checks['failing file scrub: no log left for the upload'] = (
+        not (broken_out / 'logs').exists()
+        and not any(v in p.read_text(errors='replace') for p in broken_files for v in must_mask))
+
     result = {
         'checks': checks,
         'counts': {
@@ -69,6 +89,8 @@ def main(argv):
             'strings that must be masked': len(must_mask), 'mask commands printed': len(commands),
             'missing masks': len(missing), 'collected files': len(files), 'files with a leak': len(leaked),
             'values collected by credentials.py': len(collected),
+            'failing-scrub run: console lines besides the masks': len(broken_other),
+            'failing-scrub run: files left in the artifact directory': len(broken_files),
         },
         'result': 'pass' if all(checks.values()) else 'fail',
     }

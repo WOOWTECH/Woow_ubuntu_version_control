@@ -6,6 +6,10 @@ lets nothing else reach the console before the masks are registered. CI only.
     credentials.py masks <values list>                one '::add-mask::' line per value line,
                                                       then the summary line
     credentials.py guard                              filter from stdin to stdout (see guard())
+    credentials.py scrub <values list> <logs dir> [<host name> ...]
+                                                      scrub every log file (see scrub()); exit 1,
+                                                      naming only the error type, when any file
+                                                      could not be read or written
 
 Sources (collect.sh copies them into <values dir>, which is never printed or uploaded):
   secret-*                podman secret contents (every secret the package created)
@@ -19,13 +23,19 @@ that with multi-line podman secrets). So every non-empty line of every value get
 '::add-mask::' line, and so do the value part of each 'key = value' or 'key: value' line whose
 key looks like a credential and, in CSV text whose header line names a credential-like column
 (the EMQX bootstrap CSV: user_id,password,is_superuser), that column's fields. The joined
-multi-line value stays in the values list for the file scrub only (collect.sh replaces whole values
+multi-line value stays in the values list for the file scrub only (the scrub replaces whole values
 first, then single lines).
+
+A password inside a URL gets its own mask under any key or none: a connection string such as
+db_uri = postgres://u:PW@db/x names no credential key, so its password is taken from the URL itself
+(url_secrets): from the secrets, from every string of the admins' config.json and from every value
+of the env files.
 """
 import json
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 MIN_LENGTH = 8  # shorter strings are not masked: they would hide ordinary words in every log
 CREDENTIAL_KEY = re.compile(r'pass|token|secret|key|jwt|cookie|salt', re.I)
@@ -36,6 +46,15 @@ KEY_VALUE = re.compile(r'''^\s*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*[:=]\s*(.+
 # str.splitlines() already splits on \n, \r, \v, \f, \x1c-\x1e, \x85,   and  .
 CONTROL = re.compile(r'[\x00-\x08\x0a-\x1f\x7f-\x9f  ]')
 MASK_PREFIX = '::add-mask::'
+# The password of a URL's user information (scheme://user:password@host; up to the last @ before
+# the path), and the query of a URL (credential-like parameters: ?password=..., &token=...).
+URL_USERINFO = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#@:]*:([^\s/?#]+)@')
+URL_QUERY = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://[^\s?#]*\?([^\s#]+)')
+# The file scrub: IPv4 addresses other than 127.0.0.1, and long mixed-case tokens (journal and
+# container logs only).
+IPV4 = re.compile(r'(?<![0-9.])(?!127\.0\.0\.1(?![0-9]))(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])')
+TOKEN = re.compile(r'(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])'
+                   r'[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])')
 SUMMARY = re.compile(r'masked ([0-9]+) generated credential values \(([0-9]+) single-line masks\)')
 
 
@@ -64,8 +83,28 @@ def csv_fields(lines):
     return fields
 
 
+def url_secrets(text):
+    """The passwords inside the URLs of text, whatever key holds it: the password of each URL's
+    user information and the value of each credential-like query parameter, as written and
+    percent-decoded (both forms can reach a log)."""
+    found = [match[1] for match in URL_USERINFO.finditer(text)]
+    for match in URL_QUERY.finditer(text):
+        for pair in re.split('[&;]', match[1]):
+            name, _, value = pair.partition('=')
+            if value and CREDENTIAL_KEY.search(name):
+                found.append(value)
+    parts = []
+    for raw in found:
+        raw = raw.strip('"\'')  # a quoted URL: the closing quote is not part of the value
+        for value in (raw, unquote(raw)):
+            if len(value) >= MIN_LENGTH and value not in parts:
+                parts.append(value)
+    return parts
+
+
 def add(values, text):
-    """Add a value, each of its lines and each credential-like part (key = value, CSV column)."""
+    """Add a value, each of its lines and each credential-like part (key = value, CSV column,
+    a password inside a URL)."""
     whole = str(text).strip()
     if len(whole) >= MIN_LENGTH:
         values.add(whole)
@@ -75,21 +114,25 @@ def add(values, text):
         line = line.strip()
         if len(line) >= MIN_LENGTH:
             values.add(line)
+        parts += url_secrets(line)
     for part in parts:
         if part and len(part) >= MIN_LENGTH:
             values.add(part)
 
 
-def walk(values, obj):
+def walk(values, obj, key=''):
+    """Values under credential-like keys (each item of a list under one too), and the passwords
+    inside URLs under any key."""
     if isinstance(obj, dict):
-        for key, value in obj.items():
-            if isinstance(value, (dict, list)):
-                walk(values, value)
-            elif value and CREDENTIAL_KEY.search(str(key)):
-                add(values, value)
+        for name, value in obj.items():
+            walk(values, value, str(name))
     elif isinstance(obj, list):
         for value in obj:
-            walk(values, value)
+            walk(values, value, key)
+    elif obj and CREDENTIAL_KEY.search(key):
+        add(values, obj)
+    elif isinstance(obj, str):
+        values.update(url_secrets(obj))
 
 
 def collect_values(values_dir, config_dir):
@@ -105,8 +148,12 @@ def collect_values(values_dir, config_dir):
     for env in sorted(Path(config_dir).glob('*/*.env')):
         for line in env.read_text(errors='replace').splitlines():
             match = ENV_LINE.match(line)
-            if match and ENV_CREDENTIAL_KEY.search(match[1]) and match[2].strip():
+            if not match or not match[2].strip():
+                continue
+            if ENV_CREDENTIAL_KEY.search(match[1]):
                 add(values, match[2])
+            else:
+                values.update(url_secrets(match[2]))
     return sorted(values, key=lambda v: (-len(v), v))
 
 
@@ -168,6 +215,33 @@ def guard(stream, out):
     return 0 if ok else 1
 
 
+def scrub(values_list, logs_dir, hosts=()):
+    """Scrub every file under logs_dir in place: each credential value of the values list (longest
+    first) becomes ***, the runner's host names <runner-host> and IPv4 addresses other than
+    127.0.0.1 <ip>; journal and container logs also lose long mixed-case tokens (***). Returns the
+    number of files changed. Any error propagates: collect.sh then prints and keeps no log."""
+    values = [json.loads(line) for line in Path(values_list).read_text().splitlines() if line.strip()]
+    values = [v for v in values if v]
+    names = sorted({h for h in hosts if len(h) >= 4}, key=len, reverse=True)
+    changed = 0
+    for path in sorted(Path(logs_dir).rglob('*')):
+        if not path.is_file():
+            continue
+        data = path.read_bytes().decode('utf-8', errors='replace')
+        clean = data
+        for value in values:
+            clean = clean.replace(value, '***')
+        for name in names:
+            clean = clean.replace(name, '<runner-host>')
+        clean = IPV4.sub('<ip>', clean)
+        if path.name.startswith(('journal-', 'container-')):
+            clean = TOKEN.sub('***', clean)
+        if clean != data:
+            path.write_text(clean)
+            changed += 1
+    return changed
+
+
 def main(argv):
     if len(argv) == 4 and argv[1] == 'values':
         for value in collect_values(argv[2], argv[3]):
@@ -179,6 +253,14 @@ def main(argv):
         return 0
     if len(argv) == 2 and argv[1] == 'guard':
         return guard(sys.stdin.buffer, sys.stdout)
+    if len(argv) >= 4 and argv[1] == 'scrub':
+        try:
+            scrub(argv[2], argv[3], argv[4:])
+        except Exception as error:  # the type only: an error message can quote a log line
+            sys.stderr.write(f'collect.sh: the file scrub failed ({type(error).__name__}); '
+                             'no log is printed or kept\n')
+            return 1
+        return 0
     sys.stderr.write(__doc__)
     return 2
 

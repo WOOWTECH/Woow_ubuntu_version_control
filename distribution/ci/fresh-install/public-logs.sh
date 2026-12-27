@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# After a fresh-install run has completed: check the public log of every job of the run whose
-# collect step ran, with public-log-check.py (from the start of the collect step to its "masked N"
-# line nothing may be shown). Streams each log through the check; prints one line per job with
-# counts only; writes nothing.
+# Run by hand after a fresh-install run has completed (no workflow job runs it): check the public
+# log of every job of the run whose collect step ran, with public-log-check.py (from the start of
+# the collect step to its "masked N" line nothing may be shown). Streams each log through the
+# check; prints one line per job with counts only; writes nothing.
 #
 #   public-logs.sh <run id> [<run attempt>]   (needs gh with read access to the repository)
 #
