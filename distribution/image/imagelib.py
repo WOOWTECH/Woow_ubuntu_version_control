@@ -71,6 +71,8 @@ SSH_UNITS = ('ssh.service', 'ssh.socket')
 SSH_SETTINGS = ('off', 'on')
 # GPT type of the EFI system partition: the only FAT partition the image may carry.
 ESP_TYPE = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+# GPT type of a BIOS boot partition (GRUB's core image on a GPT disk): copied as it is.
+BIOS_BOOT_TYPE = '21686148-6449-6E6F-744E-656564454649'
 
 # Patterns for values that must never be inside an image or a public report.
 # Matches are reported by pattern name and file path only, never by value.

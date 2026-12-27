@@ -735,6 +735,31 @@ class CaptureExt4RoundTripTests(unittest.TestCase):
         self.assertEqual(kept, b'KEEP-MARKER-1234567890\n')
         self.assertEqual(manifest['raw_bytes'], 64 * MIB)
 
+    def test_dry_run_plans_the_copy_and_says_the_canary_search_needs_a_real_capture(self):
+        # Block-device facts patched: the disk is a file and the test does not run as root.
+        facts = {'device': str(self.disk), 'name': self.disk.name, 'exists': True, 'is_block': True, 'is_partition': False,
+                 'family': {}, 'size_bytes': self.disk.stat().st_size, 'logical_block_size': None, 'mounts': [], 'swaps': []}
+        output = self.dir / 'must-not-exist.img.zst'
+        out = io.StringIO()
+        with mock.patch.object(cap, 'gather', return_value=facts), \
+                mock.patch.object(cap, 'refuse_disk', lambda found, euid: None), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = cap.main(['capture', '--device', str(self.disk), '--output', str(output), '--level', '1',
+                             '--min-output-free-gib', '0', '--dry-run'])
+        self.assertEqual(code, 0)
+        report = json.loads(out.getvalue())
+        self.assertEqual(report['canary_search'], 'runs only during a real capture (the copied stream is searched)')
+        self.assertIs(report['canary_check'], True)  # a canary is recorded, so the real capture will search for it
+        self.assertEqual((report['would_capture'], report['seal_state'], report['started_since_seal']),
+                         (str(self.disk), 'sealed', False))
+        whats = [s['what'] for s in report['layout']]
+        self.assertIn('partition 1 EFI system partition (FAT)', whats)
+        self.assertEqual([s['what'] for s in report['layout'] if s['kind'] == 'ext'], ['partition 2 ext4'])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ['main'])  # nothing written
+        # the raw disk still holds the canary (a deleted file, unused space): a dry run passes anyway,
+        # only the real capture's stream search proves the copy clean
+        self.assertIn(NEEDLE, self.disk.read_bytes())
+
     def test_canary_in_a_kept_file_stops_the_capture(self):
         local = self.dir / 'kept.txt'
         local.write_bytes(b'still here: ' + NEEDLE + b'\n')

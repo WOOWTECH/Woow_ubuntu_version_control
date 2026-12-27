@@ -27,7 +27,8 @@ FRESH = {'os': {'ID': 'ubuntu', 'VERSION_ID': '24.04'}, 'machine': 'x86_64', 'ui
          'occupied_ports': [], 'build_marker_matches': False, 'in_sudo_group': True, 'uefi': True,
          'root_fs': {'fstype': 'ext4', 'plain_partition': True}, 'swap_partitions': [],
          'root_disk_ext_partitions': ['/dev/nvme0n1p2'],
-         'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'}]}
+         'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'}],
+         'root_disk_other_partitions': []}
 USED = dict(FRESH, free_bytes=16 * 1024 ** 3, markers=['existing Quadlet directory with units'], containers=55, images=60,
             occupied_ports=[9090, 8123])
 MOUNTINFO = '22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n25 22 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n'
@@ -48,6 +49,9 @@ def lsblk(*parts, disk='/dev/nvme0n1'):
 ESP = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
 LINUX_FS = '0fc63daf-8483-4772-8e79-3d69d8477de4'
 BASIC_DATA = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+BIOS_BOOT = '21686148-6449-6e6f-744e-656564454649'
+MS_RESERVED = 'e3c9e316-0b5c-4db8-817d-f92df00215ae'
+LINUX_SWAP = '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f'
 UBUNTU_DEFAULT = (('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1', ESP),
                   ('/dev/nvme0n1p2', 'part', 'ext4', '/dev/nvme0n1', LINUX_FS))
 
@@ -82,7 +86,10 @@ class PreflightTests(unittest.TestCase):
                               'fat-only-efi-partition'),
                              ({'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': ESP},
                                                             {'name': '/dev/nvme0n1p3', 'parttype': ESP}]},
-                              'fat-only-efi-partition')):
+                              'fat-only-efi-partition'),
+                             ({'root_disk_other_partitions': None}, 'no-other-partitions'),
+                             ({'root_disk_other_partitions': [{'name': '/dev/nvme0n1p3', 'fstype': 'ntfs',
+                                                              'parttype': BASIC_DATA}]}, 'no-other-partitions')):
             report = preflight.evaluate(dict(FRESH, **change))
             self.assertFalse(report['passed'], change)
             self.assertEqual({c['name'] for c in report['checks'] if not c['ok']}, {name})
@@ -157,6 +164,49 @@ class PreflightTests(unittest.TestCase):
         # no FAT partition on the root disk at all is not a FAT problem (the uefi check covers booting)
         self.assertTrue(preflight.evaluate(dict(FRESH, root_disk_fat_partitions=[]))['passed'])
 
+    def test_only_partitions_capture_can_copy_are_on_the_root_disk(self):
+        # capture.py refuses every partition except ext, the one EFI system partition and a BIOS boot
+        # partition, but only after the whole build: preflight refuses such a disk before anything is built.
+        def other(*parts):
+            return preflight.root_disk_other_partitions(lsblk(*parts), '/dev/nvme0n1p2')
+
+        bios = ('/dev/nvme0n1p3', 'part', None, '/dev/nvme0n1', BIOS_BOOT)
+        self.assertEqual(other(*UBUNTU_DEFAULT), [])
+        self.assertEqual(other(*UBUNTU_DEFAULT, bios), [])  # GRUB's BIOS boot partition is copied as it is
+        self.assertEqual(other(*UBUNTU_DEFAULT, ('/dev/nvme0n1p3', 'part', None, '/dev/nvme0n1', BIOS_BOOT.upper())), [])
+        self.assertTrue(preflight.evaluate(dict(FRESH, root_disk_other_partitions=other(*UBUNTU_DEFAULT, bios)))['passed'])
+        cases = {'exFAT data': ('exfat', BASIC_DATA, '/dev/nvme0n1p3 (exfat, type ' + BASIC_DATA + ')'),
+                 'NTFS data': ('ntfs', BASIC_DATA, '/dev/nvme0n1p3 (ntfs, type ' + BASIC_DATA + ')'),
+                 'swap partition': ('swap', LINUX_SWAP, '/dev/nvme0n1p3 (swap, type ' + LINUX_SWAP + ')'),
+                 'LVM member': ('LVM2_member', LINUX_FS, '/dev/nvme0n1p3 (LVM2_member, type ' + LINUX_FS + ')'),
+                 'LUKS': ('crypto_LUKS', LINUX_FS, '/dev/nvme0n1p3 (crypto_LUKS, type ' + LINUX_FS + ')'),
+                 'Windows reserved, empty': (None, MS_RESERVED, '/dev/nvme0n1p3 (no file system, type ' + MS_RESERVED + ')'),
+                 'no type at all': (None, None, '/dev/nvme0n1p3 (no file system, type unknown)')}
+        for case, (fstype, parttype, shown) in cases.items():
+            found = other(*UBUNTU_DEFAULT, ('/dev/nvme0n1p3', 'part', fstype, '/dev/nvme0n1', parttype))
+            self.assertEqual([p['name'] for p in found], ['/dev/nvme0n1p3'], case)
+            report = preflight.evaluate(dict(FRESH, root_disk_other_partitions=found))
+            check = next(c for c in report['checks'] if c['name'] == 'no-other-partitions')
+            self.assertIs(check['ok'], False, case)
+            self.assertIs(report['passed'], False, case)
+            self.assertIn('found ' + shown, check['detail'], case)
+            self.assertIn('only after the whole build', check['detail'], case)
+            self.assertEqual({c['name'] for c in report['checks'] if not c['ok']}, {'no-other-partitions'}, case)
+        # partitions on other disks (the live USB stick, a data disk) do not count
+        usb = (('/dev/sda', 'disk', None, None), ('/dev/sda1', 'part', 'exfat', '/dev/sda', BASIC_DATA))
+        self.assertEqual(other(*UBUNTU_DEFAULT, *usb), [])
+        # an unknown layout is refused, never guessed
+        for text, source in ((lsblk(*UBUNTU_DEFAULT), '/dev/sdz9'), ('not json', '/dev/nvme0n1p2'), ('', '/dev/nvme0n1p2')):
+            self.assertIsNone(preflight.root_disk_other_partitions(text, source), (text, source))
+        report = preflight.evaluate(dict(FRESH, root_disk_other_partitions=None))
+        check = next(c for c in report['checks'] if c['name'] == 'no-other-partitions')
+        self.assertIs(check['ok'], False)
+        self.assertIs(report['passed'], False)
+        self.assertIn('lsblk could not list the root disk', check['detail'])
+        report = preflight.evaluate(dict(FRESH))
+        check = next(c for c in report['checks'] if c['name'] == 'no-other-partitions')
+        self.assertEqual((check['ok'], check['detail'].rsplit('; found ', 1)[1]), (True, 'none'))
+
     def test_marked_build_machine_may_resume(self):
         report = preflight.evaluate(dict(FRESH, containers=52, images=39, markers=['x'], build_marker_matches=True))
         self.assertTrue(report['passed'])
@@ -185,6 +235,7 @@ class PreflightTests(unittest.TestCase):
             self.assertIn(preflight.LSBLK, calls)  # read-only listing of the block devices
             self.assertEqual(facts['root_disk_ext_partitions'], ['/dev/nvme0n1p2'])
             self.assertEqual(facts['root_disk_fat_partitions'], [{'name': '/dev/nvme0n1p1', 'parttype': ESP}])
+            self.assertEqual(facts['root_disk_other_partitions'], [])
             self.assertEqual(preflight.LSBLK[-1], 'NAME,TYPE,FSTYPE,PKNAME,PARTTYPE')
             self.assertEqual(facts['root_fs'], {'fstype': 'ext4', 'plain_partition': True})
             self.assertTrue(facts['uefi'])

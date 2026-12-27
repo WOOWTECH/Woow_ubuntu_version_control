@@ -4,8 +4,8 @@
 static   a sealed tree before capture (the build disk mounted read-only from the
          live USB, or a fake tree in tests): no identities, logins, service
          secrets, logs or history; SSH masked (release setting, default no
-         SSH); no popularity-contest; images, unit files, gates and first-boot
-         units present.
+         SSH); no popularity-contest; Pi Web replaces its Next.js preview keys
+         at every start; images, unit files, gates and first-boot units present.
 dynamic  a flashed device after its first boot (run with sudo on the device):
          new identities, SSH still masked with nothing listening on port 22,
          services healthy, account services still off, no image pulled, no
@@ -36,6 +36,12 @@ PLAN = lib.IMAGE_DIR / 'first-boot-plan.json'
 FIRST_BOOT_UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service')
 # Files of the openssh-server package that must stay, so SSH can be turned on for one device later.
 SSH_PACKAGE_FILES = ('usr/sbin/sshd', 'usr/lib/systemd/system/ssh.socket')
+# Pi Web (0.25.0 and later) replaces its Next.js preview keys with new random values before every start,
+# in its launcher, and refuses to start when it cannot. A known previewModeId skips Pi Web's password and
+# origin checks, so the build machine's values must never serve on a device.
+PIWEB_LAUNCHER = '~/.local/share/pi-agent/piweb/lib/node_modules/@agegr/pi-web/bin/pi-web.js'
+PIWEB_ROTATION_HELPER = 'rotate-preview-secrets.js'
+PIWEB_ROTATION_CALL = 'preparePreviewSecrets('
 LOG_WARN_BYTES = 64 * 1024
 LOG_FAIL_BYTES = 1024 * 1024
 IPV4 = re.compile(rb'(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])')
@@ -296,6 +302,24 @@ def kept_program_dirs(ctx):
     return sorted(found)
 
 
+def piweb_rotation(ctx):
+    """None when the tree has no Pi Web launcher, else True when the launcher replaces the preview keys at start.
+
+    Looks for the call into Pi Web's own rotation module next to the launcher
+    (bin/rotate-preview-secrets.js). Paths are followed inside the tree only.
+    """
+    launcher = next((r for p in ctx.paths(PIWEB_LAUNCHER) for r in [lib.resolve_in_root(ctx.root, p)]
+                     if r is not None and r.is_file()), None)
+    if launcher is None:
+        return None
+    helper = lib.resolve_in_root(ctx.root, launcher.with_name(PIWEB_ROTATION_HELPER))
+    try:
+        text = launcher.read_text(errors='replace') if launcher.stat().st_size <= 1024 * 1024 else ''
+    except OSError:
+        text = ''
+    return helper is not None and helper.is_file() and PIWEB_ROTATION_CALL in text
+
+
 def contains(path, needle):
     try:
         data = Path(path).read_bytes()
@@ -498,6 +522,18 @@ def static_checks(ctx):
         report.ok('package-absent:' + entry['id'], not found,
                   ('present: ' + ', '.join(found) + '; build.py purges it: rebuild and seal again') if found else
                   'not installed')
+    # Pi Web's Next.js preview keys in the image are the build machine's; Pi Web must replace them at every start.
+    rotation = piweb_rotation(ctx)
+    if rotation is None:
+        report.add('piweb-preview-key-rotation', 'warn', f'no Pi Web launcher at {PIWEB_LAUNCHER}: cannot check '
+                   'that Pi Web replaces its Next.js preview keys before it starts')
+    else:
+        report.ok('piweb-preview-key-rotation', rotation,
+                  'the kept Pi Web launcher replaces its Next.js preview keys with new random values before every '
+                  'start, so the build machine values never serve on a device' if rotation else
+                  'the kept Pi Web launcher does not replace its Next.js preview keys before it starts (needs Pi Web '
+                  '0.25.0 or later): every device would keep the build machine previewModeId, which skips Pi '
+                  "Web's password and origin checks")
     # Known identities without a tested reset method: warnings (checklist D6). They block an
     # external release; internal images accept them until a reset is tested on the build machine.
     for blocker in ctx.manifest.get('open_release_blockers', []):
@@ -509,6 +545,16 @@ def static_checks(ctx):
 
 
 # -- dynamic ----------------------------------------------------------------------
+def host_key_hashes(etc_ssh):
+    """Hashes of the key blobs of the SSH host public keys in etc_ssh (the same hash seal.py records)."""
+    keys = []
+    for pub in sorted(Path(etc_ssh).glob('ssh_host_*_key.pub')) if Path(etc_ssh).is_dir() else []:
+        fields = pub.read_bytes().split()
+        if len(fields) > 1:
+            keys.append(lib.sha256_bytes(fields[1]))
+    return keys
+
+
 def http_status(url, timeout=15):
     context = ssl._create_unverified_context() if url.startswith('https') else None
     try:
@@ -543,18 +589,23 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
             report.ok('no-ssh-listener', 22 not in ports,
                       'a program listens on TCP port 22' if 22 in ports else 'nothing listens on TCP port 22')
         host_keys = sorted(p.name for p in etc_ssh.glob('ssh_host_*')) if etc_ssh.is_dir() else []
+        public = set(host_key_hashes(etc_ssh))
+        from_build = public & set(build.get('ssh_host_key_sha256', []))
         # First boot creates none. An openssh-server update creates the missing keys on the device (its postinst
-        # 'configure') while both units stay masked, so keys alone are a warning; the image itself had none.
-        report.ok('ssh-host-keys-absent', not host_keys,
-                  (f'{len(host_keys)} host key files, made on this device (the sealed image had none): first boot '
-                   'creates none, an openssh-server update does while SSH stays masked') if host_keys else
-                  'no host key files; first boot creates none while SSH is off', warn_only=True)
+        # 'configure') while both units stay masked, so keys made here are a warning. A build machine key is a
+        # failure: it was copied onto the device, and turning SSH on later (ssh-keygen -A) would keep it.
+        if from_build:
+            report.add('ssh-host-keys-absent', 'fail',
+                       f'host public keys from the build machine: {len(from_build)} of {len(public)}; remove '
+                       '/etc/ssh/ssh_host_* (nothing uses them while SSH is off) and find out how they got here')
+        else:
+            report.ok('ssh-host-keys-absent', not host_keys,
+                      (f'{len(host_keys)} host key files, none of them a build machine key: made on this device (the '
+                       'sealed image had none); first boot creates none, an openssh-server update does while SSH '
+                       'stays masked') if host_keys else
+                      'no host key files; first boot creates none while SSH is off', warn_only=True)
     else:
-        keys = []
-        for pub in sorted(etc_ssh.glob('ssh_host_*_key.pub')) if etc_ssh.is_dir() else []:
-            fields = pub.read_bytes().split()
-            if len(fields) > 1:
-                keys.append(lib.sha256_bytes(fields[1]))
+        keys = host_key_hashes(etc_ssh)
         report.ok('ssh-host-keys-new', bool(keys) and not set(keys) & set(build.get('ssh_host_key_sha256', [])),
                   f'{len(keys)} keys')
     hostname = lib.under(ctx.root, 'etc/hostname').read_text().strip() if lib.under(ctx.root, 'etc/hostname').is_file() else ''

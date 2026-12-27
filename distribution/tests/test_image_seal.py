@@ -458,6 +458,53 @@ class SealTests(unittest.TestCase):
         status.write_text(other)
         self.assertTrue(verify.static_checks(context())['passed'])
 
+    def test_piweb_must_replace_its_preview_keys_before_every_start(self):
+        # A known previewModeId skips Pi Web's password and origin checks. The image carries the build
+        # machine's values, so the kept Pi Web launcher must replace them before every start (Pi Web 0.25.0+).
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        name = 'piweb-preview-key-rotation'
+        check = lambda: next(c for c in verify.static_checks(context())['checks'] if c['name'] == name)
+        self.assertEqual(check()['status'], 'warn')  # no Pi Web in this tree: nothing to look at
+        self.assertIn('no Pi Web launcher at ~/.local/share/pi-agent/piweb/', check()['detail'])
+        package = self.home + '/.local/share/pi-agent/piweb/lib/node_modules/@agegr/pi-web'
+        rotating = ('const { preparePreviewSecrets } = require("./rotate-preview-secrets");\n'
+                    'function start(nextDir) {\n  if (!preparePreviewSecrets(nextDir)) return;\n  spawnNext();\n}\n')
+        launcher = write(self.root, package + '/bin/pi-web.js', rotating)
+        helper = write(self.root, package + '/bin/rotate-preview-secrets.js', 'module.exports = {};\n')
+        fake_id = 'not-a-real-preview-id-0000'
+        write(self.root, package + '/.next/server/preview-props.json', json.dumps({'previewModeId': fake_id}))
+        result = verify.static_checks(context())
+        self.assertTrue(result['passed'], result['failed'])
+        self.assertEqual(check()['status'], 'pass')
+        self.assertIn('before every start', check()['detail'])
+        self.assertNotIn(fake_id, json.dumps(result))  # the keys themselves are never read or shown
+        older = {'no rotation (before 0.25.0)': 'function start(nextDir) {\n  spawnNext();\n}\n',
+                 'imported but never called': 'const { preparePreviewSecrets } = require("./rotate-preview-secrets");\n'
+                                              'spawnNext();\n'}
+        for case, text in older.items():
+            launcher.write_text(text)
+            result = verify.static_checks(context())
+            self.assertIn(name, result['failed'], case)
+            self.assertIn('needs Pi Web 0.25.0 or later', check()['detail'], case)
+        launcher.write_text(rotating)
+        helper.unlink()
+        self.assertIn(name, verify.static_checks(context())['failed'])  # the call has nothing to call
+        os.symlink('/opt/pi-web/rotate-preview-secrets.js', helper)  # leads to a missing file inside the tree
+        self.assertIn(name, verify.static_checks(context())['failed'])
+        write(self.root, 'opt/pi-web/rotate-preview-secrets.js', 'module.exports = {};\n')
+        self.assertEqual(check()['status'], 'pass')  # followed inside the tree, as the device sees it
+        # a versioned install: the package folder is a link to its versioned folder next to it
+        versioned = self.root / (package + '-0.25.0')
+        (self.root / package).rename(versioned)
+        os.symlink(versioned.name, self.root / package)
+        self.assertEqual(check()['status'], 'pass')
+        (self.root / package).unlink()  # an absolute link starts at the root of the device's disk, not this machine
+        os.symlink('/' + package + '-0.25.0', self.root / package)
+        self.assertEqual(check()['status'], 'pass')
+        (versioned / 'bin/pi-web.js').write_text(older['no rotation (before 0.25.0)'])
+        self.assertIn(name, verify.static_checks(context())['failed'])
+
     def test_ssh_is_masked_in_the_tree_and_verify_static_requires_it(self):
         self.sealer().run()
         context = lambda: verify.Context(self.root, user='woow', home=self.home)
@@ -782,7 +829,38 @@ class DynamicSshTests(unittest.TestCase):
         # an openssh-server update creates keys on the device while both units stay masked: a warning
         check = self.checks()['ssh-host-keys-absent']
         self.assertEqual(check['status'], 'warn')
-        self.assertIn('1 host key files, made on this device', check['detail'])
+        self.assertIn('1 host key files, none of them a build machine key: made on this device', check['detail'])
+
+    def test_each_unit_without_its_mask_fails(self):
+        units = self.root / 'etc/systemd/system'
+        for missing in (('ssh.socket',), ('ssh.service',), ('ssh.service', 'ssh.socket')):
+            for unit in missing:
+                (units / unit).unlink()
+            check = self.checks()['ssh-masked']
+            self.assertEqual((check['status'], check['detail']), ('fail', 'not masked: ' + ', '.join(missing)), missing)
+            for unit in missing:
+                os.symlink('/dev/null', units / unit)
+        # a local unit file instead of the mask is not a mask either
+        (units / 'ssh.service').unlink()
+        write(self.root, 'etc/systemd/system/ssh.service', '[Service]\nExecStart=/usr/sbin/sshd -D\n')
+        check = self.checks()['ssh-masked']
+        self.assertEqual((check['status'], check['detail']), ('fail', 'not masked: ssh.service'))
+
+    def test_a_build_machine_host_key_on_the_device_fails(self):
+        # capture refuses a disk with host keys, so this needs a copy by hand; ssh-keygen -A would keep the key
+        write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAABUILD build\n')
+        check = self.checks()['ssh-host-keys-absent']
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('host public keys from the build machine: 1 of 1;', check['detail'])
+        self.assertNotIn('AAAABUILD', check['detail'])
+        write(self.root, 'etc/ssh/ssh_host_rsa_key.pub', 'ssh-rsa AAAANEWRSA device\n')  # one more, made here
+        check = self.checks()['ssh-host-keys-absent']
+        self.assertEqual((check['status'], check['detail'].split(';')[0]),
+                         ('fail', 'host public keys from the build machine: 1 of 2'))
+        (self.root / 'etc/ssh/ssh_host_ed25519_key.pub').unlink()
+        check = self.checks()['ssh-host-keys-absent']
+        self.assertEqual(check['status'], 'warn')  # only keys made on this device are left
+        self.assertIn('none of them a build machine key', check['detail'])
 
     def test_a_release_that_keeps_ssh_checks_for_new_host_keys(self):
         write(self.root, lib.SEAL_RECORD, json.dumps(dict(self.seal, ssh='on')))

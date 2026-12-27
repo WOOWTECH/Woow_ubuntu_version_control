@@ -106,6 +106,22 @@ def root_disk_fat_partitions(lsblk_json, source):
                                        for d in sorted(parts, key=lambda d: d['name']) if d.get('fstype') in FAT_TYPES]
 
 
+def root_disk_other_partitions(lsblk_json, source):
+    """Partitions on the root disk capture.py cannot copy as {'name', 'fstype', 'parttype'}; None if unknown.
+
+    capture.py copies only ext partitions (one-ext-partition), FAT partitions
+    (fat-only-efi-partition) and a BIOS boot partition; it refuses everything else
+    (swap, LVM, LUKS, NTFS, exFAT, unknown content), but only after the whole build.
+    """
+    parts = root_disk_partitions(lsblk_json, source)
+    if parts is None:
+        return None
+    return [{'name': d['name'], 'fstype': d.get('fstype'), 'parttype': (d.get('parttype') or '').lower()}
+            for d in sorted(parts, key=lambda d: d['name'])
+            if d.get('fstype') not in EXT_TYPES + FAT_TYPES
+            and (d.get('parttype') or '').lower() != lib.BIOS_BOOT_TYPE.lower()]
+
+
 def read_text(path):
     try:
         return Path(path).read_text()
@@ -127,11 +143,12 @@ def gather(root='/', home=None, runner=default_runner, port_probe=listening, mou
              'uefi': lib.under(root, 'sys/firmware/efi').is_dir(),
              'root_fs': {'fstype': fstype, 'plain_partition': plain},
              'swap_partitions': swap_partitions(read_text('/proc/swaps') if swaps is None else swaps),
-             'root_disk_ext_partitions': None, 'root_disk_fat_partitions': None}
+             'root_disk_ext_partitions': None, 'root_disk_fat_partitions': None, 'root_disk_other_partitions': None}
     listed = runner(LSBLK) if source else None
     if listed is not None and listed.returncode == 0:
         facts['root_disk_ext_partitions'] = root_disk_ext_partitions(listed.stdout, source)
         facts['root_disk_fat_partitions'] = root_disk_fat_partitions(listed.stdout, source)
+        facts['root_disk_other_partitions'] = root_disk_other_partitions(listed.stdout, source)
     for pattern, reason in WOOW_MARKERS:
         path = lib.under(root, home_rel + pattern[1:]) if pattern.startswith('~') else lib.under(root, pattern)
         if path.is_dir() and pattern.endswith('systemd'):
@@ -195,6 +212,14 @@ def evaluate(facts, min_free_gib=MIN_FREE_GIB):
            f'{len(fat_parts)} FAT ' + ('partition' if len(fat_parts) == 1 else 'partitions') +
            (f' ({", ".join(p["name"] for p in fat_parts)})' if fat_parts else '') +
            (f'; not an EFI system partition: {", ".join(not_esp)}' if not_esp else '')))
+    other = facts.get('root_disk_other_partitions')
+    check('no-other-partitions', other is not None and not other,
+          'the root disk may hold only the EFI system partition, the ext4 root and a BIOS boot partition: capture '
+          'refuses any other partition (swap, LVM, LUKS, NTFS, exFAT, unknown content), but only after the whole '
+          'build; found ' +
+          ('an unknown layout (lsblk could not list the root disk)' if other is None else
+           (', '.join(f'{p["name"]} ({p.get("fstype") or "no file system"}, type {p.get("parttype") or "unknown"})'
+                      for p in other) or 'none')))
     resuming = facts['build_marker_matches']
     if resuming:
         check('fresh', True, 'resuming a build on this marked build machine')
