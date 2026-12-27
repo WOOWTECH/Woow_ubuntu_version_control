@@ -40,7 +40,8 @@ harness and the per-package entries: [`distribution/ci/fresh-install/`](../../ci
    registered, and `public-logs.sh`, a tool run by hand after a run (nothing runs it
    automatically), checks a run's public job logs; the log files are scrubbed before anything is
    printed or kept. From `fb7658db9be5` a password inside a URL gets its own mask under any key,
-   and a scrub that fails (or does not finish) leaves no log printed or kept. Up to `fea0b2c5630b` multi-line values were not
+   and a scrub that fails (or does not finish) leaves no log printed or kept; from `8b4ada82eb96`
+   a URL inside one-line JSON or YAML gives the bare value. Up to `fea0b2c5630b` multi-line values were not
    masked properly: see "Throwaway credentials in four public logs of run 1" below.
 
 A job passes only when every required step exits 0 and the checks find no problem (see "How a job
@@ -89,13 +90,20 @@ recorded). Nothing was re-run for this.
   2026-12-28: the masking self-test (`experiment:mask`) again, because `collect.sh` and
   `credentials.py` changed (the file scrub fails closed; a password inside a URL gets its own mask
   under any key), now with URL shapes and a failing file scrub. It passed; no package ran.
+- Run 9: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52155067962> (head `8b4ada82eb96`), the fix round of the polish
+  after the non-author acceptance: the masking self-test again, because `credentials.py` changed (a
+  URL inside one-line JSON or YAML gives the bare query value, not the value with the JSON
+  punctuation after it) and so did `mask-check.py` (stricter failing-scrub checks), now with a
+  one-line JSON secret. It passed; no package ran.
 
 Two runs repeated work that had already passed, one runner each: hc-watchdog in run 3, as the
 end-to-end check of that head's harness changes (the install-step guard, the recipe guard and the
 host-name scrub change every job), and the bridge MAC experiment in run 6, as a second sample on the
 other runner fleet and the end-to-end check of the stricter runner preparation. Run 7 repeated no
-passed entry: the masking fix is checked by a self-test and by a new entry. Run 8 repeated none
-either: the self-test it ran again checks code changed after run 7.
+passed entry: the masking fix is checked by a self-test and by a new entry. Runs 8 and 9 repeated
+none either: each ran the self-test again because the code it checks had changed. Runs of heads
+whose `run-only.txt` selects nothing (documentation only, such as 52137742853 and 52150304044) ran
+no job and have no number here.
 
 | Package (job) | Repository | Commit | Result | Job | Steps that prove it |
 | --- | --- | --- | --- | --- | --- |
@@ -181,14 +189,40 @@ a plain key and seven values generated in the job gave 21 strings that must be m
 `collect.sh` printed 21 single-line mask commands and nothing else before its "masked 24" line,
 with no mask missing; both URL passwords had masks of their own; none of the 4 collected files (a
 package log holding both URL passwords among them) held a secret line or value. The second inner
-run, with a file scrub that fails, exited non-zero, printed one console line besides the masks (its
-failure message) and no log, and left no file in its artifact directory. The job's own collect step
+run, with a file scrub that fails, exited non-zero, printed one console line besides the masks and
+no log, and left no file in its artifact directory (which line it was, the self-test did not check
+until run 9). The job's own collect step
 showed only "masked 24 generated credential values (21 single-line masks)" before its logs. In the
 kept artifact the printing container's URL line reads
 `connecting to postgresql://other:***@elsewhere:5432/app?sslmode=disable`; in the public log it
-reads `connecting to ***elsewhere:5432/app?sslmode=disable` (GitHub's runner masked the URL's
-scheme, user and password on its own as well). `public-logs.sh 52149627094`, run by hand after the
+reads `connecting to ***elsewhere:5432/app?sslmode=disable`: the public log shows the URL's scheme
+and user masked as well (an observation; the cause was not confirmed). `public-logs.sh 52149627094`, run by hand after the
 run: nothing shown before "masked 24". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52149627094/job/161257302140).
+
+**Fix round of the polish (head `8b4ada82eb96`, 2026-12-28).** The non-author acceptance found that
+a URL inside one-line JSON gave its query value with the JSON punctuation after it
+(`{"url":"https://h/x?token=T"}` gave `T"}`), so the bare value had no mask of its own and a log line
+`token=T` was neither masked nor scrubbed. `credentials.py` now reads each URL up to a quote or an
+angle bracket, and also as far as the URL syntax allows (for a password that holds such a
+character), and keeps both readings; a later `@` in another JSON string no longer swallows a
+user-information password either. It also found that the three failing-scrub checks passed for a
+run withheld for any reason; they now also require the guard's "masked N" line and `collect.sh`'s
+exact scrub failure message, and unit tests run the real `collect.sh` with stand-ins to show that a
+run stopped by the guard and a run with an unreadable secret fail them.
+
+**Checked in run 9.** The self-test passed all 13 checks. Five podman secrets (those of run 8 and a
+one-line JSON secret whose URL holds a `token` query parameter), the env file and eight values
+generated in the job gave 23 strings that must be masked; the inner `collect.sh` printed 23
+single-line mask commands and nothing else before its "masked 26" line, with no mask missing; the
+two URL passwords and the token had masks of their own; none of the 4 collected files (the package
+log holds both URL passwords and `token=` with the token) held a secret line or value. The second
+inner run, with a file scrub that fails, exited non-zero; besides its mask commands it printed the
+guard's "masked N" line and one more line, `collect.sh: the file scrub did not exit 0: logs withheld
+(not printed, not kept)`, then no log, and it left no file in its artifact directory. The job's own collect
+step showed only "masked 26 generated credential values (23 single-line masks)" before its logs; in
+the public log the printing container's lines read `calling the hook with token=***` and, as in run
+8, `connecting to ***elsewhere:5432/app?sslmode=disable`. `public-logs.sh 52155067962`, run by hand
+after the run: nothing shown before "masked 26". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52155067962/job/161274779567).
 
 ## Package defects found
 
