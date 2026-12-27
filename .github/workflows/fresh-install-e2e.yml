@@ -31,6 +31,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      experiments: ${{ steps.plan.outputs.experiments }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +45,7 @@ jobs:
 
   install:
     needs: plan
+    if: needs.plan.outputs.count != '0'
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ matrix.timeout }}
@@ -77,9 +80,43 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
+  experiment:
+    # Experiments behind a package finding (data, not a package check): run when run-only.txt
+    # lists "experiment:<name>". The job fails only when the experiment itself could not run.
+    needs: plan
+    if: needs.plan.outputs.experiments != '[]'
+    name: experiment-${{ matrix.experiment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        experiment: ${{ fromJSON(needs.plan.outputs.experiments) }}
+    env:
+      EXPERIMENT: ${{ matrix.experiment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a clean rootless Podman host (linger, systemd --user, Quadlet)
+        run: bash distribution/ci/fresh-install/prepare-runner.sh normal
+      - name: Run the experiment
+        run: bash "distribution/ci/fresh-install/$EXPERIMENT-experiment.sh"
+      - name: Scrub and print the logs
+        if: always()
+        run: bash distribution/ci/fresh-install/collect.sh "experiment-$EXPERIMENT"
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: experiment-${{ matrix.experiment }}
+          path: ${{ runner.temp }}/fresh-out/
+          retention-days: 7
+          if-no-files-found: warn
+
   summary:
     needs: [plan, install]
-    if: always()
+    if: always() && needs.plan.outputs.count != '0'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

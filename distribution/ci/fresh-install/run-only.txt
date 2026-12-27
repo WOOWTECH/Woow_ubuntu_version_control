@@ -1,4 +1,8 @@
-# Package ids to run (one per line). Empty: every entry of packages.json.
-# Run 52105140803 (head 29afd835c142) passed the 16 other entries; they are not re-run.
-omnigent
+# What to run (one id per line): a package id from packages.json, or "experiment:<name>" for
+# <name>-experiment.sh. A file without any id runs every package and no experiment.
+# Run 52105140803 (head 29afd835c142) passed 16 entries; run 52113194663 (head 05625055b3f3)
+# passed hc-watchdog and recorded the omnigent first-install defect on 3 of 4 fresh runners.
+# They are not re-run, except hc-watchdog: one job as the end-to-end check of this head's
+# harness changes (checks.py, run-package.sh, collect.sh).
+experiment:dns-join
 hc-watchdog

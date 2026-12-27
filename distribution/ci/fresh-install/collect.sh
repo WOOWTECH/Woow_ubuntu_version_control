@@ -4,8 +4,9 @@
 #   - every podman secret value, the credential keys of the env files and the MCP admins'
 #     /data/config.json credentials are registered with ::add-mask:: and replaced by *** in
 #     the log files before anything is printed or uploaded;
-#   - IPv4 addresses other than 127.0.0.1 become <ip> in every log; journal and container logs
-#     also lose long mixed-case tokens (replaced by ***);
+#   - IPv4 addresses other than 127.0.0.1 become <ip> and the runner's host names become
+#     <runner-host> in every log; journal and container logs also lose long mixed-case tokens
+#     (replaced by ***);
 #   - if any credential source cannot be read, no log is printed or kept (the step fails);
 #   - the environment is never printed, podman inspect is never dumped (env-type secrets).
 # CI only (throwaway runner).
@@ -117,10 +118,11 @@ sudo journalctl --no-pager -o short-iso "_UID=$uid" | grep -i -E 'aardvark|netav
   >"$LOGS/journal-container-network.log"
 
 # ---- 3. scrub, then print ----------------------------------------------------------------------
-python3 -I - "$VALUES/list" "$LOGS" <<'EOF'
+python3 -I - "$VALUES/list" "$LOGS" "$(hostname -f 2>/dev/null)" "$(hostname)" "$(hostname -s)" <<'EOF'
 import json, re, sys
 from pathlib import Path
 values = [json.loads(line) for line in open(sys.argv[1])]
+hosts = sorted({h for h in sys.argv[3:] if len(h) >= 4}, key=len, reverse=True)
 IPV4 = re.compile(r'(?<![0-9.])(?!127\.0\.0\.1(?![0-9]))(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])')
 TOKEN = re.compile(r'(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])')
 for path in Path(sys.argv[2]).rglob('*'):
@@ -130,6 +132,8 @@ for path in Path(sys.argv[2]).rglob('*'):
     clean = data
     for v in values:
         clean = clean.replace(v, '***')
+    for h in hosts:
+        clean = clean.replace(h, '<runner-host>')
     clean = IPV4.sub('<ip>', clean)
     if path.name.startswith(('journal-', 'container-')):
         clean = TOKEN.sub('***', clean)

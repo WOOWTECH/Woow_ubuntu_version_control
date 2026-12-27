@@ -247,6 +247,7 @@ recipe_mcp-admins() {
 }
 
 recipe=$(spec recipe)
+declare -F "recipe_$recipe" >/dev/null || { echo "packages.json names recipe '$recipe', which run-package.sh does not define" >&2; exit 2; }
 "recipe_$recipe"
 if ((failed)); then
   echo "package $PKG: a required step failed"

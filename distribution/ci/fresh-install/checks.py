@@ -210,6 +210,8 @@ def main():
     result['required_steps_failed'] = required_failed
     if not steps:
         result['problems'].append('no step ran')
+    elif not any(s['required'] and (s['step'] == 'install' or s['step'].startswith('install-')) for s in steps):
+        result['problems'].append('no required install step ran')
     result['result'] = 'pass' if not required_failed and not result['problems'] and steps else 'fail'
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps({k: result[k] for k in ('package', 'job', 'result', 'required_steps_failed', 'problems')}, indent=2))
