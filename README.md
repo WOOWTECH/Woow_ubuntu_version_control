@@ -1,6 +1,6 @@
 # WOOW Ubuntu Version Control
 
-以固定版本在新設備建立 Ubuntu 24.04 x86_64、rootless Podman／Quadlet、WOOW Cockpit、原生 Pi 與應用服務。來源為 woowtechopenclaw 的正式組合；不複製原設備的帳號、檔案、資料庫或雲端登入。
+以固定版本在新設備建立 Ubuntu 24.04 x86_64、rootless Podman／Quadlet、WOOW Cockpit、原生 Pi 與應用服務。來源為參考機器的正式組合；不複製原設備的帳號、檔案、資料庫或雲端登入。
 
 - [新設備安裝與材料取得](distribution/README.md)
 - [架構、版本與設備邊界](distribution/docs/architecture.md)
@@ -29,7 +29,7 @@ rc1 基底包含 15 個來源提交、37 個映像與 47 個正式容器，另�
 
 | 編號 | 資料夾 | 硬體 |
 |------|--------|------|
-| U1 | `1-N100-toypark1234/` | Intel N100 mini PC |
+| U1 | `1-N100-second-host/` | Intel N100 mini PC（第二台主機） |
 
 （新增主機時附上一列。）
 
@@ -38,7 +38,7 @@ rc1 基底包含 15 個來源提交、37 個映像與 47 個正式容器，另�
 每一台主機對應一個資料夾：
 
 ```
-{編號}-{硬體代稱}-{host}/
+{編號}-{硬體代稱}-{中性代稱}/
   install-list.md         # 該版本安裝的所有資源清單（apt、podman、systemd unit、native toolchains、cloned repos、cloudflared routes）
   system-manifest.md      # 主機 identity、compose 檔位置、需要的 external secrets、對外 port 表
   wish-list.md            # 計畫但尚未實作的服務
@@ -54,6 +54,10 @@ rc1 基底包含 15 個來源提交、37 個映像與 47 個正式容器，另�
 - **snapshot-manifest.md** 記錄最新 backup tar 的 sha256 與存放位置；tar 本身**不進 git**
   （敏感資料），得由使用者自行搬運到目標機。
 - **wish-list.md** 由人手動維護。
+- 資料夾只用中性代稱命名，不用帳號、使用者或主機名稱。`scripts/capture.sh` 結束前以
+  `scripts/lib/neutralize.py` 把家目錄換成 `~`，使用者、主機名稱與 machine-id 換成 `<user>`、
+  `<host>`、`<machine-id>`，本機與私有位址換成文件範例位址（`192.0.2.0/24`、`198.51.100.0/24`、
+  `2001:db8::/32`），字面憑證值換成 `<redacted>`；部署網域等其他字串用 `CAPTURE_REDACT` 指定。
 
 ## 版本控制方式
 

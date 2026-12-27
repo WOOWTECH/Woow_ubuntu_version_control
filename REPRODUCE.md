@@ -12,11 +12,15 @@
 
 ## Step 0 — 決定要復現哪一台
 
-`ls -d */` 列出所有 host folder。挑一個作為 `HOST`（例如 `1-N100-toypark1234`）。
+`ls -d */` 列出所有 host folder。挑一個作為 `HOST`（例如 `1-N100-second-host`）。
 
 ```bash
-export HOST=1-N100-toypark1234
+export HOST=1-N100-second-host
 ```
+
+公開的 host folder 已把帳號、主機名稱、位址、網域與憑證值換成占位字（`<user>`、`<host>`、
+`192.0.2.x`、`example.com`、`<redacted>`）。`restore.sh` 會複製 `systemd-units/`，執行前先用原主機
+私人備份中的檔案或新設備自己的值取代占位字。
 
 ---
 
@@ -26,7 +30,7 @@ export HOST=1-N100-toypark1234
 交給姊妹 repo：
 
 ```bash
-[ -d ~/ubuntu-skills ] || git clone https://github.com/toypark1234/ubuntu-skills ~/ubuntu-skills
+[ -d ~/ubuntu-skills ] || git clone "${UBUNTU_SKILLS_REPO:?先設定 ubuntu-skills 的 clone 網址}" ~/ubuntu-skills
 bash ~/ubuntu-skills/podman-host-bootstrap/verify.sh || \
   echo "→ 先跑 ubuntu-skills/podman-host-bootstrap/SKILL.md 的 Step 1–5 再回來"
 ```

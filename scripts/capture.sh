@@ -2,21 +2,26 @@
 # capture — scan this host and produce {host-folder}/{install-list,system-manifest,snapshot-manifest}.md
 # plus copy systemd-units/ + cloudflared-config/ + compose/ files, and produce a
 # backup tar in $BACKUP_DEST (default ~/.backups/). Only markdown/config lands
-# under git; the tar is .gitignored.
+# under git; the tar is .gitignored. Before it finishes, lib/neutralize.py replaces
+# the home path, user and host names, machine-id, private addresses and literal
+# credential values in the host folder with placeholders (see that file).
 #
 # Usage:
-#   capture.sh <host-folder-name>          e.g. 1-N100-toypark1234
+#   capture.sh <host-folder-name>          e.g. 1-N100-second-host
+#   The name is a neutral label: never an account, user or host name.
 #
 # Environment:
 #   BACKUP_DEST     directory to write backup tar   (default: ~/.backups)
 #   STOP_SERVICES   1=cold backup (stop podman user units), 0=hot   (default: 1)
 #   SKIP_TAR        1=skip creating backup tar                       (default: 0)
+#   CAPTURE_REDACT  extra literals to replace, e.g. a deployment domain (default: none)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 lib="$here/lib"
 repo_root="$(dirname "$here")"
 
 host="${1:?usage: capture.sh <host-folder-name>}"
+python3 "$lib/neutralize.py" --check-label "$host" || exit 2
 host_dir="$repo_root/$host"
 mkdir -p "$host_dir/compose"
 
@@ -226,6 +231,8 @@ LST
   } > "$host_dir/snapshot-manifest.md"
 fi
 
+echo "  ↳ neutralizing names, paths, addresses and credentials"
+python3 "$lib/neutralize.py" "$host_dir"
 echo "[5/6] done — files in $host_dir/:"
 ls -la "$host_dir"
 echo
