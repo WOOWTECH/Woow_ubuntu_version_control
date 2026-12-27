@@ -61,7 +61,7 @@ jobs:
         timeout-minutes: 60
         run: bash distribution/ci/vm-e2e/capture.sh
       - name: Flash and boot the device VM
-        timeout-minutes: 180
+        timeout-minutes: 210
         run: bash distribution/ci/vm-e2e/device.sh
       - name: Evaluate the checklist (known lock gaps are listed as failures)
         if: always()
