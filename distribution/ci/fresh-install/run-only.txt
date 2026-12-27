@@ -1,12 +1,8 @@
 # What to run (one id per line): a package id from packages.json, or "experiment:<name>" for
-# <name>-experiment.sh. A file without any id runs every package and no experiment.
-# Runs 52105140803 to 52122509044 (iterations 1 to 6) hold the earlier results; packages that
-# passed are not re-run. This run (fix round after the non-author acceptance):
-#   - experiment:mask, the harness self-test of the fixed credential masking (multi-line podman
-#     secrets of the EMQX, code-server and Odoo shapes, values generated in the job);
-#   - emqx-backport, not run before: EMQX 937ab4b with the recorded backport of the a0f1eac cleanup
-#     line, the combination the first image ships; its bootstrap CSV is also a real multi-line
-#     secret for the masking fix.
-# The public-logs job checks the public logs of both jobs.
-experiment:mask
-emqx-backport
+# <name>-experiment.sh; the single id "none" runs nothing. A file without any id runs every
+# package and no experiment.
+# Runs 52105140803 to 52135114934 (iterations 1 to 7) hold the results; packages that passed are
+# not re-run. Run 7 (fix round after the non-author acceptance) ran experiment:mask and the new
+# entry emqx-backport; both passed. This commit removes the in-run public-logs job (it got no job
+# log of its own run) and changes documentation and the post-run tools only, so nothing runs.
+none

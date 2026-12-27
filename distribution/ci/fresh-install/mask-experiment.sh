@@ -16,8 +16,8 @@
 #    the "masked N" line; every line of every secret and every generated value has its own mask;
 #    the scrubbed logs hold none of them; and the guard stops the output of the masking code before
 #    this fix (negative control). Counts only, never values.
-# The workflow's own collect step then runs collect.sh again on the same secrets; the public-logs
-# job checks that this public log shows nothing before its "masked N" line.
+# The workflow's own collect step then runs collect.sh again on the same secrets; after the run,
+# public-logs.sh checks that this public log shows nothing before its "masked N" line.
 set -euo pipefail
 shopt -s inherit_errexit
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -18,7 +18,10 @@ harness and the per-package entries: [`distribution/ci/fresh-install/`](../../ci
    has no container and no Quadlet unit. From head `deebc1f891ea` it also stops unless the Podman
    package is exactly the lock's version, container storage is at the default path and cgroups are
    v2 with the systemd manager; earlier heads recorded these as facts, and all 29 jobs of runs 1 to 5
-   recorded all three as met.
+   recorded all three as met. From head `666b035f6b23` it also installs netavark `1.4.0-4` and
+   aardvark-dns `1.4.0-5` at exactly these versions (the versions the reference machine runs) and
+   stops on any other; before, they were installed unpinned, runs 2 to 6 recorded these same
+   versions and run 1 did not record them.
 2. **Images** (`seed-images.py`, required step `seed-images`): every public image the lock records
    for the package is pulled **by its locked digest**; the image ID must equal the lock's. Images
    the lock records as local builds of public repositories are built in the job by the package's
@@ -31,11 +34,28 @@ harness and the per-package entries: [`distribution/ci/fresh-install/`](../../ci
    active; every container running, and healthy when it has a healthcheck; seeded containers run
    exactly the locked image ID; every published TCP port accepts connections; the health URLs
    answer the listed status; enabled timers and paths active; no failed user unit.
-5. Credentials are generated inside the job by the packages themselves, masked with
-   `::add-mask::` and scrubbed from the logs before anything is printed or kept.
+5. Credentials are generated inside the job by the packages themselves. From head `666b035f6b23`
+   every line of every value gets its own `::add-mask::` (and so do credential-like `key = value`
+   values and CSV columns), a guard lets nothing else reach the console before the masks are
+   registered, and after each run `public-logs.sh` checks the run's public job logs; the log files
+   are scrubbed before anything is printed or kept. Up to `fea0b2c5630b` multi-line values were not
+   masked properly: see "Throwaway credentials in four public logs of run 1" below.
 
 A job passes only when every required step exits 0 and the checks find no problem (see "How a job
 passes" in the [harness README](../../ci/fresh-install/README.md)).
+
+**Run 1 ran on a weaker harness than the one described there** (head `29afd835c142`):
+`packages.json` accepted any HTTP status for emqx-lock and emqx-main `:18083`, opendesign
+`/api/health` and cf-tunnel `:18000`; the env file edits (n8n, homeassistant) were not steps, so
+their results were not checked; there was no "required install step ran" guard; `summarize.py`
+always exited 0 (run 1's summary job was green with two failed jobs); `k8s-no-cluster.sh` ended in
+`|| true`; and the runner preparation gates were recorded, not enforced. The data run 1 recorded
+meets the final criteria: all four of those URLs answered 200, every required install step of the
+16 passing jobs exited 0, `install-k8s` exited 0 (so `k8s-no-cluster.sh` did not run), n8n's smoke
+shows queue mode with the worker and the webhook processor, and the gate facts were met in all 18
+jobs. It cannot confirm two things: that Home Assistant's edits `HA_PRIVILEGED=false` and
+`HA_TZ=Asia/Taipei` took effect (**unverified**), and restart counts (`NRestarts` was not
+recorded). Nothing was re-run for this.
 
 ## Results
 
@@ -54,19 +74,35 @@ passes" in the [harness README](../../ci/fresh-install/README.md)).
 - Run 6: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122509044> (head `deebc1f891ea`): the bridge MAC experiment again on another fresh runner,
   and the end-to-end check of the stricter runner preparation (it passed: Podman = lock, default
   storage, cgroups v2 with systemd).
+- Run 7: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934> (head
+  `666b035f6b23`), the fix round after the non-author acceptance: the masking self-test
+  (`experiment:mask`) and the new entry emqx-backport. Both passed, and so did the summary job. The
+  run is red only because of its [public-logs
+  job](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161214363131):
+  through its token it got no log of the run's own, already finished jobs (six attempts per job, 10
+  s apart), so it found no collect step. The same check run after the run (`public-logs.sh
+  52135114934`) passed for both job logs; the job was then removed from the workflow, and the check
+  is now a step to run after a run (see the harness README).
+
+Two runs repeated work that had already passed, one runner each: hc-watchdog in run 3, as the
+end-to-end check of that head's harness changes (the install-step guard, the recipe guard and the
+host-name scrub change every job), and the bridge MAC experiment in run 6, as a second sample on the
+other runner fleet and the end-to-end check of the stricter runner preparation. Run 7 repeated no
+passed entry: the masking fix is checked by a self-test and by a new entry.
 
 | Package (job) | Repository | Commit | Result | Job | Steps that prove it |
 | --- | --- | --- | --- | --- | --- |
 | n8n | Woow_podman_n8n | `0c8ac412d0aa` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529096) | install-first-run, install (smoke: "all checks passed"; queue mode with webhook processor, 7 containers), checks |
 | emqx-lock | Woow_podman_emqx | `937ab4b15fb7` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529087) | install (`--without-ngrok`, smoke), checks (5 broker ports, dashboard 200) |
 | emqx-main | Woow_podman_emqx | `25a2352d24a7` (main head at 2026-12-27T12:15Z; still the head at 14:17Z) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529162) | install (smoke), settings-engine (`scripts/settings.py get`: engine = the vendored engine version), checks |
+| emqx-backport | Woow_podman_emqx | `937ab4b15fb7` (lock) + the cleanup line of `a0f1eac0f295` as a recorded backport (what the first image ships) | **pass** | [run 7](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252557) | backport (blob checked; the line added after `[Service]`), install (smoke), backport-in-unit (the line once, right after `[Service]`, in the installed `emqx.container`, and once in the generated `emqx.service`), leftover-joiner (a leftover broker with a dependent entrance container: without the line `emqx.service` did not start, exit status 125, and the leftovers stayed; with the line both units started and both containers were healthy; smoke 16 passed, 0 failed, 1 warning: the package's own note that `podman inspect` shows the env-type dashboard secret), checks |
 | homeassistant | Woow_podman_homeassistant | `b0de21826827` (lock = PR #7 merge) | **pass** (with a stand-in image) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529147) | install-first-run, install (`--with-matter --without-mcp`, smoke), checks (`/manifest.json` 200) |
 | litellm | Woow_podman_litellm | `a8e6d748b2ae` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529077) | install (image built from the pinned commit, smoke), checks (`/health/liveliness` 200) |
 | hermes | Woow_podman_hermes | `4fb676c93285` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529120) | install (`--no-llm`, image built in the job, smoke), checks (`/health` 200) |
 | nextcloud-lock | Woow_podman_nextcloud | `19a76095e00f` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529166) | install-first-run, install (smoke), checks (`/status.php` 200); informational record: the Office admin paths are not refused at the gateway (302, 401, 403, 400; one 404) |
 | nextcloud-284266 | Woow_podman_nextcloud | `284266aa33c1` (maint/image-v1, PR #13 merge) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529097) | install-first-run, install (smoke), office-admin-console (required: all 7 admin paths answer 404, both editing paths 200), checks |
 | odoo | Woow_podman_odoo | `c578b8ab9d7d` (lock) | **pass** (package default images) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529129) | install (gateway on, smoke), checks (`/web/health` 200, gateway `/nginx-health` 200) |
-| omnigent | Woow_podman_omnigent_package | `fa10bbb585e2` (lock) | **fail: package defect 1** (the first install failed on 3 of 8 fresh runners; the documented re-run passed every time) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529187) (fail); run 2: [omnigent-1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582494) (pass), [omnigent-2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582474) (fail), [omnigent-3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582557) (fail); run 4 (with lookup probes): [omnigent-1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396287), [omnigent-2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396253), [omnigent-3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396280), [omnigent-4](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396188) (all pass) | install (the first run decides), diagnose and install-rerun (informational: after the re-run, smoke 17 passed, 0 failed) |
+| omnigent | Woow_podman_omnigent_package | `fa10bbb585e2` (lock) | **fail: package defect 1** (the first install failed on 3 of the 4 fresh runners of runs 1 and 2, and on none of the 4 of run 4, which also probed from inside the runner container; the documented re-run passed every time) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529187) (fail); run 2: [omnigent-1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582494) (pass), [omnigent-2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582474) (fail), [omnigent-3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582557) (fail); run 4 (with lookup probes): [omnigent-1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396287), [omnigent-2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396253), [omnigent-3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396280), [omnigent-4](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396188) (all pass) | install (the first run decides), diagnose and install-rerun (informational: after the re-run, smoke 17 passed, 0 failed) |
 | opendesign | Woow_podman_opendesign | `ba19a59e73a8` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529178) | install (`WOOW_OD_PASEO=off`, image built in the job, smoke), checks (`/api/health` 200) |
 | headscale | Woow_podman_vpn_headscale_package | `f580cf123a0f` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529126) | install (headscale and headplane built in the job, smoke), checks (`/health` 200) |
 | code-server | Woow_podman_code_server_package | `e7dbbea1a184` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529144) | install (`--no-build`, locked image by digest), smoke-full (`tests/smoke.sh` without `--quick`), checks (`/healthz` 200) |
@@ -77,15 +113,49 @@ passes" in the [harness README](../../ci/fresh-install/README.md)).
 | hc-watchdog | Woow_podman_hc_watchdog | `f232c9fe6d15` (lock = PR #1 merge) | **pass once a container exists; fail on a host without containers (package defect 2)** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529289) (fail: empty runner), [run 2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582466) (pass), [run 3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52116532646/job/161151371694) (pass) | empty-host-dry-run (informational, exit 1: reproduces defect 2), workload-container (one container with a healthcheck), install (smoke: "socket ok; 1 running containers with a healthcheck, 1 healthcheck timers"), heal-test (the watchdog repairs a replaced private socket: daemon-reexec, socket answers again, healthcheck timers kept and created for a new container), checks |
 
 Images in the passed jobs: every container that runs a public locked image ran **exactly the locked
-image ID** (checked per container). Locally built images (litellm, hermes-agent, nextcloud-app,
+image ID** (checked per container). Run 1's result files label n8n-webhook, n8n-worker and
+n8n-worker-runners "built in this job or the package default" although they ran the locked n8n
+image ID (pulled by digest for the n8n container); from `666b035f6b23` `checks.py` labels such
+containers "lock digest". Locally built images (litellm, hermes-agent, nextcloud-app,
 open-design*, headscale, headplane, woow-cf-tunnel, the 9 MCP admins) were built in the job from
 the pinned public commit; their image IDs differ from the reference machine's because these builds
 are not byte-reproducible.
 
-Runner facts (every job): Ubuntu 24.04.5 LTS, runner image 20261111.635, kernel 7.0 (`7.0.0-1020-azure`,
+Runner facts (every job): Ubuntu 24.04.5 LTS, runner image ubuntu-24.04 `20261129.29.1` (agent
+`20261111.635`; the headers of all 40 jobs of runs 1 to 6), kernel 7.0 (`7.0.0-1020-azure`,
 or `7.0.0-1018-aws` on GitHub's other runner fleet), Podman `4.9.3+ds1-1ubuntu0.2`
 (= lock), systemd 255, cgroup v2 with the systemd cgroup manager, netavark, Quadlet present,
 linger on, no container and no Quadlet unit before the package.
+
+## Throwaway credentials in four public logs of run 1
+
+**What happened.** Up to head `fea0b2c5630b`, `collect.sh` gave each multi-line podman secret to a
+single `::add-mask::` command. GitHub masks only the first line of such a value, so its other lines
+were printed in clear, and, because values were sorted longest first, before their own per-line
+masks existed. In run 1 this put generated credentials into four public job logs: emqx-lock and
+emqx-main (the line of the MQTT bootstrap CSV with the MQTT password), odoo (90 lines of the rendered
+gateway config and odoo.conf, including `db_password` and `admin_passwd`) and code-server (its config
+with the password). `public-log-check.py`, run over the public logs of all 30 package and experiment
+jobs of runs 1 to 6, flags exactly these four (1, 1, 90 and 2 lines); runs 2 to 6 had no multi-line
+secret.
+
+**Exposure.** The values were generated inside those jobs on GitHub runners that no longer exist,
+for packages installed only there; nothing from the reference machine or any device was involved.
+The uploaded artifacts were clean (the file scrub worked; they expire on 2027-01-03). The logs of run
+52105140803 were not deleted: deleting them would also remove the job logs this record cites, and
+that decision is left to the owner.
+
+**Fix (head `666b035f6b23`).** `credentials.py` registers one `::add-mask::` per line of every value,
+plus the value of every credential-like `key = value` or `key: value` line and every field of a
+credential-like CSV column; the joined multi-line value is used only to scrub the log files. Until
+the masks are registered, the guard (`credentials.py guard`) lets nothing but mask commands and the
+"masked N" line reach the console; any other line is withheld and fails the step, and no log is
+printed or kept. After a run, `public-logs.sh` reads the run's public job logs and fails when
+anything is shown between the start of a collect step and its "masked N" line (run 7 had this check
+as a job of the run; that job got no job log of its own run, so it became a step to run after a
+run). Unit tests: `distribution/tests/test_fresh_install_credentials.py`.
+
+**Checked in run 7.** The self-test passed all seven checks. Three multi-line podman secrets of the EMQX, code-server and Odoo shapes, an env file and five values generated in the job gave 18 strings that must be masked; the inner `collect.sh` printed 18 single-line mask commands and nothing else before its "masked 21" line, with no mask missing; the log of a container that printed the secrets was collected and scrubbed; none of the 3 collected files held a secret line or value; and the guard stopped the output of the old masking code (negative control). In the public logs, the job's own collect step showed only "masked 21 generated credential values (18 single-line masks)" before its logs, and emqx-backport's only "masked 6 generated credential values (5 single-line masks)"; `public-logs.sh` over both job logs: nothing shown before "masked N". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252402).
 
 ## Package defects found
 
@@ -93,10 +163,13 @@ linger on, no container and no Quadlet unit before the package.
 
 **What happens.** On a clean host, `scripts/install.sh --yes` creates and starts every unit, sees
 `/health` answer 200 and right away runs `scripts/admin-sync.sh` once: a new process inside
-`omnigent-server` that opens a new connection to `omnigent-postgres`. On 3 of 8 fresh runners this
-ended about 22 s later with
+`omnigent-server` that opens a new connection to `omnigent-postgres`. On 3 of the 4 fresh runners
+of runs 1 and 2 this ended about 22 s later with
 `ERROR: the admin settings were not applied: could not apply the admin settings (OperationalError)`
-and install.sh exited 1 before its smoke checks.
+and install.sh exited 1 before its smoke checks (run 1 had no probe; run 2 had only a watcher
+inside `omnigent-server`, once a second). None of the 4 runners of run 4 failed; run 4 resolved
+names every 0.5 s from inside both `omnigent-server` and `omnigent-runner` (see below why these
+figures are kept apart).
 
 **Evidence.**
 
@@ -114,11 +187,13 @@ and install.sh exited 1 before its smoke checks.
 - Watcher (`omnigent-db-watch.py`: once a second, inside `omnigent-server`, resolve
   `omnigent-postgres` and open a new database connection with a 5 s connect timeout): in both
   failing jobs the first probe after the runner start did not finish within 30 s. omnigent-2:
-  probes from 13:18:10 on all succeeded. omnigent-3: a probe at 13:19:17, 52 s after the runner
-  start, still got `gaierror: [Errno -3] Temporary failure in name resolution` for the lookup.
-  omnigent-1: every probe from 0.9 s after the runner start succeeded.
-- PostgreSQL logged no connection or authentication error in the failing jobs: the attempts did
-  not reach it. Run 1 had no watcher, so the watcher is not the cause.
+  probes from 13:18:10 on all succeeded. omnigent-3: the same probe, run by the diagnose step,
+  started at about 13:18:57 (about 31 s after the runner start) and ended at 13:19:17 with
+  `gaierror: [Errno -3] Temporary failure in name resolution` for the lookup (the lookup gave up
+  after 20 s); the database connection of the same probe succeeded. omnigent-1: every probe from
+  0.9 s after the runner start succeeded.
+- PostgreSQL logged no error for these attempts; its connection logging is off by default, so this
+  does not show whether they reached it. Run 1 had no watcher, so the watcher is not the cause.
 - The documented re-run converges: `install-rerun` (informational) passed in both failing jobs
   (admin-sync "ok", smoke 17 passed, 0 failed).
 - Platform: Podman `4.9.3+ds1-1ubuntu0.2`, netavark `1.4.0-4`, aardvark-dns `1.4.0-5` (Ubuntu
@@ -127,10 +202,11 @@ and install.sh exited 1 before its smoke checks.
 
 **Cause.** Two parts.
 
-- Trigger, in the platform (see "Platform finding" below; the failing runs recorded no MAC data,
-  so this rests on the timing, the failure signature, the MAC change run 4 saw at the runner's
-  join and the deterministic reproduction of runs 5 and 6): `omnigent-runner` joins the `omnigent` network
-  last. With netavark 1.4.0 its interface can become the network bridge's MAC address;
+- Likely trigger (inferred), in the platform (see "Platform finding" below). The failing runs
+  recorded no MAC data, so this rests on the timing, the failure signature, the MAC change run 4
+  saw at the runner's join (which caused no loss) and the reproduction of runs 5 and 6, where the
+  MAC was changed on purpose: `omnigent-runner` joins the `omnigent` network last. With netavark
+  1.4.0 its interface can become the network bridge's MAC address;
   `omnigent-server` keeps the old MAC in its ARP entry of the gateway, where aardvark-dns answers,
   and its name lookups get no answer until that entry is refreshed: 15 to 32 s when the change
   was made on purpose in runs 5 and 6 (8 changes of 8, the same `Temporary failure in name
@@ -140,8 +216,8 @@ and install.sh exited 1 before its smoke checks.
 - In the package: `scripts/install.sh` (lines 222 to 239) waits for `/health` 200 and then runs
   admin-sync once; `scripts/admin-sync.py` reports any exception as "could not apply the admin
   settings (type)" and exits 1, with no retry. The runner starts about 30 ms before `/health`
-  first answers 200, so whenever its join changes the bridge MAC, the single attempt falls into
-  the window. The package's CI covers an upgrade from a legacy install and a VM cold boot, not a
+  first answers 200, so if its join changes the bridge MAC, the single attempt falls into the
+  window. The package's CI covers an upgrade from a legacy install and a VM cold boot, not a
   first install on a clean host; its legacy-install test fixture
   (`tests/rootless-legacy-fixtures.py`) already retries OperationalError with SQLSTATE none,
   08001, 08003 or 08006 when it seeds the database.
@@ -152,12 +228,12 @@ and install.sh exited 1 before its smoke checks.
    aardvark-dns and linger (`distribution/ci/fresh-install/prepare-runner.sh`).
 2. `git clone https://github.com/WOOWTECH/Woow_podman_omnigent_package` and check out
    `fa10bbb585e2150f9758fd20a884e579e27df017`.
-3. `scripts/install.sh --yes`: exit 1 with the message above on 3 of 8 runners. Running it again
-   exits 0 (smoke 17 of 17).
+3. `scripts/install.sh --yes`: exit 1 with the message above on 3 of the 4 runners of runs 1
+   and 2. Running it again exits 0 (smoke 17 of 17).
 
-The platform part without package code, deterministic:
+The platform part without package code, when the bridge MAC is changed on purpose:
 `distribution/ci/fresh-install/bridge-mac-experiment.sh` on the same kind of runner (runs 5 and 6):
-each change of the bridge MAC leaves a running container without name answers for 15 to 32 s.
+each of the 8 changes left a running container without name answers for 15 to 32 s.
 
 **Suggested fix (for the package owner; nothing was changed in that repository).** In admin-sync,
 retry transient connection errors (OperationalError with SQLSTATE none, 08001, 08003 or 08006: the
@@ -165,9 +241,15 @@ set the package's test fixture already retries) for up to about 120 s, well beyo
 window; or, before admin-sync, wait until `omnigent-postgres` resolves and accepts a connection from
 inside `omnigent-server`.
 
-**Effect on a new device.** When the runner's join changes the bridge MAC (3 of 8 fresh installs
-here), the first install stops with an error before the smoke checks and the operator has to run
-install.sh again. Upgrades of existing machines were not tested here.
+**Effect on a new device.** When the first install fails this way, it stops with an error before
+the smoke checks and the operator has to run install.sh again. Two figures, kept apart because the
+conditions differ: **3 of 4** first installs failed in runs 1 and 2 (no probe in run 1, a
+once-a-second watcher inside the server in run 2), the closer match for a device install; **0 of
+4** failed in run 4, a diagnostic run whose probes resolved names every 0.5 s from inside
+`omnigent-server` and `omnigent-runner`. That probe traffic
+may itself shorten or prevent the stall (in run 4's omnigent-4 the server's ARP entry followed a
+join-induced MAC change within about 0.24 s), so run 4's conditions may differ from a real device.
+Pooled, 3 of 8 would understate the risk. Upgrades of existing machines were not tested here.
 
 ### 2. Woow_podman_hc_watchdog `f232c9fe6d15`: install fails on a host without any container
 
@@ -195,11 +277,11 @@ for the case where healthcheck units exist but `podman ps -a` lists nothing.
 run separately here): on such a host, the timer (every 2 minutes) and the path unit would also
 exit 1 on every run until a container exists.
 
-## Platform finding: a joining container can cut name lookups for about half a minute
+## Platform finding: a bridge MAC change cuts name lookups for 15 to 32 s; a joining container can cause one
 
 Not a package defect: it comes from netavark `1.4.0-4`, the version Ubuntu 24.04 ships and the
-reference machine runs. It is the trigger of defect 1. Evidence in three steps (runs 3 to 6),
-then what it means beyond omnigent.
+reference machine runs. It is the likely trigger of defect 1 (inferred: the failing runs recorded no
+MAC data). Evidence in three steps (runs 3 to 6), then what it means beyond omnigent.
 
 ### Experiment: name lookups while a container joins (run 3)
 
@@ -216,9 +298,10 @@ without keep-id, 45 s apart.
 | 3 joins with keep-id | 278 | 0 | 0 | 1 ms |
 | 3 joins without keep-id | 271 | 0 | 0 | 0 ms |
 
-**Result: no stall in this run.** A join alone does not always cut lookups: as runs 4 and 5 show,
-it does so only when the joining interface's random MAC becomes the bridge's MAC while the
-probe's cached MAC belongs to another port (this run did not record the bridge MAC). Two more
+**Result: no stall in this run.** A join alone does not cut lookups. Runs 5 and 6 show that a
+change of the bridge MAC does, when the probe's cached MAC no longer belongs to the bridge; whether
+a join causes such a change depends on the random MAC of the joining interface (this run did not
+record the bridge MAC). Two more
 observations from runs 1 and 2:
 
 - The failure happened on both GitHub runner fleets: kernel `7.0.0-1020-azure` in run 1,
@@ -237,8 +320,11 @@ start, with the container's ARP entry of its default gateway after each lookup. 
 installs passed; 720 lookups per container and job, none failed, the longest took 20 ms. In
 [omnigent-4](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396188), the gateway MAC that `omnigent-server` saw changed at the moment
 `omnigent-runner` started (13:54:31.5 UTC; the runner saw the new MAC from its start), and the
-server's entry followed within 0.3 s, so nothing was lost that time. In the three other jobs the
-gateway MAC did not change.
+server's entry followed about 0.24 s after the runner first saw the new MAC, so no lookup failed
+that time: the only join-induced MAC change observed in these runs caused no loss. In omnigent-1
+the server's probe ran from 10 s before the join and the MAC it saw did not change. In omnigent-2
+and omnigent-3 the server's first recorded lookup came 78 ms and 60 ms after the runner's probe
+started, so a change at the join could not be observed there.
 
 That change is a known netavark behaviour, fixed upstream in netavark 1.9.0 (commit
 `730e1bffb6e0`, "bridge: force static mac on bridge interface"): the kernel gives a Linux bridge
@@ -282,9 +368,11 @@ MAC when the answers came back.
 
 - Every Podman network with DNS on this netavark version is exposed: when a container starts on a
   network (first install, update, or a restart by `Restart=always`), its interface's random MAC
-  can become the bridge's MAC, and the other containers on that network lose name answers for
-  about half a minute. By the same mechanism, other traffic to the gateway (outbound connections)
-  should be lost too; that was not tested here.
+  can become the bridge's MAC, and then the other containers on that network can lose name
+  answers, for 15 to 32 s when the change was made on purpose (runs 5 and 6). How often a start
+  does this was not measured: run 3's six joins showed no stall, and the one join-induced change
+  observed (run 4) caused no loss. By the same mechanism, other traffic to the gateway (outbound
+  connections) should be lost too; that was not tested here.
 - A single attempt right after a container start, like omnigent's admin-sync, fails when it falls
   into the window; a step that retries for longer than the window does not. The 16 packages that
   passed were not examined for whether the window hit them.
@@ -313,9 +401,20 @@ MAC when the answers came back.
   credentials, Zigbee and Bluetooth devices.
 - **Upgrades and existing data**: every job is a first install on a clean runner; upgrades from
   earlier package versions and the reference machine's live data were not exercised.
+- **EMQX as the first image ships it**: emqx-lock tested `937ab4b` alone. The decided first image
+  adds the upstream cleanup line of `a0f1eac` as a recorded backport (this supersedes the earlier
+  "never re-applied" wording, which meant the reference machine's hand-made variant: that is still
+  never copied). The new entry emqx-backport covers that combination (run 7, pass), including a
+  broker start with a leftover entrance container made by hand; not covered: ngrok, a real unclean
+  shutdown, and the first image build's own patch step (there the build applies the backport; here
+  `apply-backport.py` applies the same recorded line to the same blob).
+- **The signed release path of the MCP admins**: they were installed with
+  `manage.sh install --skip-release-signature`, whose gate only checks the image labels against the
+  clean checkout; the signed path (`--release-manifest` and `--source-checkout`) never ran.
 - **Other hardware**: the runners are x86_64 virtual machines; ARM devices and real peripherals
   were not covered.
 - **Byte-identical images** for the locally built ones (see above), and the reference machine's
-  host-local edits (never re-applied: they are dropped or already fixed upstream).
+  host-local edits (never re-applied by hand: they are dropped or already fixed upstream; the EMQX
+  cleanup line reaches the first image only as the recorded upstream backport above).
 - Per package, `not_covered` in [packages.json](../../ci/fresh-install/packages.json) lists the
   details.

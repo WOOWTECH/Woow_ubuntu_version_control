@@ -32,15 +32,19 @@ the commits merged on 2026-12-27) on its own clean GitHub-hosted Ubuntu 24.04 ru
    JSON results as a 7-day artifact.
 5. The summary job merges the package results into one table and fails when a job did not pass
    or left no result.
-6. The public-logs job (`public-logs.sh`, `public-log-check.py`) reads the public log of every job
-   of the run whose collect step ran and fails when anything is shown between the start of the
-   collect step and its "masked N" line. GitHub hides the mask commands, so a line there is output
-   printed before the masks existed. It prints counts only.
+
+After a run has completed, `public-logs.sh <run id>` (with `public-log-check.py`, needs `gh` with
+read access) streams the public log of every job of the run whose collect step ran and fails when
+anything is shown between the start of the collect step and its "masked N" line. GitHub hides the
+mask commands, so a line there is output printed before the masks existed. It prints counts only
+and writes nothing. It is not a job of the run: run 52135114934 had it as one, and that job got no
+log of the run's other, already finished jobs through its token (six attempts, 10 s apart).
 
 The entries, their commits, images and what each one cannot cover are in
 [`packages.json`](packages.json). `run-only.txt` limits a run to what is still to be proven: one
-package id per line, or `experiment:<name>` for an experiment (below); a file without any id
-runs every package and no experiment. Packages that already passed are not re-run; the
+package id per line, or `experiment:<name>` for an experiment (below); the single id `none` runs
+nothing (for a commit that changes only documentation or the post-run tools); a file without any
+id runs every package and no experiment. Packages that already passed are not re-run; the
 acceptance record ([English](../../docs/acceptance/fresh-install-2026-12-27.md),
 [繁體中文](../../docs/acceptance/fresh-install-2026-12-27.zh-TW.md)) keeps the run URL and head
 commit of each result. `"repeat": n` runs an entry on n separate fresh runners (jobs `<id>-1` to
@@ -60,7 +64,7 @@ could not run as designed (a pull or container start failed, or a phase has no d
   only single-line mask commands before the "masked N" line, a mask for every line and every
   generated value, no secret line or value in any collected file, and that the guard stops the
   output of the masking code up to `fea0b2c` (negative control). The job's own collect step then
-  runs on the same secrets, and the public-logs job checks that public log.
+  runs on the same secrets, and `public-logs.sh` checks that public log after the run.
 
 - `dns-join-experiment.sh` (with `dns-join-analyze.py`): on a Podman network with DNS, a probe
   container resolves a peer container's name every 0.5 s while other containers join the network
@@ -124,7 +128,8 @@ could not run as designed (a pull or container start failed, or a phase has no d
   and emqx-main: the MQTT bootstrap CSV line; odoo: 90 lines of the gateway config and odoo.conf;
   code-server: its config). The values were generated on runners that no longer exist; the
   uploaded artifacts were clean (the file scrub worked). Runs 2 to 6 had no multi-line secret
-  (`public-log-check.py` over their 12 job logs and the other 14 of run 1: nothing shown).
+  (`public-log-check.py` over their 12 job logs and the other 14 of run 1: nothing shown). Run
+  52135114934, on the fixed harness: both job logs show nothing before "masked N".
 - The environment is never printed and `podman inspect` is never dumped. IPv4 addresses other than
   127.0.0.1 are replaced in every log, and the runner's host names from `cb20ce9` on (run 2's logs
   and artifacts still hold GitHub runner machine names); journal and container logs also lose long

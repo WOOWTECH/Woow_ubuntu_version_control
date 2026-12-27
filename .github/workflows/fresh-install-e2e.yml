@@ -142,25 +142,3 @@ jobs:
             ${{ runner.temp }}/results/summary.json
             ${{ runner.temp }}/results/summary.md
           retention-days: 7
-
-  public-logs:
-    # The public logs of this run: from the start of each collect step to its "masked N" line
-    # nothing may be shown (a line there was printed before the masks existed). Reads the logs
-    # through the API, prints counts only, keeps nothing.
-    needs: [plan, install, experiment]
-    if: always() && needs.plan.result == 'success'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Public job logs show nothing before the masks are registered
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: bash distribution/ci/fresh-install/public-logs.sh

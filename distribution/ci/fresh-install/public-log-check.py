@@ -69,7 +69,8 @@ def main(argv):
         ok, detail = check(lines)
         failed += not ok
         print(f'{"ok  " if ok else "FAIL"} {label}: {detail}')
-    print(f'{len(items) - failed} of {len(items)} job log(s) passed')
+    if len(items) > 1:
+        print(f'{len(items) - failed} of {len(items)} job log(s) passed')
     return 1 if failed else 0
 
 

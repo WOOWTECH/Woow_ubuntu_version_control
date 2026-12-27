@@ -4,8 +4,9 @@ experiments.
 
 What runs: the --only list (workflow_dispatch input), else run-only.txt next to this file (one id
 per line, # comments). A package id runs that package; "experiment:<name>" runs
-<name>-experiment.sh (see EXPERIMENTS). With no list at all, every package runs and no
-experiment. Packages that already passed are not re-run: earlier runs keep their result and run
+<name>-experiment.sh (see EXPERIMENTS); the single id "none" runs nothing (for a commit that
+changes only documentation or the post-run tools). With no list at all, every package runs and
+no experiment. Packages that already passed are not re-run: earlier runs keep their result and run
 URL in the acceptance record.
 """
 import argparse
@@ -29,6 +30,11 @@ def main():
                 line = line.split('#', 1)[0].strip()
                 if line:
                     wanted.append(line)
+    if wanted == ['none']:
+        print('matrix=' + json.dumps({'include': []}, separators=(',', ':')))
+        print('count=0')
+        print('experiments=[]')
+        return
     experiments = [x.removeprefix('experiment:') for x in wanted if x.startswith('experiment:')]
     ids = [x for x in wanted if not x.startswith('experiment:')]
     unknown = [x for x in ids if x not in packages] + [x for x in experiments if x not in EXPERIMENTS]

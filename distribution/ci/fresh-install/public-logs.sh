@@ -1,26 +1,32 @@
 #!/usr/bin/env bash
-# CI only: fetch the public logs of this run's jobs whose collect step ran and check them with
-# public-log-check.py: from the start of the collect step to its "masked N" line, nothing may be
-# shown. Prints counts only; the logs are neither printed nor kept.
+# After a fresh-install run has completed: check the public log of every job of the run whose
+# collect step ran, with public-log-check.py (from the start of the collect step to its "masked N"
+# line nothing may be shown). Streams each log through the check; prints one line per job with
+# counts only; writes nothing.
 #
-#   public-logs.sh   (needs GH_TOKEN with actions: read, RUN_ID, RUN_ATTEMPT, GITHUB_REPOSITORY)
+#   public-logs.sh <run id> [<run attempt>]   (needs gh with read access to the repository)
+#
+# It runs after the run, not as a job of it: in run 52135114934 a job of the run itself got no log
+# of the run's other, already finished jobs through its GITHUB_TOKEN (six attempts, 10 s apart).
 set -euo pipefail
 shopt -s inherit_errexit
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-STEP='Mask generated credentials, scrub and print the logs'
-dir=${RUNNER_TEMP:?}/public-logs
-mkdir -p "$dir"
-jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
-  --jq ".jobs[] | select(any(.steps[]?; .name == \"$STEP\" and .conclusion != \"skipped\" and .conclusion != null)) | [.id, .name] | @tsv")
-[[ -n $jobs ]] || { echo 'no job of this run ran its collect step' >&2; exit 1; }
+run=${1:?usage: public-logs.sh <run id> [<run attempt>]}
+attempt=${2:-1}
+repo=${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}
+# The collect step's name (the experiment jobs of runs 1 to 6 called it "Scrub and print the logs").
+jobs=$(gh api "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=100" --jq '.jobs[]
+  | select(any(.steps[]?; (.name == "Mask generated credentials, scrub and print the logs" or .name == "Scrub and print the logs")
+      and .conclusion != "skipped" and .conclusion != null))
+  | [.id, .name] | @tsv')
+[[ -n $jobs ]] || { echo "no job of run $run ran its collect step" >&2; exit 1; }
+total=0
+failed=0
 while IFS=$'\t' read -r id name; do
-  file=$dir/${name//[^A-Za-z0-9._-]/_}.log
-  for attempt in 1 2 3 4 5 6; do
-    if gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" >"$file" 2>/dev/null && [[ -s $file ]]; then
-      break
-    fi
-    echo "log of $name not available yet (attempt $attempt)"
-    sleep 10
-  done
+  total=$((total + 1))
+  if ! gh api "repos/$repo/actions/jobs/$id/logs" | python3 -I "$HERE/public-log-check.py" - "$name"; then
+    failed=$((failed + 1))
+  fi
 done <<<"$jobs"
-python3 -I "$HERE/public-log-check.py" --dir "$dir"
+echo "run $run: $((total - failed)) of $total job log(s) passed"
+((failed == 0))
