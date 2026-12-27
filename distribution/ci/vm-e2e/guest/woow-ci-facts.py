@@ -145,6 +145,39 @@ def preview_hashes(home):
     return out
 
 
+# login material of the agents and browsers (file names; the files are never read, except the key
+# names of ~/.claude.json)
+LOGIN_FILE_NAMES = ('auth.json', '.credentials.json', 'credentials.json', 'oauth_creds.json', 'google_accounts.json',
+                    'auth_tokens.json', 'logins.json', 'key4.db', 'Login Data', 'Cookies')
+CLAUDE_LOGIN_KEYS = ('oauthAccount', 'primaryApiKey', 'customApiKeyResponses')
+
+
+def agent_files(home, present, limit=40):
+    """File names below each present agent folder, and the paths that are login material."""
+    names, logins = {}, []
+    for name in present:
+        path = home / name
+        if path.is_file() and not path.is_symlink():
+            names[name] = []
+            if name == '.claude.json':
+                try:
+                    keys = set(json.loads(path.read_text()))
+                except (OSError, ValueError, TypeError):
+                    keys = set()
+                logins += [f'{name}:{key}' for key in CLAUDE_LOGIN_KEYS if key in keys]
+            continue
+        found = []
+        for folder, dirs, files in os.walk(path):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(folder, d))]
+            for file_name in files:
+                rel = os.path.relpath(os.path.join(folder, file_name), path)
+                found.append(rel)
+                if file_name in LOGIN_FILE_NAMES:
+                    logins.append(f'{name}/{rel}')
+        names[name] = sorted(found)[:limit]
+    return names, sorted(logins)
+
+
 def systemctl_value(unit, prop, user=None):
     args = ['systemctl', *(['--user'] if user else []), 'show', '-p', prop, '--value', unit]
     return run(args, user=user)[1].strip()
@@ -228,6 +261,7 @@ def facts(user=SERVICE_USER):
                                                            '.config/antigravity', '.config/claude', '.config/openai',
                                                            '.mozilla', '.config/google-chrome', '.config/chromium')
                                          if os.path.lexists(home / name))
+    out['agent_dir_files'], out['agent_login_files'] = agent_files(home, out['agent_logins_present'])
     out['user_folders_non_empty'] = sorted(name for name in ('Desktop', 'Documents', 'Downloads', 'Music', 'Pictures',
                                                              'Public', 'Templates', 'Videos')
                                            if (home / name).is_dir() and any((home / name).iterdir()))
@@ -354,16 +388,28 @@ class Scrubber:
 
 
 def wait_settled(user, deadline):
+    """Wait for the boot to finish, the service account's user manager and its containers; every wait
+    is bounded, and a user manager that failed ends the wait at once (its journal is collected)."""
     code, text, _ = run(['systemctl', 'is-system-running', '--wait'], timeout=max(60, int(deadline - time.monotonic())))
     system = text.strip()
+    manager_unit = f'user@{pwd.getpwnam(user).pw_uid}.service'
+    for _ in range(36):  # logind starts it for the lingering account; up to 3 minutes
+        manager = systemctl_value(manager_unit, 'ActiveState')
+        if manager in ('active', 'failed'):
+            break
+        time.sleep(5)
+    if manager != 'active':
+        return {'system': system, 'user_manager': f'{manager_unit} {manager}'}
     code, text, _ = run(['systemctl', '--user', 'is-system-running', '--wait'], user=user,
                         timeout=max(60, int(deadline - time.monotonic())))
-    session = text.strip()
-    # containers with a health check: wait while any is still starting
-    while time.monotonic() < deadline:
+    session = text.strip() or f'exit {code}'
+    # containers with a health check: wait while any is still starting; give up when Podman keeps failing
+    failures = 0
+    while time.monotonic() < deadline and failures < 4:
         code, text, _ = run(['podman', 'ps', '-a', '--format', '{{.Status}}'], user=user)
         if code == 0 and '(starting)' not in text:
             break
+        failures += code != 0
         time.sleep(15)
     return {'system': system, 'user_manager': session}
 
@@ -576,7 +622,7 @@ def step_logs(user, scrub, lines=80):
 
 def device_hook(user=SERVICE_USER):
     started = time.monotonic()
-    deadline = started + 45 * 60
+    deadline = started + 20 * 60  # settling; the runner allows each boot well over this (device.sh run_boot)
     try:
         RESULTS_MOUNT.mkdir(parents=True, exist_ok=True)
         for _ in range(60):
@@ -641,7 +687,8 @@ def device_hook(user=SERVICE_USER):
         report['seconds_total'] = int(time.monotonic() - started)
         write('device.json', report)
         write('journal-first-boot.txt', journal_text(scrub, ['woow-first-boot-identity.service', 'woow-first-boot.service',
-                                                             'woow-ci-device-check.service']))
+                                                             'woow-ci-device-check.service',
+                                                             f'user@{pwd.getpwnam(user).pw_uid}.service']))
         write('first-boot-step-logs.txt', step_logs(user, scrub))
         failed = run(['systemctl', '--failed', '--plain', '--no-legend'])[1]
         write('failed-units.txt', scrub(failed))

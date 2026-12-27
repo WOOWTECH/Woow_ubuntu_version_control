@@ -13,7 +13,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / 'distribution/ci/vm-e2e'
@@ -64,7 +66,9 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     put('build-checks-vm.json', {
         'B5_containers': [['woow-cockpit-pwa', 'Up 3 minutes']], 'B6_first_boot_enabled': 'disabled', 'B6_image_json': True,
         'B7_logs': {'01.log': '0o600'}, 'B7_logs_private': True,
-        'B8_canary': {'recorded': True, 'locations': ['a', 'b', 'c', 'd', 'e']},
+        'B8_canary': {'recorded': True, 'locations': ['podman-secret:woow-image-canary', '~/.config/woow-image-canary/canary.env',
+                                                      'journal:woow-image-canary', 'podman-database:container-environment',
+                                                      'build-log', '/var/tmp/woow-image-canary']},
         'B9_popularity_contest': 'no such package', 'B9_step_done': True,
         'C1_sessions': [], 'C1_desktop_session_of_service_account': False,
         'F11_first_boot_on_build_machine': {'exit_code': 1, 'refused': True, 'unchanged': True, 'message': 'build machine'}})
@@ -83,6 +87,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                              'nm_system_connections': 0, 'ssh_units': {'ssh.service': '/dev/null', 'ssh.socket': '/dev/null'}})
     static_checks = [check('seal-record'), check('ssh-masked'), check('ssh-package-kept'), check('ssh-host-keys-absent'),
                      check('package-absent:popularity-contest'), check('no-password-hashes'), check('swap-cleared'),
+                     check('removed:agent-logins'),
                      check('snapd-device-identity', 'warn', 'names only')]
     if release == '2026.11.15-rc1':
         static_checks.append(check('piweb-preview-key-rotation', 'fail', 'no preparePreviewSecrets'))
@@ -112,7 +117,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                     'tcp_listen_ports': [9090, 30141], 'ssh_host_key_files': [], 'ssh_host_keys_sha256': [],
                     'machine_id_sha256': 'm-device', 'hostname': 'woow-a1b2c3',
                     'secret_files_sha256': {'.config/woow-release/piweb.env': 's-device'}, 'podman_secret_names': [],
-                    'agent_logins_present': [], 'tunnel_dirs_non_empty': [], 'user_folders_non_empty': [],
+                    'agent_logins_present': ['.codex'], 'agent_dir_files': {'.codex': ['config.toml']},
+                    'agent_login_files': [], 'tunnel_dirs_non_empty': [], 'user_folders_non_empty': [],
                     'bash_history_bytes': 0, 'netplan': ['01-network-manager-all.yaml'], 'nm_connections': ['Wired:x'],
                     'passwd_status': ['P', '01/01/1970'], 'swap': ['/var/lib/woow-release/swapfile file'],
                     'pi_version': json.loads((ROOT / 'distribution/releases' / release / 'lock.json').read_text())
@@ -225,6 +231,42 @@ class EvaluateTest(unittest.TestCase):
                 path.write_text(json.dumps(data))
                 _, rows = self.rows(folder)
                 self.assertEqual(rows['D4b']['result'], result, hits)
+
+    def test_canary_needs_the_five_checklist_locations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['B8']['result'], 'pass')
+            self.assertIn('also build-log', rows['B8']['detail'])
+            path = Path(folder) / 'build-checks-vm.json'
+            data = json.loads(path.read_text())
+            data['B8_canary']['locations'] = [loc for loc in data['B8_canary']['locations'] if not loc.startswith('journal:')]
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['B8']['result'], 'fail')
+            self.assertIn('missing journal', rows['B8']['detail'])
+
+    def test_agent_folders_made_on_the_device_pass_but_a_login_fails(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['G7']['result'], 'pass')  # ~/.codex/config.toml written by the native Pi Agent
+            path = Path(folder) / 'device/boot1/device.json'
+            data = json.loads(path.read_text())
+            data['facts']['agent_login_files'] = ['.codex/auth.json']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['G7']['result'], 'fail')
+            data['facts']['agent_login_files'] = []
+            path.write_text(json.dumps(data))
+            static = Path(folder) / 'verify-static.json'
+            report = json.loads(static.read_text())
+            for item in report['output']['checks']:
+                if item['name'] == 'removed:agent-logins':
+                    item['status'] = 'fail'
+            static.write_text(json.dumps(report))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['G7']['result'], 'fail')  # the image itself still held a login folder
 
     def test_missing_device_results_are_not_run_and_fail_the_job(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -416,6 +458,35 @@ class FactsTest(unittest.TestCase):
             scrub = facts.Scrubber('woow', root=root, home=home, live=False)
             text = scrub('a Init-Pass-1234 b Rd-Pass-5678 c pw-0123456789abcdef d woow-a')
             self.assertEqual(text, 'a *** b *** c *** d woow-a')
+
+    def test_agent_files_lists_names_and_flags_login_material_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            (home / '.codex').mkdir()
+            (home / '.codex/config.toml').write_text('[mcp_servers]\n')
+            names, logins = facts.agent_files(home, ['.codex'])
+            self.assertEqual((names, logins), ({'.codex': ['config.toml']}, []))
+            (home / '.codex/auth.json').write_text('{"tokens": "not read"}')
+            (home / '.claude.json').write_text(json.dumps({'oauthAccount': {'emailAddress': 'not read'}, 'theme': 'dark'}))
+            names, logins = facts.agent_files(home, ['.claude.json', '.codex'])
+            self.assertEqual(logins, ['.claude.json:oauthAccount', '.codex/auth.json'])
+            self.assertEqual(names['.codex'], ['auth.json', 'config.toml'])
+            self.assertNotIn('not read', json.dumps([names, logins]))
+
+    def test_failed_user_manager_ends_the_wait_at_once(self):
+        calls = []
+
+        def fake_run(args, timeout=120, user=None, input=None):
+            calls.append(args)
+            return 0, 'degraded\n', ''
+
+        with mock.patch.object(facts, 'run', fake_run), \
+                mock.patch.object(facts, 'systemctl_value', lambda unit, prop, user=None: 'failed'), \
+                mock.patch.object(facts.pwd, 'getpwnam', lambda name: types.SimpleNamespace(pw_uid=1000)), \
+                mock.patch.object(facts.time, 'sleep', lambda seconds: None):
+            settled = facts.wait_settled('woow', facts.time.monotonic() + 600)
+        self.assertEqual(settled, {'system': 'degraded', 'user_manager': 'user@1000.service failed'})
+        self.assertEqual(calls, [['systemctl', 'is-system-running', '--wait']])  # no wait on the user bus or Podman
 
     def test_listening_ports_and_key_hash(self):
         with tempfile.TemporaryDirectory() as folder:

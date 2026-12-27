@@ -220,8 +220,20 @@ def evaluate(folder, commit=None, stage=1):
         c.ok('B7', 'Logs private', vmc.get('B7_logs_private'), 'build', json.dumps(vmc.get('B7_logs')))
         canary = vmc.get('B8_canary') or {}
         locations = canary.get('locations') or []
-        c.ok('B8', 'Canary planted', canary.get('recorded') and len(locations) == 5, 'build',
-             f'recorded {canary.get("recorded")}, {len(locations)} locations')
+        # the five locations the checklist names; build.py may record more (the build log)
+        kinds = {'Podman secret': 'podman-secret:', 'env file': '.env', 'journal': 'journal:',
+                 'removed container': 'podman-database:', 'root file': '/var/tmp/'}
+
+        def kind_of(location):
+            return next((k for k, mark in kinds.items()
+                         if (location.endswith(mark) if mark == '.env' else location.startswith(mark))), None)
+
+        missing = sorted(set(kinds) - {kind_of(loc) for loc in locations})
+        extra = [loc for loc in locations if kind_of(loc) is None]
+        c.ok('B8', 'Canary planted', bool(canary.get('recorded')) and not missing, 'build',
+             f'recorded {canary.get("recorded")}, {len(locations)} locations; the five of the checklist: '
+             + (('missing ' + ', '.join(missing)) if missing else 'all present')
+             + (('; also ' + ', '.join(extra)) if extra else ''))
         popcon = vmc.get('B9_popularity_contest') or ''
         c.ok('B9', 'popularity-contest purged', vmc.get('B9_step_done') and 'install ok installed' not in popcon, 'build',
              f'step done {vmc.get("B9_step_done")}; dpkg: {popcon}')
@@ -427,7 +439,15 @@ def evaluate(folder, commit=None, stage=1):
         c.add('G5', 'Service secrets', ('partial' if dev_secrets and not same else 'fail') if dev_secrets else 'fail',
               'device', f'{len(dev_secrets)} secret files, same as the build: {same or "none"}; Podman secrets '
               f"{facts1.get('podman_secret_names')} (stage 1 has no application secrets)")
-        c.ok('G7', 'Agent logins', not facts1.get('agent_logins_present'), 'device', f"present: {facts1.get('agent_logins_present')}")
+        # 'from the build': the sealed image holds none of these (D1 removed:agent-logins), so a folder on
+        # the device was made there (the native Pi Agent writes ~/.codex/config.toml); no login file may exist
+        present = facts1.get('agent_logins_present') or []
+        logins = facts1.get('agent_login_files')
+        sealed_clean = status_of(static, 'removed:agent-logins') == 'pass'
+        c.ok('G7', 'Agent logins', None if logins is None and present else (sealed_clean and not logins), 'device',
+             f"image: removed:agent-logins {status_of(static, 'removed:agent-logins')}; on the device: "
+             f"{', '.join(present) or 'none'}" + (f" (files: {json.dumps(facts1.get('agent_dir_files'))})" if present else '')
+             + f"; login files: {logins if logins else 'none'}")
         c.ok('G8', 'Tunnels', not facts1.get('tunnel_dirs_non_empty'), 'device', f"non-empty: {facts1.get('tunnel_dirs_non_empty')}")
         c.ok('G9', 'Owner data and history', not facts1.get('user_folders_non_empty') and not facts1.get('bash_history_bytes'),
              'device', f"non-empty folders {facts1.get('user_folders_non_empty')}, history {facts1.get('bash_history_bytes')} bytes")
@@ -516,7 +536,8 @@ def evaluate(folder, commit=None, stage=1):
         http2 = boot2.get('http') or {}
         users2 = boot2.get('user_units') or {}
         c.ok('I1', 'Services return', http2.get('cockpit') == 200 and http2.get('pi-web') == 200 and
-             http2.get('cockpit-pwa') == 200, 'device', f'http {http2}; user units {users2}')
+             http2.get('cockpit-pwa') == 200, 'device',
+             f"http {http2}; user units {users2}; settled {boot2.get('settled')}")
         fb2 = boot2.get('first_boot') or {}
         unit2 = fb2.get('woow-first-boot.service') or {}
         identity2 = fb2.get('woow-first-boot-identity.service') or {}

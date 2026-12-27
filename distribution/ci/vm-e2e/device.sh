@@ -128,21 +128,31 @@ run_boot() {
 }
 
 collect_results() {
+  local loop
   sudo mkdir -p "$WORK2/ci-results"
-  sudo mount -o ro "$results_disk" "$WORK2/ci-results"
-  mkdir -p "$RESULTS/device"
-  sudo cp -r "$WORK2/ci-results/." "$RESULTS/device/"
-  sudo umount "$WORK2/ci-results"
-  sudo chown -R "$(id -u):$(id -g)" "$RESULTS/device"
-  rm -rf "$RESULTS/device/lost+found"
-  find "$RESULTS/device" -type f | sort
+  # A writable loop device, mounted read-only: after a boot that was stopped at its time limit the
+  # results file system needs its journal replayed, which a read-only device refuses.
+  loop=$(sudo losetup -f --show "$results_disk")
+  if sudo mount -o ro "$loop" "$WORK2/ci-results"; then
+    mkdir -p "$RESULTS/device"
+    sudo cp -r "$WORK2/ci-results/." "$RESULTS/device/"
+    sudo umount "$WORK2/ci-results"
+    sudo chown -R "$(id -u):$(id -g)" "$RESULTS/device"
+    rm -rf "$RESULTS/device/lost+found"
+    find "$RESULTS/device" -type f | sort
+  else
+    record harness.json results_disk_unreadable true
+    echo "::warning::the results disk could not be mounted"
+  fi
+  sudo losetup -d "$loop"
 }
 
 offline_journal() {
   log 'reading the device journal from its disk (secrets masked)'
-  ci=$(loop_attach "$DEVICE_DIR/device-ci.raw" -r)
+  # writable loop device of the CI copy, mounted read-only: the journal of the stopped boot is replayed
+  ci=$(loop_attach "$DEVICE_DIR/device-ci.raw")
   part=$(lsblk -lnpo NAME,FSTYPE "$ci" | awk '$2 == "ext4" {print $1; exit}')
-  sudo mount -o ro,noload "$part" "$ci_root"
+  sudo mount -o ro "$part" "$ci_root"
   sudo python3 -I "$HARNESS_DIR/guest/woow-ci-facts.py" offline-journal --root "$ci_root" > "$WORK2/journal.txt" 2>&1 || true
   grep '^::add-mask::' "$WORK2/journal.txt" || true
   grep -v '^::add-mask::' "$WORK2/journal.txt" > "$RESULTS/logs/device-offline-journal.txt" || true
@@ -153,7 +163,7 @@ offline_journal() {
 
 group 'Boot 1: first boot of the flashed device (results disk + throwaway-key probes)'
 boot1=ok
-run_boot 1 4500 || boot1=timeout
+run_boot 1 3600 || boot1=timeout
 collect_results
 cat "$RESULTS/device/boot1/progress.txt" 2>/dev/null || true
 cut -f 2,3 "$RESULTS/ssh-probes-boot1.tsv" | sort | uniq -c
@@ -164,7 +174,7 @@ fi
 
 group 'Boot 2: first boot must not run again'
 boot2=ok
-run_boot 2 2400 || boot2=timeout
+run_boot 2 3000 || boot2=timeout
 collect_results
 cat "$RESULTS/device/boot2/progress.txt" 2>/dev/null || true
 endgroup
