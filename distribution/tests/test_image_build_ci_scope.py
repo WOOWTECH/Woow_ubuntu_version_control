@@ -60,11 +60,13 @@ class CiScopeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.release = build.load_release()
-        source = Path(self.tmp.name) / 'systemd-user.pam'
-        source.write_text('@include common-account\nsession optional pam_systemd.so\n')
-        patcher = mock.patch.object(build, 'USER_MANAGER_PAM_SOURCES', (str(source),))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        vendor = Path(self.tmp.name) / 'systemd-user.pam'
+        vendor.write_text('@include common-account\nsession optional pam_systemd.so\n')
+        for name, value in (('USER_MANAGER_PAM_VENDOR', str(vendor)),
+                            ('USER_MANAGER_PAM', str(Path(self.tmp.name) / 'local-systemd-user.pam'))):
+            patcher = mock.patch.object(build, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def make(self, runner=None, marked=True, **kw):
         return build.Build(args(**kw), home=self.tmp.name, release=self.release, identity=('c' * 40, False),
