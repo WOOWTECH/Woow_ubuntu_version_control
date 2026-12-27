@@ -31,6 +31,8 @@ class FakeRunner:
         self.release_rc = {}
         self.images = ['a' * 64]
         self.keygen = 0
+        self.root_source = ''
+        self.growpart_rc = 0
 
     def run(self, args, check=True, input=None, env=None, capture=False, timeout=None, cwd=None):
         args = [str(a) for a in args]
@@ -53,6 +55,10 @@ class FakeRunner:
             bus.write_text('')
         elif args[0] == 'runuser':
             rc = self.runuser_rc
+        elif args[0] == 'findmnt':
+            out = self.root_source
+        elif args[0] == 'growpart':
+            rc = self.growpart_rc
         elif args[:2] == ['podman', 'images']:
             out = '\n'.join('sha256:' + i for i in self.images)
         elif len(args) > 2 and args[1].endswith('woow-release.py'):
@@ -117,6 +123,10 @@ class FirstBootTests(unittest.TestCase):
         self.assertFalse(any(password in ' '.join(c) for c in self.runner.calls))
         self.assertEqual(self.runner.count('chage', '-d', '0', 'woow'), 1)
         self.assertIn(password, (r / fb.GDM_BANNER).read_text())
+        self.assertEqual((r / fb.GDM_BANNER).stat().st_mode & 0o777, 0o600)
+        # gdm must be able to read the compiled database although root phases use umask 077
+        self.assertIn(['sh', '-c', 'umask 022 && exec dconf update'], self.runner.calls)
+        self.assertEqual(self.runner.count('dconf', 'update'), 0)
         self.assertFalse((r / fb.SUDOERS).exists())
         self.assertFalse((r / 'etc/systemd/system/woowtech-piweb-gateway.service.d' / lib.GATE_DROPIN).exists())
         self.assertEqual(self.runner.count('runuser', '-u', 'woow'), 1)
@@ -145,6 +155,70 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(self.runner.count('chpasswd'), 1)
         self.assertEqual(self.runner.keygen, 1)
         self.assertEqual(json.loads((self.root / fb.HANDOVER / 'device-handover.json').read_text())['initial_password'], first_password)
+
+    def test_refuses_a_disk_that_is_not_a_sealed_image(self):
+        seal_path = self.root / lib.SEAL_RECORD
+        sealed = seal_path.read_text()
+        for change in ('in-progress', 'missing', lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
+            seal_path.write_text(sealed)
+            for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
+                if lib.exists(self.root / marker):
+                    (self.root / marker).unlink()
+            if change == 'in-progress':
+                seal_path.write_text(json.dumps(dict(json.loads(sealed), state='in-progress')))
+            elif change == 'missing':
+                seal_path.unlink()
+            else:
+                write(self.root, change, '{}')
+            for phase in ('identity', 'run'):
+                with self.assertRaises(lib.Refusal, msg=change):
+                    getattr(self.boot(), phase)()
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual((self.root / 'etc/machine-id').read_text(), '')
+
+    def fake_disk(self, disk_sectors, start=1050624, size=1000000):
+        part = self.root / 'sys/devices/pci0/nvme0n1/nvme0n1p2'
+        part.mkdir(parents=True, exist_ok=True)
+        write(part, 'partition', '2\n')
+        write(part, 'start', f'{start}\n')
+        write(part, 'size', f'{size}\n')
+        write(part.parent, 'size', f'{disk_sectors}\n')
+        link = self.root / 'sys/class/block/nvme0n1p2'
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if not link.is_symlink():
+            link.symlink_to('../../devices/pci0/nvme0n1/nvme0n1p2')
+        self.runner.root_source = '/dev/nvme0n1p2\n'
+
+    def test_grows_the_root_onto_a_larger_disk(self):
+        self.fake_disk(20000000)
+        self.boot().identity()
+        self.assertEqual(self.runner.count('sgdisk', '-e', '/dev/nvme0n1'), 1)
+        self.assertEqual(self.runner.count('growpart', '/dev/nvme0n1', '2'), 1)
+        self.assertEqual(self.runner.count('resize2fs', '/dev/nvme0n1p2'), 1)
+        marker = json.loads((self.root / lib.SYSTEM_STATE / 'first-boot/grow-root.json').read_text())
+        self.assertTrue(marker['grown'])
+
+    def test_same_size_disk_is_left_alone_and_growth_failures_are_not_fatal(self):
+        self.fake_disk(1050624 + 1000000 + 2048)
+        self.boot().identity()
+        self.assertEqual(self.runner.count('growpart'), 0)
+        self.assertEqual(self.runner.count('sgdisk'), 0)
+        self.forget_identity_steps()
+        self.fake_disk(20000000)
+        self.runner.growpart_rc = 2
+        results = self.boot().identity()
+        self.assertEqual(results['service-account'], 'ran')
+        marker = json.loads((self.root / lib.SYSTEM_STATE / 'first-boot/grow-root.json').read_text())
+        self.assertFalse(marker['grown'])
+        self.assertIn('growpart exit 2', marker['problems'])
+        self.assertEqual(self.runner.count('resize2fs'), 0)
+
+    def forget_identity_steps(self):
+        (self.root / lib.SYSTEM_STATE / 'first-boot/grow-root.json').unlink()
+        for step in ('ssh-host-keys', 'snakeoil', 'hostname', 'service-account'):
+            marker = self.root / lib.SYSTEM_STATE / f'first-boot/{step}.json'
+            if marker.exists():
+                marker.unlink()
 
     def test_build_machine_identity_is_never_accepted(self):
         (self.root / 'etc/machine-id').write_text(BUILD_ID + '\n')
@@ -215,11 +289,23 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(ran.count('office'), 2)
         self.assertTrue((home / lib.USER_DONE).is_file())
 
-    def test_pulled_image_fails_the_user_phase(self):
+    def test_pulled_image_stops_before_any_service_starts_and_can_be_accepted(self):
         self.runner.images = ['a' * 64, 'b' * 64]
-        with self.assertRaises(fb.Failure):
-            self.user_boot(self.release()).user_phase()
-        self.assertFalse((self.root / 'srv/woow' / lib.USER_DONE).exists())
+        release = self.release()
+        with self.assertRaises(fb.Failure) as failed:
+            self.user_boot(release).user_phase()
+        self.assertIn(lib.ALLOW_NEW_IMAGES, str(failed.exception))
+        home = self.root / 'srv/woow'
+        self.assertFalse((home / lib.USER_DONE).exists())
+        self.assertEqual(self.runner.count('systemctl', '--user', 'start', 'default.target'), 0)
+        self.assertTrue((home / '.config/systemd/user/app.service.d' / lib.GATE_DROPIN).exists())
+        # the way out named in the message: accept the images as root, then start again
+        write(self.root, lib.ALLOW_NEW_IMAGES, '')
+        self.user_boot(release).user_phase()
+        done = json.loads((home / lib.USER_DONE).read_text())
+        self.assertEqual(done['new_images_accepted'], ['b' * 64])
+        self.assertFalse(done['images_unchanged'])
+        self.assertEqual(self.runner.count('systemctl', '--user', 'start', 'default.target'), 1)
 
     def test_login_check_hides_the_initial_password_only_after_it_changed(self):
         self.boot().run()

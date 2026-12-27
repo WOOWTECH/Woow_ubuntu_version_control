@@ -22,6 +22,8 @@
 | A5 | 體檢 | `python3 distribution/image/preflight.py` | 顯示 `Preflight passed` |
 | A6 | 映像檔材料 | 材料硬碟已接上；大小和校驗碼跟該版本的 `materials.json` 一致 | 全部一致 |
 | A7 | 程式版本 | `git rev-parse HEAD`、`git status` | 跟發佈說明寫的版本一樣，而且沒有未存的修改 |
+| A8 | 硬碟配置 | `findmnt -n -o SOURCE,FSTYPE /`、`ls /sys/firmware/efi`、`swapon --show` | 系統分割區是 ext4、直接在分割區上（沒有 `/dev/mapper`）；UEFI 開機；交換空間是檔案（TYPE `file`）；體檢的 `uefi`、`root-ext4-partition`、`no-swap-partition` 都通過 |
+| A9 | 體檢不能被跳過（反向測試，在任何體檢不過的機器上） | `python3 distribution/image/build.py --allow-pending --only mark-build-machine --temporary-sudo` | 顯示 `REFUSED: Preflight refused ...`；沒有產生 `/etc/woow-image/build-machine.json`，也沒有 `/etc/sudoers.d/woow-image-build` |
 
 ## B. 安裝
 
@@ -34,6 +36,7 @@
 | B5 | 所有程式都健康 | `podman ps -a --format '{{.Names}} {{.Status}}'` | 每個都是 `Up`，沒有 `unhealthy` 或 `starting` |
 | B6 | 第一次開機程式已裝但還沒啟用 | `systemctl is-enabled woow-first-boot.service` | 顯示 `disabled`；有 `/etc/woow-image/image.json` |
 | B7 | 安裝紀錄檔是私密的 | `ls -l ~/.local/state/woow-image/build/logs` | 只有服務帳號自己能讀 |
+| B8 | 暗號紙條已放好 | `plant-canary` 步驟完成；`sudo python3 -m json.tool /etc/woow-image/canary.json` | 檔案存在，有 `needle_reversed` 和五個位置（Podman 密鑰、設定檔、系統紀錄、刪掉的容器、root 的檔案） |
 
 ## C. 清場（seal）
 
@@ -48,10 +51,12 @@
 
 | 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
 | --- | --- | --- | --- |
-| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明 |
+| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明；其中包含 `netplan-reset`、`cloud-init-off`、`swap-cleared`、`no-password-hashes`、`removed:podman-database`、`canary-recorded`、`canary-not-in-kept-files` |
 | D2 | 硬碟使用中時會拒絕（反向測試） | `/mnt` 還掛著時執行 `capture.py capture --dry-run` | 顯示 `REFUSED ... in use` |
-| D3 | 翻模 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json` |
-| D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>` | `passed: true` |
+| D3 | 翻模計畫 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst --dry-run` | 列出的配置：分割表和 EFI 分割區是 `raw`（原樣複製）、系統分割區是 `ext`（只複製用到的資料），其餘是 `zero`；`canary_check: true` |
+| D3b | 翻模 | 同一個指令拿掉 `--dry-run` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json`；說明檔寫著 `canary_checked: true`、`canary_found: false` |
+| D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>` | `passed: true`、`canary_absent: true` |
+| D4b | 另外再找一次暗號 | 把說明檔裡 `canary.needle_reversed` 倒過來就是 `<暗號>`；`zstd -dc <母片檔> \| grep -c -a -F '<暗號>'` | 顯示 `0` |
 | D5 | 「只限內部」標記 | 打開說明檔（manifest） | 寫著 `internal_only: true`；檔案只放在公司內部 |
 
 ## E. 燒到第二台 N100（`<A>` 用開機隨身碟開機）
@@ -60,6 +65,7 @@
 | --- | --- | --- | --- |
 | E1 | 一定要確認（反向測試） | `--confirm-erase` 故意寫另一顆硬碟 | 顯示 `REFUSED`，什麼都沒寫 |
 | E2 | 燒錄 | `sudo python3 <隨身硬碟>/woow-image/capture.py flash --image <母片檔> --device /dev/<硬碟> --confirm-erase /dev/<硬碟>` | `raw_sha256_matches: true`、`readback_checked: true` |
+| E3 | 燒到比較大的硬碟（有的話） | 燒到比備用機大的硬碟；第一次開機後 `lsblk`、`sudo sgdisk -v /dev/<硬碟>` | 系統分割區延伸到硬碟尾端；`sgdisk -v` 沒有問題；F7 的 `root-fills-disk` 通過 |
 
 ## F. 第一次開機（`<A>`）
 
@@ -73,7 +79,9 @@
 | F6 | 交機資料是私密的 | `sudo ls -l /var/lib/woow-image/handover/` | 擁有者是 root，權限 `-rw-------` |
 | F7 | 開機後總檢查 | `sudo python3 /usr/local/lib/woow-image/verify.py dynamic --with-release-verify` | `passed: true` |
 | F8 | 沒有偷偷下載映像檔 | F7 裡的 `no-image-pulled` | 通過 |
-| F9 | 沒網路時第一次開機（選做，重燒一次時做） | 開機前拔網路線；等它等待一陣子後插回；`sudo systemctl restart woow-first-boot.service` | 沒網路時清楚顯示失敗原因；重新啟動後完成；密碼沒有重複產生 |
+| F9 | 沒網路時第一次開機（選做，重燒一次時做） | 開機前拔網路線；等它等待一陣子後插回；`sudo systemctl restart woow-first-boot.service` | 沒網路時清楚顯示失敗原因；重新啟動後完成；密碼沒有重複產生；記下哪些步驟需要網路 |
+| F10 | 硬碟擴大紀錄 | `sudo cat /var/lib/woow-image/first-boot/grow-root.json` | 一樣大的硬碟：`grown: false`、`unused_mib` 很小；比較大的硬碟：`grown: true`、沒有 `problems` |
+| F11 | 在做母片的機器上會拒絕（反向測試，在測試用虛擬機或清場前） | 在備用機上執行 `sudo python3 /usr/local/lib/woow-image/first-boot.py identity` | 顯示 `first boot step failed: ... build machine ...`，什麼都沒改 |
 
 ## G. 身分和密碼（`<A>` 對 `<B>`、對備用機）
 
@@ -89,6 +97,9 @@
 | G8 | 對外通道 | `ls ~/.cloudflared ~/.config/ngrok ~/.config/apporo-cockpit-tunnel` | 不存在或是空的；`headscale-ngrok`、`apporo-cockpit-tunnel` 沒有在跑 |
 | G9 | 資料和操作紀錄 | 看桌面、文件、下載資料夾；`cat ~/.bash_history`；Cockpit 備份清單 | 都是空的，沒有備用機的操作紀錄或備份 |
 | G10 | 備用機的網路位址 | F7 裡的 `no-build-address` | 通過 |
+| G11 | 網路設定檔 | `ls -l /etc/netplan/`、`nmcli -t -f NAME connection show` | 只有 `01-network-manager-all.yaml` 和這台自己建立的設定；沒有備用機的 Wi-Fi 或有線網路名稱 |
+| G12 | 密碼 | 第一次登入前後執行 `sudo passwd -S woow` | 改密碼後顯示 `P`；母片的 D1 `no-password-hashes` 通過 |
+| G13 | 交換空間 | `swapon --show` | 交換空間有在用；母片的 D1 `swap-cleared` 通過 |
 
 ## H. 每個應用程式都能用（`<A>`）
 

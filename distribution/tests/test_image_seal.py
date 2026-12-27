@@ -20,6 +20,9 @@ verify = load('golden_verify', 'verify.py')
 lib = seal.lib
 
 BUILD_ID = '0123456789abcdef0123456789abcdef'
+NEEDLE = 'WOOW-SEAL-CANARY-' + '0123456789abcdef' * 2
+STANDARD_NETPLAN = ('# Let NetworkManager manage all devices on this system\nnetwork:\n  version: 2\n'
+                    '  renderer: NetworkManager\n')
 # Assembled at run time so secret scanners do not mistake this fake key for a real one.
 FAKE_KEY = '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----\nAAAA\n-----END OPENSSH ' + 'PRIVATE KEY-----\n'
 
@@ -39,7 +42,20 @@ def build_tree(root):
     write(root, 'etc/machine-id', BUILD_ID + '\n')
     write(root, 'etc/hostname', 'build-box\n')
     write(root, 'etc/hosts', '127.0.0.1\tlocalhost\n127.0.1.1\tbuild-box\n')
-    write(root, 'etc/shadow', 'root:*:19000:0:99999:7:::\nwoow:$6$salt$hash:19000:0:99999:7:::\n')
+    write(root, 'etc/shadow', 'root:*:19000:0:99999:7:::\nwoow:$6$salt$hash:19000:0:99999:7:::\n'
+                              'helper:!$6$old$lockedhash:19000:0:99999:7:::\n')
+    write(root, 'etc/shadow-', 'root:*:19000:0:99999:7:::\nwoow:$6$older$hash:19000:0:99999:7:::\n')
+    write(root, 'etc/gshadow', 'sudo:*::woow\n')
+    write(root, 'etc/fstab', 'UUID=abc / ext4 defaults 0 1\n/swap.img none swap sw 0 0\n')
+    (Path(root) / 'swap.img').write_bytes(b'SWAPHEADER' + b'build memory page ' * 1000)
+    write(root, 'etc/netplan/01-network-manager-all.yaml', STANDARD_NETPLAN, mode=0o644)
+    write(root, 'etc/netplan/50-cloud-init.yaml', 'network:\n  version: 2\n  ethernets: {}\n', mode=0o600)
+    write(root, 'etc/netplan/90-NM-1d2c.yaml', 'network:\n  version: 2\n  wifis:\n    NM-1d2c:\n'
+                                              '      access-points:\n        office: {}\n', mode=0o600)
+    write(root, 'etc/cloud/cloud.cfg', 'users: [default]\n')
+    write(root, 'var/lib/cloud/instance/user-data.txt', 'installer account\n')
+    write(root, lib.CANARY_RECORD, json.dumps({'needle_reversed': NEEDLE[::-1], 'planted_utc': 'x', 'locations': ['test']}))
+    write(root, 'var/tmp/woow-image-canary', NEEDLE + '\n')
     write(root, 'etc/ssh/ssh_host_ed25519_key', FAKE_KEY)
     write(root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAAC3NzaBUILDKEY build\n')
     write(root, 'etc/ssh/sshd_config', 'PasswordAuthentication yes\n')
@@ -80,6 +96,13 @@ def build_tree(root):
     write(root, storage + '/secrets/secrets.json', json.dumps({'secrets': {'id1': {'name': 'app-db'}}}))
     write(root, storage + '/secrets/filedriver/secretsdata.json', json.dumps({'id1': 'c2VjcmV0'}))
     write(root, storage + '/volumes/app-data/_data/file', 'volume data')
+    write(root, storage + '/db.sql', 'sqlite pages WOOW_IMAGE_CANARY=' + NEEDLE)
+    write(root, home + '/.config/woow-image-canary/canary.env', 'WOOW_IMAGE_CANARY=' + NEEDLE + '\n')
+    write(root, home + '/.config/app/nginx/htpasswd', 'admin:not-a-real-hash\n')
+    write(root, home + '/.config/pulse/cookie', 'cookie')
+    write(root, home + '/.local/state/woow-mcp-edge/backups/old.conf', 'old')
+    write(root, home + '/.cache/woow-release/richdocuments.tar.gz', 'office archive')
+    write(root, home + '/.cache/thumbnails/x.png', 'thumb')
     return home
 
 
@@ -107,12 +130,28 @@ class SealTests(unittest.TestCase):
         self.assertTrue((r / 'etc/ssh/sshd_config').is_file())
         self.assertEqual((r / 'etc/hostname').read_text().strip(), 'woow-sealed')
         self.assertIn('127.0.1.1\twoow-sealed', (r / 'etc/hosts').read_text())
-        self.assertIn('woow:!$6$', (r / 'etc/shadow').read_text())
+        shadow = (r / 'etc/shadow').read_text()
+        self.assertIn('woow:!:', shadow)
+        self.assertIn('helper:!:', shadow)
+        self.assertNotIn('$6$', shadow)
+        self.assertFalse(lib.exists(r / 'etc/shadow-'))
+        self.assertEqual(sorted(p.name for p in (r / 'etc/netplan').iterdir()), ['01-network-manager-all.yaml'])
+        self.assertEqual((r / 'etc/netplan/01-network-manager-all.yaml').read_text(), STANDARD_NETPLAN)
+        self.assertTrue((r / 'etc/cloud/cloud-init.disabled').is_file())
+        self.assertEqual(list((r / 'var/lib/cloud').iterdir()), [])
+        swap_file = r / 'swap.img'
+        self.assertEqual(swap_file.stat().st_size, 10 + 18 * 1000)
+        self.assertEqual(swap_file.read_bytes().strip(b'\0'), b'')
+        self.assertTrue((h / '.cache/woow-release/richdocuments.tar.gz').is_file())
+        self.assertEqual(sorted(p.name for p in (h / '.cache').iterdir()), ['woow-release'])
         self.assertIn('AutomaticLoginEnable=false', (r / 'etc/gdm3/custom.conf').read_text())
         for gone in ('etc/sudoers.d/woow-image-build', self.home + '/.bash_history', self.home + '/.claude.json',
                      self.home + '/.config/app/app.env', self.home + '/.local/state/woow-release/test-release/device.json',
                      self.home + '/.local/state/woow-release/test-release/piweb-password',
-                     'var/log/journal/abc/system.journal', 'var/log/apt/history.log.1.gz'):
+                     'var/log/journal/abc/system.journal', 'var/log/apt/history.log.1.gz',
+                     self.home + '/.local/share/containers/storage/db.sql', self.home + '/.config/woow-image-canary',
+                     self.home + '/.config/app/nginx/htpasswd', self.home + '/.config/pulse/cookie',
+                     self.home + '/.local/state/woow-mcp-edge/backups', 'var/tmp/woow-image-canary', lib.CANARY_RECORD):
             self.assertFalse(lib.exists(r / gone), gone)
         for emptied in ('var/lib/tailscale', 'root/.config/rustdesk', self.home + '/.config/rustdesk', self.home + '/.ssh',
                         self.home + '/.local/share/app/data', self.home + '/.local/share/containers/storage/volumes'):
@@ -146,6 +185,9 @@ class SealTests(unittest.TestCase):
         self.assertIn('app.container', record['quadlets'])
         self.assertNotIn('podman-hc-watchdog.service', record['first_boot_gated_user_units'])
         self.assertFalse(lib.exists(r / 'etc/woow-image/seal-in-progress.json'))
+        self.assertEqual(record['canary']['needle_reversed'], NEEDLE[::-1])
+        self.assertTrue(report['canary_recorded'])
+        self.assertNotIn(NEEDLE, (r / lib.SEAL_RECORD).read_text())
 
     def test_sealed_tree_passes_static_verification(self):
         self.sealer().run()
@@ -158,8 +200,77 @@ class SealTests(unittest.TestCase):
         result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
         self.assertFalse(result['passed'])
         for name in ('seal-record', 'machine-id-empty', 'ssh-host-keys-absent', 'removed:app-env-files',
-                     'podman-secrets-empty', 'service-account-locked', 'secret-scan'):
+                     'podman-secrets-empty', 'service-account-locked', 'secret-scan', 'netplan-reset',
+                     'cloud-init-off', 'swap-cleared', 'no-password-hashes', 'removed:podman-database',
+                     'no-build-marker:canary.json'):
             self.assertIn(name, result['failed'])
+
+    def test_verify_finds_the_canary_in_a_kept_file(self):
+        self.sealer().run()
+        kept = self.root / self.home / '.config/app/conf/settings.yaml'
+        kept.write_text('theme: light\nleft: ' + NEEDLE + '\n')
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertIn('canary-not-in-kept-files', result['failed'])
+        kept.write_text('theme: light\n')
+        # base64, as Podman's secret store keeps secret values
+        import base64
+        leftover = self.root / self.home / '.local/share/containers/storage/secrets/filedriver/secretsdata.json'
+        leftover.parent.mkdir(parents=True, exist_ok=True)
+        leftover.write_text(json.dumps({'id9': base64.b64encode(NEEDLE.encode()).decode()}))
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertIn('canary-not-in-kept-files', result['failed'])
+
+    def test_verify_fails_without_a_canary(self):
+        (self.root / lib.CANARY_RECORD).unlink()
+        report = self.sealer().run()
+        self.assertFalse(report['canary_recorded'])
+        self.assertTrue(any('canary' in w for w in report['warnings']))
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertEqual(result['failed'], ['canary-recorded'])
+
+    def test_netplan_without_the_standard_file_gets_it_private(self):
+        (self.root / 'etc/netplan/01-network-manager-all.yaml').unlink()
+        self.sealer().run()
+        standard = self.root / 'etc/netplan/01-network-manager-all.yaml'
+        self.assertEqual(standard.read_text(), STANDARD_NETPLAN)
+        self.assertEqual(standard.stat().st_mode & 0o777, 0o600)
+
+    def test_build_machine_decision(self):
+        mid = lib.sha256_bytes(BUILD_ID.encode())
+        marker = {'machine_id_sha256': mid, 'service_user': 'woow'}
+        progress = {'build_identity': {'machine_id_sha256': mid}}
+        self.assertIsNone(seal.build_machine_problem(marker, None, mid, 'woow'))
+        self.assertIsNotNone(seal.build_machine_problem(None, None, mid, 'woow'))
+        self.assertIsNotNone(seal.build_machine_problem(None, progress, None, 'woow'))  # progress alone is not enough
+        self.assertIsNotNone(seal.build_machine_problem(marker, None, 'f' * 64, 'woow'))
+        self.assertIsNotNone(seal.build_machine_problem(marker, None, mid, 'other'))
+        self.assertIsNotNone(seal.build_machine_problem({'service_user': 'woow'}, None, mid, 'woow'))
+        # resuming after the machine-id was emptied: the progress record must name the same machine
+        self.assertIsNone(seal.build_machine_problem(marker, progress, None, 'woow'))
+        self.assertIsNotNone(seal.build_machine_problem(marker, {'build_identity': {'machine_id_sha256': 'e' * 64}}, None, 'woow'))
+        self.assertIsNotNone(seal.build_machine_problem(marker, None, None, 'woow'))
+        # a production machine always has a machine-id that does not match
+        self.assertIsNotNone(seal.build_machine_problem(marker, progress, 'f' * 64, 'woow'))
+
+    def test_refuses_tree_with_symlinked_top_level_folder(self):
+        target = Path(self.tmp.name) / 'real-etc'
+        (self.root / 'etc').rename(target)
+        os.symlink(target, self.root / 'etc')
+        before = sorted(str(p) for p in target.rglob('*'))
+        with self.assertRaises(lib.Refusal):
+            self.sealer().run()
+        self.assertEqual(sorted(str(p) for p in target.rglob('*')), before)
+        self.assertEqual((target / 'machine-id').read_text().strip(), BUILD_ID)
+
+    def test_writes_never_follow_a_symlinked_parent(self):
+        outside_units = self.outside / 'units'
+        outside_units.mkdir()
+        dropin = self.root / self.home / '.config/systemd/user/app.service.d'
+        os.symlink(outside_units, dropin)
+        with self.assertRaises(lib.Refusal):
+            self.sealer().run()
+        self.assertEqual(list(outside_units.iterdir()), [])
+        self.assertTrue((self.outside / 'keep.txt').is_file())
 
     def test_second_seal_is_harmless_and_keeps_build_identity(self):
         self.sealer().run()

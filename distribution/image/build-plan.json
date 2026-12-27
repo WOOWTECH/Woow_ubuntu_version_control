@@ -4,7 +4,7 @@
   "steps": [
     {"id": "preflight", "kind": "builtin", "summary": "Refuse unless this is a fresh Ubuntu 24.04 Desktop x86_64 machine with at least 150 GiB free and no WOOW services."},
     {"id": "mark-build-machine", "kind": "builtin", "sudo": true, "summary": "Write /etc/woow-image/build-machine.json bound to this machine-id; seal refuses to run anywhere without it."},
-    {"id": "desktop-extras", "kind": "apt", "sudo": true, "packages": ["openssh-server", "ibus-table-cangjie3", "ibus-table-cangjie5", "ibus-table-cangjie-big", "xvfb", "openbox", "xdotool", "x11-utils", "zstd", "e2fsprogs"], "summary": "Remote-access and Traditional Chinese input packages that the .46 baseline carries on top of Ubuntu Desktop."},
+    {"id": "desktop-extras", "kind": "apt", "sudo": true, "packages": ["openssh-server", "ibus-table-cangjie3", "ibus-table-cangjie5", "ibus-table-cangjie-big", "xvfb", "openbox", "xdotool", "x11-utils", "zstd", "e2fsprogs", "gdisk", "cloud-guest-utils"], "summary": "Remote-access and Traditional Chinese input packages that the reference machine baseline carries on top of Ubuntu Desktop, plus the partition tools first boot uses to grow the disk."},
     {"id": "release-platform", "kind": "release", "action": "platform", "summary": "Pinned Podman/Cockpit packages, apt holds, linger, user-manager stop budget, swap."},
     {"id": "release-sources", "kind": "release", "action": "sources", "materials": true, "summary": "Fetch the locked source commits."},
     {"id": "release-images", "kind": "release", "action": "images", "materials": true, "summary": "Load every locked image from the authorized materials and verify its content ID; pin Quadlets to Pull=never."},
@@ -22,6 +22,7 @@
     {"id": "component-apporo-ingress", "kind": "component", "repo": "Woow_cockpit", "status": "pending-new-lock", "summary": "Optional Apporo parallel ingress; its tunnel is account-gated."},
     {"id": "remote-tailscale", "kind": "component", "repo": "tailscale", "status": "pending-new-lock", "summary": "Tailscale client from the vendor apt repository, pinned version; logged out in the image."},
     {"id": "remote-rustdesk", "kind": "component", "repo": "rustdesk", "status": "pending-new-lock", "summary": "RustDesk with the Xvfb :99 display; the ID and keys are created per device at first boot."},
+    {"id": "plant-canary", "kind": "builtin", "summary": "Write one random canary into a Podman secret, an env file, the journal, a removed container's environment and a root file; seal must remove every copy and capture refuses an image that still contains it."},
     {"id": "release-verify", "kind": "release", "action": "verify", "summary": "Full lock, health and HTTP verification before sealing."},
     {"id": "install-first-boot", "kind": "builtin", "sudo": true, "summary": "Copy the image tools to /usr/local/lib/woow-image, a repo copy for the service account, and the first-boot units (installed, not enabled)."},
     {"id": "build-record", "kind": "builtin", "summary": "Non-secret build record: plan, lock and step results."}

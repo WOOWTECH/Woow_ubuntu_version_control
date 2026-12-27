@@ -23,7 +23,12 @@ build = load('golden_build_test', 'build.py')
 
 FRESH = {'os': {'ID': 'ubuntu', 'VERSION_ID': '24.04'}, 'machine': 'x86_64', 'uid': 1000, 'free_bytes': 200 * 1024 ** 3,
          'desktop_packages': ['ubuntu-desktop-minimal'], 'markers': [], 'containers': 0, 'images': 0,
-         'occupied_ports': [], 'build_marker_matches': False, 'in_sudo_group': True}
+         'occupied_ports': [], 'build_marker_matches': False, 'in_sudo_group': True, 'uefi': True,
+         'root_fs': {'fstype': 'ext4', 'plain_partition': True}, 'swap_partitions': []}
+USED = dict(FRESH, free_bytes=16 * 1024 ** 3, markers=['existing Quadlet directory with units'], containers=55, images=60,
+            occupied_ports=[9090, 8123])
+MOUNTINFO = '22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n25 22 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n'
+SWAPS = 'Filename Type Size Used Priority\n/swap.img file 4194300 0 -2\n'
 
 
 class PreflightTests(unittest.TestCase):
@@ -33,9 +38,7 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(report['changes_made'])
 
     def test_used_host_is_refused_with_reasons(self):
-        used = dict(FRESH, free_bytes=16 * 1024 ** 3, markers=['existing Quadlet directory with units'], containers=55,
-                    images=60, occupied_ports=[9090, 8123])
-        report = preflight.evaluate(used)
+        report = preflight.evaluate(dict(USED))
         self.assertFalse(report['passed'])
         failed = {c['name'] for c in report['checks'] if not c['ok']}
         self.assertEqual(failed, {'free-disk', 'no-woow-services', 'no-containers', 'no-images', 'profile-ports-free'})
@@ -44,6 +47,15 @@ class PreflightTests(unittest.TestCase):
         for change in ({'os': {'ID': 'ubuntu', 'VERSION_ID': '22.04'}}, {'machine': 'aarch64'}, {'uid': 0},
                        {'desktop_packages': []}, {'in_sudo_group': False}):
             self.assertFalse(preflight.evaluate(dict(FRESH, **change))['passed'], change)
+
+    def test_layouts_capture_cannot_prove_clean_are_refused(self):
+        for change, name in (({'uefi': False}, 'uefi'),
+                             ({'root_fs': {'fstype': 'btrfs', 'plain_partition': True}}, 'root-ext4-partition'),
+                             ({'root_fs': {'fstype': 'ext4', 'plain_partition': False}}, 'root-ext4-partition'),
+                             ({'swap_partitions': ['/dev/nvme0n1p3']}, 'no-swap-partition')):
+            report = preflight.evaluate(dict(FRESH, **change))
+            self.assertFalse(report['passed'], change)
+            self.assertEqual({c['name'] for c in report['checks'] if not c['ok']}, {name})
 
     def test_marked_build_machine_may_resume(self):
         report = preflight.evaluate(dict(FRESH, containers=52, images=39, markers=['x'], build_marker_matches=True))
@@ -61,7 +73,14 @@ class PreflightTests(unittest.TestCase):
             def runner(args):
                 return subprocess.CompletedProcess(args, 0, 'woow sudo\n' if args[0] == 'id' else '', '')
 
-            facts = preflight.gather(root=root, home='/srv/woow', runner=runner, port_probe=lambda port: port == 9090)
+            (Path(root) / 'sys/class/block/nvme0n1p2').mkdir(parents=True)
+            (Path(root) / 'sys/class/block/nvme0n1p2/partition').write_text('2\n')
+            (Path(root) / 'sys/firmware/efi').mkdir(parents=True)
+            facts = preflight.gather(root=root, home='/srv/woow', runner=runner, port_probe=lambda port: port == 9090,
+                                     mountinfo=MOUNTINFO, swaps=SWAPS + '/dev/nvme0n1p3 partition 1000 0 -3\n')
+            self.assertEqual(facts['root_fs'], {'fstype': 'ext4', 'plain_partition': True})
+            self.assertTrue(facts['uefi'])
+            self.assertEqual(facts['swap_partitions'], ['/dev/nvme0n1p3'])
             self.assertEqual(facts['os']['VERSION_ID'], '24.04')
             self.assertEqual(len(facts['markers']), 2)
             self.assertEqual(facts['occupied_ports'], [9090])
@@ -76,14 +95,83 @@ def args(**kw):
     return argparse.Namespace(**base)
 
 
+class RecordingRunner:
+    """Records commands and their stdin; answers 'podman images' with one image."""
+
+    def __init__(self):
+        self.dry_run = False
+        self.log = None
+        self.calls = []
+        self.inputs = {}
+
+    def run(self, args, check=True, input=None, env=None, capture=False, timeout=None, cwd=None):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        if input is not None:
+            self.inputs[' '.join(args)] = input
+        out = 'sha256:' + 'a' * 64 + '\n' if args[:2] == ['podman', 'images'] else ''
+        return subprocess.CompletedProcess(args, 0, out, '')
+
+
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.release = build.load_release()
 
-    def make(self, identity=('c' * 40, False), **kw):
-        return build.Build(args(**kw), home=self.tmp.name, release=self.release, identity=identity)
+    def make(self, identity=('c' * 40, False), facts=None, marked=True, runner=None, **kw):
+        return build.Build(args(**kw), home=self.tmp.name, release=self.release, identity=identity, runner=runner,
+                           gather=lambda: dict(facts or FRESH), marked=lambda: marked)
+
+    def test_used_machine_cannot_be_marked_even_with_only(self):
+        builder = self.make(facts=USED, marked=False, allow_pending=True, only=['mark-build-machine'], temporary_sudo=True)
+        with self.assertRaises(build.lib.Refusal) as refused:
+            builder.run()
+        self.assertIn('Preflight refused', str(refused.exception))
+        self.assertEqual(builder.runner.calls, [])
+        with self.assertRaises(build.lib.Refusal):
+            builder.builtin({'id': 'mark-build-machine', 'kind': 'builtin'})
+        self.assertEqual(builder.runner.calls, [])
+
+    def test_steps_after_marking_need_the_marker(self):
+        builder = self.make(marked=False, allow_pending=True, only=['desktop-extras'])
+        with self.assertRaises(build.lib.Refusal) as refused, contextlib.redirect_stdout(io.StringIO()):
+            builder.run()
+        self.assertIn('build marker', str(refused.exception))
+        self.assertEqual(builder.runner.calls, [])
+
+    def test_plant_canary_spreads_one_marker_and_records_it_reversed(self):
+        runner = RecordingRunner()
+        builder = self.make(runner=runner)
+        builder.plant_canary()
+        names = [' '.join(c[:3]) for c in runner.calls]
+        for expected in ('podman secret create', 'logger -t woow-image-canary', 'podman create --pull=never',
+                         'podman rm --volumes', 'sudo tee /var/tmp/woow-image-canary', 'sudo tee /etc/woow-image/canary.json'):
+            self.assertIn(expected, names)
+        needle = runner.inputs['podman secret create woow-image-canary -']
+        self.assertRegex(needle, build.lib.CANARY_PATTERN)
+        self.assertEqual(runner.inputs['logger -t woow-image-canary'], needle + '\n')
+        record = json.loads(runner.inputs['sudo tee /etc/woow-image/canary.json'])
+        self.assertEqual(record['needle_reversed'], needle[::-1])
+        self.assertNotIn(needle, runner.inputs['sudo tee /etc/woow-image/canary.json'])
+        self.assertEqual(build.lib.canary_needle(record), needle.encode())
+        env = Path(self.tmp.name) / '.config/woow-image-canary/canary.env'
+        self.assertIn(needle, env.read_text())
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        create = next(c for c in runner.calls if c[:2] == ['podman', 'create'])
+        self.assertIn('a' * 64, create)
+        # existing system folders keep their mode (no install -d on /var/tmp)
+        self.assertNotIn(['sudo', 'install', '-d', '-m', '0755', '/var/tmp'], runner.calls)
+        self.assertIn(['sudo', 'mkdir', '-p', '-m', '0755', '/var/tmp'], runner.calls)
+
+    def test_plan_has_the_canary_before_verification(self):
+        order = [row['id'] for row in self.make().view()['steps']]
+        self.assertLess(order.index('release-images'), order.index('plant-canary'))
+        self.assertLess(order.index('plant-canary'), order.index('release-verify'))
+        extras = next(s for s in self.make().plan['steps'] if s['id'] == 'desktop-extras')
+        self.assertIn('cloud-guest-utils', extras['packages'])
+        self.assertIn('gdisk', extras['packages'])
+        self.assertIn('reference machine baseline', extras['summary'])
 
     def test_plan_reuses_release_actions_and_blocks_unpinned_components(self):
         view = self.make(address='198.51.100.9', brand='woowtech').view()

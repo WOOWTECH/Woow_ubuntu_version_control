@@ -7,6 +7,10 @@ adds first-boot and account gates, enables the first-boot units and writes the
 seal record. It runs only on the machine that build.py marked as the build
 machine (--root /), or on a fake tree marked for tests. --dry-run lists the
 actions and changes nothing.
+
+Deleting a file does not erase its old disk blocks; capture.py takes care of
+that by copying ext4 file systems with e2image (free blocks become zeros). Swap
+files are kept files, so seal overwrites them with zeros itself.
 """
 import argparse
 import importlib.util
@@ -25,9 +29,10 @@ _spec.loader.exec_module(lib)
 MANIFEST = lib.IMAGE_DIR / 'seal-manifest.json'
 PLAN = lib.IMAGE_DIR / 'first-boot-plan.json'
 UNIT_DIR = lib.IMAGE_DIR / 'systemd'
-IN_PROGRESS = 'etc/woow-image/seal-in-progress.json'
+IN_PROGRESS = lib.SEAL_IN_PROGRESS
 ROTATED = re.compile(r'(\.\d+|\.gz|\.xz|\.zst|\.old)$')
 FIRST_BOOT_UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service', 'woow-first-login-check.timer')
+CLOUD_INIT_DISABLED = 'Disabled by the WOOW golden-image seal: flashed devices are not provisioned by cloud-init.\n'
 
 
 def public_key_sha256(path):
@@ -50,8 +55,33 @@ def account_gate_text(scope, gate):
             f'ConditionPathExists={marker}\n')
 
 
+def build_machine_problem(marker, progress, current_machine_id, user):
+    """None when seal may run on the system root, otherwise the reason it may not.
+
+    The build marker is always required and must carry this machine's machine-id
+    hash. The only exception is resuming a seal that already emptied the
+    machine-id on this machine: then the in-progress record must name the same
+    build machine as the marker. A production machine always has a machine-id.
+    """
+    if not isinstance(marker, dict):
+        return ('This machine is not marked as the golden-image build machine (no ' + lib.BUILD_MARKER +
+                '). Seal refuses to touch it.')
+    if marker.get('service_user') not in (None, user):
+        return 'The build marker names a different service account.'
+    expected = marker.get('machine_id_sha256')
+    if not expected:
+        return 'The build marker has no machine-id hash. Not sealing.'
+    if current_machine_id == expected:
+        return None
+    resumed = ((progress or {}).get('build_identity') or {}).get('machine_id_sha256') if isinstance(progress, dict) else None
+    if current_machine_id is None and resumed == expected:
+        return None
+    return 'The build-machine marker belongs to another machine-id. Not sealing.'
+
+
 class Sealer:
-    def __init__(self, root, user, home=None, runner=None, dry_run=False, manifest=None, plan=None, uid=None, gid=None):
+    def __init__(self, root, user, home=None, runner=None, dry_run=False, manifest=None, plan=None, uid=None, gid=None,
+                 proc_swaps=None):
         self.root = Path(root)
         self.user = user
         self.dry_run = dry_run
@@ -59,6 +89,7 @@ class Sealer:
         self.manifest = manifest or lib.load_json(MANIFEST)
         self.plan = plan or lib.load_json(PLAN)
         self.system = lib.is_system_root(root)
+        self.proc_swaps = proc_swaps
         if home is None:
             entry = pwd.getpwnam(user)
             home, uid, gid = entry.pw_dir, entry.pw_uid, entry.pw_gid
@@ -71,26 +102,27 @@ class Sealer:
     # -- safety -----------------------------------------------------------------
     def authorize(self, confirmed):
         if self.system:
-            marker = lib.under(self.root, lib.BUILD_MARKER)
-            progress = lib.under(self.root, IN_PROGRESS)
-            if marker.is_file():
-                data = lib.load_json(marker)
-                if data.get('machine_id_sha256') != lib.machine_id_sha256(self.root):
-                    raise lib.Refusal('The build-machine marker belongs to another machine-id. Not sealing.')
-                if data.get('service_user') not in (None, self.user):
-                    raise lib.Refusal('The build marker names a different service account.')
-            elif not progress.is_file():
-                raise lib.Refusal('This machine is not marked as the golden-image build machine (no '
-                                  + lib.BUILD_MARKER + '). Seal refuses to touch it.')
+            marker_path = lib.under(self.root, lib.BUILD_MARKER)
+            progress_path = lib.under(self.root, IN_PROGRESS)
+            marker = lib.load_json(marker_path) if marker_path.is_file() else None
+            progress = lib.load_json(progress_path) if progress_path.is_file() else None
+            problem = build_machine_problem(marker, progress, lib.machine_id_sha256(self.root), self.user)
+            if problem:
+                raise lib.Refusal(problem)
             if os.geteuid() != 0:
                 raise lib.Refusal('Seal must run with sudo on the build machine.')
             if not confirmed:
                 raise lib.Refusal('Sealing is destructive; repeat with --yes-seal-this-build-machine.')
             return 'build-machine'
-        if lib.is_test_root(self.root):
+        problem = lib.test_root_problem(self.root)
+        if problem is None:
             return 'test-tree'
-        raise lib.Refusal('--root must be / on the marked build machine, or a test tree containing '
-                          + lib.TEST_ROOT_MARKER + '. Nothing was changed.')
+        raise lib.Refusal('--root must be / on the marked build machine, or a test tree (' + problem + '). Nothing was changed.')
+
+    def check_inside(self, path):
+        """Every write stays inside the root, also when a parent folder is a symlink."""
+        if not lib.inside(self.root, path):
+            raise lib.Refusal(f'Refusing to write {self.rel_text(path)}: its folder resolves outside the root.')
 
     # -- helpers ------------------------------------------------------------------
     def rel(self, path):
@@ -98,13 +130,19 @@ class Sealer:
         home = '/' + self.home_rel
         return '~' + text[len(home):] if text == home or text.startswith(home + '/') else text
 
-    def act(self, entry_id, path, action):
+    def rel_text(self, path):
+        try:
+            return self.rel(path)
+        except ValueError:
+            return str(path)
+
+    def act(self, entry_id, path, action, keep=()):
         if not lib.inside(self.root, path):
             self.warnings.append(f'skipped {self.rel(path)}: parent resolves outside the root')
             return
         if action == 'remove' and not lib.exists(path):
             return
-        if action == 'remove-contents' and (Path(path).is_symlink() or not Path(path).is_dir() or not any(Path(path).iterdir())):
+        if action == 'remove-contents' and not lib.children_to_remove(path, keep):
             return
         if action == 'truncate' and (Path(path).is_symlink() or not Path(path).is_file() or Path(path).stat().st_size == 0):
             return
@@ -116,7 +154,7 @@ class Sealer:
         if action in ('remove', 'remove-if-regular-file'):
             lib.remove(path)
         elif action == 'remove-contents':
-            lib.remove_contents(path)
+            lib.remove_contents(path, keep)
         elif action == 'truncate':
             lib.truncate(path)
 
@@ -125,8 +163,9 @@ class Sealer:
                f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{self.uid}/bus']
         return self.runner.run(['runuser', '-u', self.user, '--', *env, *args], check=check, capture=capture)
 
-    def write_file(self, path, text, mode=0o644, owner_user=False):
-        self.actions.setdefault('write', []).append(self.rel(path))
+    def write_file(self, path, text, mode=0o644, owner_user=False, entry_id='write'):
+        self.check_inside(path)
+        self.actions.setdefault(entry_id, []).append(self.rel(path))
         if self.dry_run:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -137,6 +176,9 @@ class Sealer:
         if owner_user and self.system:
             os.chown(path, self.uid, self.gid)
             os.chown(path.parent, self.uid, self.gid)
+
+    def entry(self, entry_id):
+        return next((e for e in self.manifest['remove'] if e['id'] == entry_id), None)
 
     # -- record -------------------------------------------------------------------
     def user_units(self):
@@ -181,6 +223,17 @@ class Sealer:
         qdir = self.home / '.config/containers/systemd'
         return {p.name: lib.sha256_file(p) for p in sorted(qdir.iterdir()) if p.is_file()} if qdir.is_dir() else {}
 
+    def canary(self):
+        path = lib.under(self.root, lib.CANARY_RECORD)
+        try:
+            data = lib.load_json(path) if path.is_file() and not path.is_symlink() else None
+        except ValueError:
+            data = None
+        if not data or lib.canary_needle(data) is None:
+            self.warnings.append('no canary from build.py (plant-canary step): capture.py refuses without --allow-no-canary')
+            return None
+        return {key: data.get(key) for key in ('needle_reversed', 'locations', 'planted_utc')}
+
     # -- steps ----------------------------------------------------------------------
     def stop_services(self):
         if not self.system:
@@ -209,6 +262,12 @@ class Sealer:
             if names:
                 self.as_user(['podman', 'volume', 'rm', '--force', *names], check=True)
 
+    def stop_user_manager(self):
+        """End every process of the service account (Podman pause process, sockets)
+        so files such as Podman's database are removed while nothing holds them."""
+        if self.system:
+            self.runner.run(['systemctl', 'stop', f'user@{self.uid}.service'], check=False)
+
     def apply_entries(self):
         for entry in self.manifest['remove']:
             if 'special' in entry:
@@ -217,7 +276,7 @@ class Sealer:
                 continue  # removed through Podman so its database stays consistent
             for pattern in entry['paths']:
                 for path in lib.expand(self.root, pattern, self.home_rel):
-                    self.act(entry['id'], path, entry['action'])
+                    self.act(entry['id'], path, entry['action'], entry.get('except', ()))
 
     def bind_dirs(self):
         for rel in lib.quadlet_bind_dirs(self.home / '.config/containers/systemd'):
@@ -227,21 +286,61 @@ class Sealer:
                 continue
             self.act('app-bind-data', path, 'remove-contents')
 
-    def logs(self):
-        if self.system and not self.dry_run:
-            # Stop persistent logging so the shutdown after sealing writes to RAM only.
-            self.runner.run(['journalctl', '--relinquish-var'], check=False)
-            self.runner.run(['systemctl', 'stop', 'rsyslog.service'], check=False)
-        base = lib.under(self.root, 'var/log')
-        if not base.is_dir():
+    def netplan(self):
+        """Only the standard 'NetworkManager manages everything' file stays."""
+        if not self.entry('network-profiles'):
             return
-        for path in sorted(base.rglob('*'), reverse=True):
-            if path.is_symlink() or not path.is_file():
+        spec = self.manifest['netplan_default']
+        directory = lib.under(self.root, 'etc/netplan')
+        target = lib.under(self.root, spec['path'])
+        standard = target.is_file() and not target.is_symlink() and target.read_text() == spec['content']
+        for path in sorted(directory.iterdir()) if directory.is_dir() and not directory.is_symlink() else []:
+            if path == target and standard:
                 continue
-            if 'journal' in path.relative_to(base).parts or ROTATED.search(path.name):
-                self.act('logs', path, 'remove')
-            else:
-                self.act('logs', path, 'truncate')
+            self.act('network-profiles', path, 'remove')
+        if directory.is_dir() and not standard:
+            self.write_file(target, spec['content'], mode=int(spec.get('mode', '0600'), 8), entry_id='network-profiles')
+
+    def cloud_init(self):
+        if not self.entry('cloud-init'):
+            return
+        etc_cloud = lib.under(self.root, 'etc/cloud')
+        if not etc_cloud.is_dir():
+            return
+        disabled = etc_cloud / 'cloud-init.disabled'
+        if disabled.is_symlink() or not disabled.is_file():
+            self.write_file(disabled, CLOUD_INIT_DISABLED, entry_id='cloud-init')
+        self.act('cloud-init', lib.under(self.root, 'var/lib/cloud'), 'remove-contents')
+
+    def active_swaps(self):
+        text = self.proc_swaps
+        if text is None and self.system:
+            text = Path('/proc/swaps').read_text() if Path('/proc/swaps').exists() else ''
+        return [line.split()[0] for line in (text or '').splitlines()[1:] if line.strip()]
+
+    def clear_swap(self):
+        """Swap files are kept files whose blocks hold build memory: zero them."""
+        if not self.entry('swap-contents'):
+            return
+        sources = sorted(set(lib.fstab_swaps(self.root)) | set(self.active_swaps()))
+        for source in sources:
+            path = lib.under(self.root, source)
+            if not source.startswith('/') or source.startswith('/dev/') or '=' in source:
+                self.warnings.append(f'swap {source} is a device, not a file; capture.py refuses swap partitions')
+                continue
+            if not lib.inside(self.root, path) or path.is_symlink() or not path.is_file():
+                self.warnings.append(f'swap file {source} is missing or not a regular file; not cleared')
+                continue
+            self.actions.setdefault('swap-contents', []).append(source)
+            if self.dry_run:
+                continue
+            if self.system:
+                self.runner.run(['swapoff', source], check=False)
+                if source in self.active_swaps():
+                    raise lib.Refusal(f'swapoff {source} failed; free memory and run seal again (it resumes).')
+            lib.zero_file(path)
+            if self.system:
+                self.runner.run(['mkswap', source], check=False, capture=True)
 
     def hostname(self):
         name = self.manifest['placeholder_hostname']
@@ -267,26 +366,40 @@ class Sealer:
         if fixed != text:
             self.write_file(conf, fixed)
 
-    def lock_account(self):
-        if self.system:
-            self.actions.setdefault('lock-account', []).append(self.user)
-            if not self.dry_run:
-                self.runner.run(['usermod', '-L', self.user])
-            return
+    def lock_accounts(self):
+        """Lock the service account and every account with a password hash, without a hash."""
         shadow = lib.under(self.root, 'etc/shadow')
         if not shadow.is_file():
             return
         lines = shadow.read_text().splitlines()
-        changed = []
+        targets = []
         for line in lines:
             fields = line.split(':')
-            if fields[0] == self.user and len(fields) > 1 and not fields[1].startswith(('!', '*')):
-                fields[1] = '!' + fields[1]
-                line = ':'.join(fields)
-            changed.append(line)
-        if changed != lines:
-            self.write_file(shadow, '\n'.join(changed) + '\n', mode=0o640)
-            self.actions.setdefault('lock-account', []).append(self.user)
+            if len(fields) < 2:
+                continue
+            if lib.has_password_hash(fields[1]) or (fields[0] == self.user and fields[1] not in ('!', '*', '!*')):
+                targets.append(fields[0])
+        if targets:
+            self.actions.setdefault('password-hashes', []).extend(targets)
+        if self.system:
+            if not self.dry_run:
+                for account in targets:
+                    # '!' is a locked account without any hash; first boot sets a new password.
+                    self.runner.run(['usermod', '-p', '!', account])
+        elif targets:
+            changed = []
+            for line in lines:
+                fields = line.split(':')
+                if len(fields) > 1 and fields[0] in targets:
+                    fields[1] = '!'
+                changed.append(':'.join(fields))
+            self.check_inside(shadow)
+            if not self.dry_run:
+                shadow.write_text('\n'.join(changed) + '\n')
+                shadow.chmod(0o640)
+        # The tools keep the previous file as a backup; it still holds the hashes.
+        for backup in ('etc/shadow-', 'etc/gshadow-'):
+            self.act('password-hashes', lib.under(self.root, backup), 'remove')
 
     def gates(self):
         user_dir = self.home / '.config/systemd/user'
@@ -312,6 +425,7 @@ class Sealer:
             wanted = re.findall(r'^WantedBy=(.+)$', source.read_text(), re.M)
             for target in (wanted[0].split() if wanted else []):
                 link = lib.under(self.root, f'etc/systemd/system/{target}.wants/{unit}')
+                self.check_inside(link)
                 self.actions.setdefault('enable', []).append(self.rel(link))
                 if not self.dry_run and not lib.exists(link):
                     link.parent.mkdir(parents=True, exist_ok=True)
@@ -340,17 +454,22 @@ class Sealer:
                       'release': image.get('release'), 'repo_commit': image.get('repo_commit'),
                       'lock_sha256': image.get('lock_sha256'), 'service_user': self.user, 'uid': self.uid,
                       'build_identity': self.identity_hashes(), 'images': self.image_ids(),
-                      'quadlets': self.quadlet_digests(), 'placeholder_hostname': self.manifest['placeholder_hostname']}
+                      'quadlets': self.quadlet_digests(), 'placeholder_hostname': self.manifest['placeholder_hostname'],
+                      'canary': self.canary()}
             if not self.dry_run:
-                lib.write_json(progress, record, mode=0o644)
+                lib.write_json(progress, record, mode=0o644, root=self.root)
         self.stop_services()
         if not self.dry_run:
             self.podman_secrets_and_volumes()
+        self.stop_user_manager()
         self.apply_entries()
         self.bind_dirs()
+        self.netplan()
+        self.cloud_init()
+        self.clear_swap()
         self.hostname()
         self.gdm_autologin_off()
-        self.lock_account()
+        self.lock_accounts()
         self.gates()
         self.enable_first_boot()
         record.update({'state': 'sealed', 'sealed_utc': lib.utc_now(),
@@ -360,8 +479,8 @@ class Sealer:
                        'removed': {k: len(v) for k, v in sorted(self.actions.items())}})
         kept = self.kept()
         if not self.dry_run:
-            lib.write_json(lib.under(self.root, lib.SEAL_RECORD), record, mode=0o644)
-            for marker in (lib.under(self.root, lib.BUILD_MARKER), progress):
+            lib.write_json(sealed, record, mode=0o644, root=self.root)
+            for marker in (lib.under(self.root, lib.BUILD_MARKER), progress, lib.under(self.root, lib.CANARY_RECORD)):
                 if lib.exists(marker):
                     marker.unlink()
         self.logs()
@@ -369,11 +488,27 @@ class Sealer:
             self.runner.run(['sync'])
         report = {'schema_version': lib.SCHEMA, 'tool': 'golden-image-seal', 'mode': mode, 'dry_run': self.dry_run,
                   'actions': self.actions if self.dry_run else {k: len(v) for k, v in self.actions.items()},
-                  'kept': kept, 'warnings': self.warnings,
+                  'kept': kept, 'warnings': self.warnings, 'canary_recorded': bool(record.get('canary')),
                   'next': 'power off, boot the live USB, run verify.py static, then capture.py capture'}
         if self.dry_run:
             report['commands'] = [' '.join(c) for c in self.runner.calls]
         return report
+
+    def logs(self):
+        if self.system and not self.dry_run:
+            # Stop persistent logging so the shutdown after sealing writes to RAM only.
+            self.runner.run(['journalctl', '--relinquish-var'], check=False)
+            self.runner.run(['systemctl', 'stop', 'rsyslog.service'], check=False)
+        base = lib.under(self.root, 'var/log')
+        if not base.is_dir():
+            return
+        for path in sorted(base.rglob('*'), reverse=True):
+            if path.is_symlink() or not path.is_file():
+                continue
+            if 'journal' in path.relative_to(base).parts or ROTATED.search(path.name):
+                self.act('logs', path, 'remove')
+            else:
+                self.act('logs', path, 'truncate')
 
 
 def main(argv=None):

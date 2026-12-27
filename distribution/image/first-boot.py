@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """First boot of a device flashed from the WOOW golden image.
 
-identity     (root, before SSH and the login screen) new machine-id check, SSH
-             host keys, self-signed certificate, hostname, a new password for
-             the service account.
+identity     (root, before SSH and the login screen) new machine-id check, grow
+             the root partition onto a larger disk, SSH host keys, self-signed
+             certificate, hostname, a new password for the service account.
+             Refuses unless the disk carries a sealed golden image.
 run          (root) RustDesk password, then the user phase through runuser with
              a temporary sudo grant, then opens the system first-boot gates.
 user-phase   (service account) new device record, then the release installer
@@ -46,6 +47,16 @@ def new_password():
 
 class Failure(Exception):
     """A step failed; its marker is not written and the next start resumes there."""
+
+
+def unsealed_problem(root, seal):
+    """Why this disk is not a flashed golden image, or None."""
+    if seal.get('state') != 'sealed':
+        return 'no sealed golden-image record (' + lib.SEAL_RECORD + '); first boot runs only on a flashed device'
+    for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
+        if lib.exists(lib.under(root, marker)):
+            return marker + ' exists: this is the build machine, not a flashed device'
+    return None
 
 
 class FirstBoot:
@@ -120,6 +131,43 @@ class FirstBoot:
             raise Failure('SSH host keys are still the build machine keys')
         return {'ssh_host_keys': len(hashes)}
 
+    def require_sealed(self):
+        problem = unsealed_problem(self.root, self.seal)
+        if problem:
+            raise lib.Refusal(problem + '. Nothing was changed.')
+
+    def grow_root(self):
+        """Use a larger disk: move the backup GPT to the end, grow the root partition and ext4.
+
+        A disk of the same size as the image is left alone. Failures are recorded,
+        never fatal: the device works with the image size and the steps can be run
+        by hand (see the guide).
+        """
+        found = self.runner.run(['findmnt', '-n', '-o', 'SOURCE', '/'], check=False, capture=True)
+        part = lib.root_partition(self.root, (found.stdout or '').strip())
+        if part is None:
+            return {'grown': False, 'reason': 'the root file system is not on a plain partition'}
+        unused = part['unused_after'] * 512 // 1024 ** 2
+        if not part['growable']:
+            return {'grown': False, 'unused_mib': unused}
+        disk = '/dev/' + part['disk']
+        problems = []
+        moved = self.runner.run(['sgdisk', '-e', disk], check=False, capture=True)
+        if moved.returncode:
+            problems.append(f'sgdisk -e exit {moved.returncode}')
+        grown = self.runner.run(['growpart', disk, str(part['number'])], check=False, capture=True)
+        if grown.returncode not in (0, 1):  # 1 = nothing to grow
+            problems.append(f'growpart exit {grown.returncode}')
+        else:
+            resized = self.runner.run(['resize2fs', part['source']], check=False, capture=True)
+            if resized.returncode:
+                problems.append(f'resize2fs exit {resized.returncode}')
+        return {'grown': not problems and grown.returncode == 0, 'unused_mib_before': unused, 'problems': problems}
+
+    def dconf_update(self):
+        # The login screen (user gdm) reads the compiled database; root phases run with umask 077.
+        self.runner.run(['sh', '-c', 'umask 022 && exec dconf update'], check=False)
+
     def snakeoil(self):
         if self.device('usr/sbin/make-ssl-cert').exists() and not self.device('etc/ssl/private/ssl-cert-snakeoil.key').exists():
             self.runner.run(['make-ssl-cert', 'generate-default-snakeoil', '--force-overwrite'])
@@ -178,8 +226,10 @@ class FirstBoot:
                     'You must choose a new password at the first login.')
             banner.write_text("[org/gnome/login-screen]\nbanner-message-enable=true\n"
                               f"banner-message-text='{text}'\n")
-            banner.chmod(0o644)
-            self.runner.run(['dconf', 'update'], check=False)
+            # Source file private; the compiled login-screen database must stay readable
+            # by gdm, so local programs can read the banner until the password is changed.
+            banner.chmod(0o600)
+            self.dconf_update()
             marker = self.device(HANDOVER + '/initial-password-shown')
             marker.write_text(lib.utc_now() + '\n')
         return {'mode': 'expire-random', 'shown_on_login_screen': bool(account.get('show_on_login_screen'))}
@@ -187,9 +237,12 @@ class FirstBoot:
     def identity(self):
         if self.device(lib.FIRST_BOOT_DONE).exists():
             return {'skipped': 'first boot already done'}
+        self.require_sealed()
         results = {}
         identity = self.plan.get('identity', {})
         results['machine-id'] = self.step('system', 'machine-id', self.machine_id)
+        if identity.get('grow_root', True):
+            results['grow-root'] = self.step('system', 'grow-root', self.grow_root)
         if identity.get('ssh_host_keys', True):
             results['ssh-host-keys'] = self.step('system', 'ssh-host-keys', self.ssh_host_keys)
         if identity.get('snakeoil_certificate', True):
@@ -266,6 +319,7 @@ class FirstBoot:
     def run(self):
         if self.device(lib.FIRST_BOOT_DONE).exists():
             return {'skipped': 'first boot already done'}
+        self.require_sealed()
         results = self.identity()
         running = self.device(lib.FIRST_BOOT_RUNNING)
         running.parent.mkdir(parents=True, exist_ok=True)
@@ -373,15 +427,23 @@ class FirstBoot:
                     continue
                 results[entry['id']] = self.step('user', entry['id'], lambda e=entry, n=number: self.release_step(e, n, address))
             self.account_gates()
-            results['open-user-gates'] = self.step('user', 'open-user-gates', self.open_user_gates)
+            # Checked before any service starts: a failure here leaves the services off
+            # and names the way out instead of looping on every start.
             pulled = self.images_unchanged()
-            if pulled['new_images']:
-                raise Failure('first boot pulled images that were not in the golden image: ' + ', '.join(i[:12] for i in pulled['new_images']))
+            if pulled['new_images'] and not lib.exists(lib.under(self.root, lib.ALLOW_NEW_IMAGES)):
+                raise Failure('the release steps pulled images that are not in the golden image ('
+                              + ', '.join(i[:12] for i in pulled['new_images']) + '); the services stay off. Remove them '
+                              'with podman rmi and restart woow-first-boot.service, or accept them by creating '
+                              '/' + lib.ALLOW_NEW_IMAGES + ' as root and restarting woow-first-boot.service.')
+            results['open-user-gates'] = self.step('user', 'open-user-gates', self.open_user_gates)
+            after = self.images_unchanged()
         finally:
             if lib.exists(running):
                 running.unlink()
         lib.write_json(self.user_path(lib.USER_DONE), {'schema_version': lib.SCHEMA, 'completed_utc': lib.utc_now(),
-                                                       'steps': results, 'images_unchanged': True})
+                                                       'steps': results, 'images_unchanged': not after['new_images'],
+                                                       'new_images_accepted': pulled['new_images'],
+                                                       'new_images_after_start': sorted(set(after['new_images']) - set(pulled['new_images']))})
         return results
 
     # -- after the first login ----------------------------------------------------------
@@ -400,7 +462,7 @@ class FirstBoot:
         banner = self.device(GDM_BANNER)
         if lib.exists(banner):
             banner.unlink()
-        self.runner.run(['dconf', 'update'], check=False)
+        self.dconf_update()
         data = self.handover()
         data.update({'initial_password': None, 'initial_password_changed_seen_utc': lib.utc_now(),
                      'must_change_at_first_login': False})

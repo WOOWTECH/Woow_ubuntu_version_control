@@ -52,15 +52,43 @@ def listening(port):
         return sock.connect_ex(('127.0.0.1', port)) == 0
 
 
-def gather(root='/', home=None, runner=default_runner, port_probe=listening):
+def root_mount(mountinfo):
+    """(fstype, source) of the / mount from /proc/self/mountinfo text (the last one wins)."""
+    found = (None, None)
+    for line in mountinfo.splitlines():
+        left, sep, right = line.partition(' - ')
+        fields, tail = left.split(), right.split()
+        if sep and len(fields) >= 5 and fields[4] == '/' and len(tail) >= 2:
+            found = (tail[0], tail[1])
+    return found
+
+
+def swap_partitions(swaps):
+    """Swap areas from /proc/swaps text that are partitions, not files."""
+    return [fields[0] for fields in (line.split() for line in swaps.splitlines()[1:]) if len(fields) > 1 and fields[1] == 'partition']
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        return ''
+
+
+def gather(root='/', home=None, runner=default_runner, port_probe=listening, mountinfo=None, swaps=None):
     """Collect facts. Every probe is read-only."""
     home = Path(home or Path.home())
     home_rel = str(home).lstrip('/')
+    fstype, source = root_mount(read_text('/proc/self/mountinfo') if mountinfo is None else mountinfo)
+    plain = bool(source) and source.startswith('/dev/') and lib.under(root, f'sys/class/block/{Path(source).name}/partition').is_file()
     facts = {'os': lib.os_release(root), 'machine': platform.machine(), 'uid': os.getuid(),
              'free_bytes': shutil.disk_usage(lib.under(root, '/')).free,
              'desktop_packages': [p for p in DESKTOP_PACKAGES if dpkg_installed(p, runner)],
              'markers': [], 'containers': None, 'images': None, 'occupied_ports': [],
-             'build_marker_matches': False, 'in_sudo_group': False}
+             'build_marker_matches': False, 'in_sudo_group': False,
+             'uefi': lib.under(root, 'sys/firmware/efi').is_dir(),
+             'root_fs': {'fstype': fstype, 'plain_partition': plain},
+             'swap_partitions': swap_partitions(read_text('/proc/swaps') if swaps is None else swaps)}
     for pattern, reason in WOOW_MARKERS:
         path = lib.under(root, home_rel + pattern[1:]) if pattern.startswith('~') else lib.under(root, pattern)
         if path.is_dir() and pattern.endswith('systemd'):
@@ -100,6 +128,15 @@ def evaluate(facts, min_free_gib=MIN_FREE_GIB):
     check('sudo', facts['in_sudo_group'], 'the service account must be in the sudo group')
     free_gib = facts['free_bytes'] / 1024 ** 3
     check('free-disk', free_gib >= min_free_gib, f'requires at least {min_free_gib} GiB free on /, found {free_gib:.1f} GiB')
+    # capture.py can prove a copy free of deleted data only for the Ubuntu default
+    # UEFI layout: GPT, EFI system partition, ext4 root on a plain partition, swap file.
+    check('uefi', facts.get('uefi'), 'requires UEFI boot (GPT disk with an EFI system partition)')
+    root_fs = facts.get('root_fs') or {}
+    check('root-ext4-partition', root_fs.get('fstype') == 'ext4' and root_fs.get('plain_partition'),
+          'requires the root file system on ext4 directly on a partition (no LVM, no encryption); found '
+          + str(root_fs.get('fstype')) + (' on a plain partition' if root_fs.get('plain_partition') else ' not on a plain partition'))
+    check('no-swap-partition', not facts.get('swap_partitions'),
+          'swap must be a file, not a partition; found ' + (', '.join(facts.get('swap_partitions') or []) or 'none'))
     resuming = facts['build_marker_matches']
     if resuming:
         check('fresh', True, 'resuming a build on this marked build machine')

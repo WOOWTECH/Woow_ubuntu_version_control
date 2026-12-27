@@ -4,6 +4,7 @@ Every path that touches a device goes through a root prefix so the same code
 runs on the build machine ("/") and on a fake tree in the unit tests. Nothing
 in this module prints file contents; reports carry paths, names and hashes.
 """
+import base64
 import hashlib
 import json
 import os
@@ -22,6 +23,18 @@ SCHEMA = 1
 # the seal record replaces it and travels inside the image.
 BUILD_MARKER = 'etc/woow-image/build-machine.json'
 SEAL_RECORD = 'etc/woow-image/seal.json'
+SEAL_IN_PROGRESS = 'etc/woow-image/seal-in-progress.json'
+# The canary: a random marker that build.py writes into the places where build
+# secrets live (a Podman secret, an env file, the journal, a container's
+# environment in Podman's database, a root file). seal.py deletes all of them;
+# capture.py and verify.py prove the marker is nowhere in the image. The record
+# keeps the marker reversed, so the record itself never contains it.
+CANARY_RECORD = 'etc/woow-image/canary.json'
+CANARY_PREFIX = 'WOOW-SEAL-CANARY-'
+CANARY_PATTERN = re.compile(r'^' + CANARY_PREFIX + r'[0-9a-f]{32}$')
+# A root-created file that lets first boot continue after it found images that
+# were not in the golden image (lab use; see golden-image.md).
+ALLOW_NEW_IMAGES = 'etc/woow-image/allow-new-images'
 SYSTEM_STATE = 'var/lib/woow-image'
 FIRST_BOOT_RUNNING = SYSTEM_STATE + '/first-boot-running'
 FIRST_BOOT_DONE = SYSTEM_STATE + '/first-boot.done'
@@ -82,9 +95,14 @@ def load_json(path):
     return json.loads(Path(path).read_text())
 
 
-def write_json(path, data, mode=0o600):
-    """Atomic, private by default; never follows an existing symlink."""
+def write_json(path, data, mode=0o600, root=None):
+    """Atomic, private by default; never follows an existing symlink.
+
+    With root, refuses when the parent directory resolves outside root.
+    """
     path = Path(path)
+    if root is not None and not inside(root, path):
+        raise Refusal(f'Refusing to write outside the root: {path}')
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise Refusal(f'Refusing to write through a symlink: {path}')
@@ -102,12 +120,28 @@ def is_system_root(root):
     return real_root(root) == Path('/')
 
 
-def is_test_root(root):
-    """A test tree: not a system directory and explicitly marked by the test."""
+def test_root_problem(root):
+    """Why root is not a usable test tree, or None when it is one.
+
+    A test tree is not a system directory, carries the test marker file, and has
+    no symlinked top-level entries (a symlinked etc/ or home/ could send writes
+    to the real system).
+    """
     resolved = real_root(root)
-    return (str(resolved) not in FORBIDDEN_TEST_ROOTS and
-            (resolved / TEST_ROOT_MARKER).is_file() and
-            not (resolved / TEST_ROOT_MARKER).is_symlink())
+    marker = resolved / TEST_ROOT_MARKER
+    if str(resolved) in FORBIDDEN_TEST_ROOTS:
+        return f'{resolved} is a system directory, never a test tree'
+    if marker.is_symlink() or not marker.is_file():
+        return f'{resolved} has no {TEST_ROOT_MARKER} file'
+    linked = sorted(child.name for child in resolved.iterdir() if child.is_symlink())
+    if linked:
+        return f'{resolved} has symlinked top-level entries ({", ".join(linked)})'
+    return None
+
+
+def is_test_root(root):
+    """A test tree: not a system directory, explicitly marked, no symlinked top level."""
+    return test_root_problem(root) is None
 
 
 def under(root, path):
@@ -151,15 +185,100 @@ def remove(path):
         shutil.rmtree(path)
 
 
-def remove_contents(path):
+def children_to_remove(path, keep=()):
+    """Entries of a real directory, except the names in keep."""
     path = Path(path)
     if path.is_symlink() or not path.is_dir():
-        return 0
+        return []
+    return [child for child in sorted(path.iterdir()) if child.name not in keep]
+
+
+def remove_contents(path, keep=()):
     count = 0
-    for child in list(path.iterdir()):
+    for child in children_to_remove(path, keep):
         remove(child)
         count += 1
     return count
+
+
+def zero_file(path, chunk=16 * 1024 * 1024):
+    """Overwrite a regular file with zeros in place (same size, same blocks)."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise Refusal(f'Not a regular file: {path}')
+    left = path.stat().st_size
+    zeros = bytes(min(chunk, left) or 1)
+    with path.open('r+b', buffering=0) as stream:
+        while left:
+            count = stream.write(zeros[:min(len(zeros), left)])
+            left -= count
+        os.fsync(stream.fileno())
+
+
+def is_zero_after(path, offset=4096, chunk=16 * 1024 * 1024):
+    """True when every byte of a regular file after offset is zero."""
+    with Path(path).open('rb') as stream:
+        stream.seek(offset)
+        while True:
+            data = stream.read(chunk)
+            if not data:
+                return True
+            if data.strip(b'\0'):
+                return False
+
+
+def has_password_hash(field):
+    """True when a shadow password field holds a (possibly locked) hash."""
+    value = field.lstrip('!')
+    return bool(value) and value != '*'
+
+
+def fstab_swaps(root):
+    """Swap sources listed in <root>/etc/fstab."""
+    path = under(root, 'etc/fstab')
+    found = []
+    for line in path.read_text().splitlines() if path.is_file() else []:
+        fields = line.split()
+        if len(fields) >= 3 and not fields[0].startswith('#') and fields[2] == 'swap':
+            found.append(fields[0])
+    return found
+
+
+GROW_THRESHOLD_SECTORS = 4096  # 2 MiB: more unused space after the root partition than alignment + backup GPT
+
+
+def root_partition(root, source):
+    """Sysfs facts (512-byte sectors) for the partition that holds /, or None."""
+    name = Path(source).name
+    part = under(root, 'sys/class/block/' + name)
+    if not source.startswith('/dev/') or not (part / 'partition').is_file():
+        return None
+    disk_dir = Path(os.path.realpath(part)).parent
+    try:
+        facts = {'source': source, 'disk': disk_dir.name, 'number': int((part / 'partition').read_text()),
+                 'start': int((part / 'start').read_text()), 'size': int((part / 'size').read_text()),
+                 'disk_size': int((disk_dir / 'size').read_text())}
+    except (OSError, ValueError):
+        return None
+    facts['unused_after'] = facts['disk_size'] - facts['start'] - facts['size']
+    facts['growable'] = facts['unused_after'] > GROW_THRESHOLD_SECTORS
+    return facts
+
+
+def canary_needle(record):
+    """The canary bytes from a seal or capture record, or None."""
+    reversed_text = (record or {}).get('needle_reversed') if isinstance(record, dict) else None
+    if not isinstance(reversed_text, str):
+        return None
+    needle = reversed_text[::-1]
+    return needle.encode() if CANARY_PATTERN.match(needle) else None
+
+
+def canary_patterns(needle):
+    """Byte strings that reveal the canary: as written, and base64 as Podman's secret store keeps it."""
+    if not needle:
+        return []
+    return [needle, base64.b64encode(needle[:48])]
 
 
 def truncate(path):

@@ -1,7 +1,12 @@
 {
   "schema_version": 1,
-  "description": "What seal.py removes from the build machine before capture, and what must stay. Paths are absolute device paths; a leading ~ is the image service account's home. Actions never follow symlinks. The build marker is replaced by the seal record as the last step, so an interrupted seal can resume.",
+  "description": "What seal.py removes from the build machine before capture, and what must stay. Paths are absolute device paths; a leading ~ is the image service account's home. Actions never follow symlinks; 'except' names children that remove-contents keeps. Deleting a file does not erase its old blocks: capture.py copies ext4 file systems with e2image, which writes zeros for every free block, and refuses partitions it cannot copy that way. The build marker is replaced by the seal record as the last step, so an interrupted seal can resume.",
   "placeholder_hostname": "woow-sealed",
+  "netplan_default": {
+    "path": "/etc/netplan/01-network-manager-all.yaml",
+    "mode": "0600",
+    "content": "# Let NetworkManager manage all devices on this system\nnetwork:\n  version: 2\n  renderer: NetworkManager\n"
+  },
   "remove": [
     {
       "id": "machine-id",
@@ -62,6 +67,36 @@
       ],
       "action": "remove",
       "reason": "Wi-Fi keys, DHCP leases, the NetworkManager secret key and Bluetooth pairings belong to the build site and machine."
+    },
+    {
+      "id": "network-profiles",
+      "category": "identity",
+      "special": "netplan-reset",
+      "paths": [
+        "/etc/netplan"
+      ],
+      "reason": "Ubuntu 24.04 stores NetworkManager profiles as /etc/netplan/90-NM-*.yaml, and the installer may write Wi-Fi or static settings into other netplan files (50-cloud-init.yaml). Every netplan file is removed and only the standard 01-network-manager-all.yaml (NetworkManager manages all devices, DHCP) is written."
+    },
+    {
+      "id": "cloud-init",
+      "category": "login",
+      "special": "cloud-init-off",
+      "paths": [
+        "/var/lib/cloud"
+      ],
+      "reason": "The installer's cloud-init data holds the build account and its password hash. cloud-init stays disabled (/etc/cloud/cloud-init.disabled) so flashed devices are never provisioned from leftovers."
+    },
+    {
+      "id": "swap-contents",
+      "category": "service-secret",
+      "special": "swap-files",
+      "reason": "Swap files (Ubuntu /swap.img, the release swap file) hold memory pages of the build, including passwords. Each swap file in /etc/fstab is switched off, overwritten with zeros and given a fresh swap header."
+    },
+    {
+      "id": "password-hashes",
+      "category": "login",
+      "special": "password-hashes",
+      "reason": "Password hashes of the build accounts (and the /etc/shadow- backup) must not travel: every account with a hash is locked without one; first boot gives the service account a new password."
     },
     {
       "id": "rustdesk",
@@ -168,6 +203,18 @@
       "reason": "GitHub, registry, npm, rclone, online-account and keyring credentials of the builder."
     },
     {
+      "id": "desktop-session-secrets",
+      "category": "login",
+      "paths": [
+        "~/.config/pulse/cookie",
+        "~/.Xauthority",
+        "~/.ICEauthority",
+        "/root/.Xauthority"
+      ],
+      "action": "remove",
+      "reason": "Per-session sound and display authorization cookies; recreated at the next login."
+    },
+    {
       "id": "browsers",
       "category": "login",
       "paths": [
@@ -201,6 +248,11 @@
       "reason": "Temporary passwordless sudo used during the build."
     },
     {
+      "id": "build-canary",
+      "action": "remove",
+      "paths": ["~/.config/woow-image-canary", "/var/tmp/woow-image-canary"]
+    },
+    {
       "id": "app-env-files",
       "category": "service-secret",
       "paths": [
@@ -211,6 +263,7 @@
         "~/.config/*/*before*",
         "~/.config/*/initial-*",
         "~/.config/*/htpasswd",
+        "~/.config/*/*/htpasswd",
         "~/.config/*/token",
         "~/.config/*/client-keys",
         "~/.config/woow-secrets",
@@ -241,6 +294,15 @@
       ],
       "action": "remove",
       "reason": "Device record, initial admin accounts, Pi Web password and installer logs; pinned sources and artifact caches stay."
+    },
+    {
+      "id": "installer-backups",
+      "category": "service-secret",
+      "paths": [
+        "~/.local/state/*/backups"
+      ],
+      "action": "remove",
+      "reason": "Copies of configuration files (for example authorized_keys or password scripts) that package installers saved during the build."
     },
     {
       "id": "backup-keys-and-archives",
@@ -326,6 +388,18 @@
       "reason": "Databases initialized with the build passwords and accounts; first boot initializes fresh ones from the same images."
     },
     {
+      "id": "podman-database",
+      "category": "service-secret",
+      "paths": [
+        "~/.local/share/containers/storage/db.sql",
+        "~/.local/share/containers/storage/db.sql-wal",
+        "~/.local/share/containers/storage/db.sql-shm",
+        "~/.local/share/containers/storage/libpod/bolt_state.db"
+      ],
+      "action": "remove",
+      "reason": "Podman's database keeps old container configurations, including environment values from the build, in freed pages. It is removed after every container and volume is gone; Podman creates an empty one on first use. Images are tracked separately and stay."
+    },
+    {
       "id": "app-bind-data",
       "category": "service-secret",
       "special": "quadlet-bind-dirs",
@@ -363,11 +437,16 @@
         "/root/.cache",
         "~/.local/share/Trash",
         "/var/crash",
+        "/var/lib/systemd/coredump",
+        "/var/lib/apport/coredump",
         "/tmp",
         "/var/tmp"
       ],
       "action": "remove-contents",
-      "reason": "Caches, crash dumps and temporary files (the machine powers off right after sealing)."
+      "except": [
+        "woow-release"
+      ],
+      "reason": "Caches, crash and core dumps and temporary files (the machine powers off right after sealing). ~/.cache/woow-release stays: it holds the checksummed Nextcloud Office archive that first boot reinstalls without Internet."
     },
     {
       "id": "package-downloads",
@@ -439,6 +518,13 @@
       "reason": "Pinned source commits, checksummed artifacts and the brand receipt that first boot reuses offline."
     },
     {
+      "id": "offline-artifact-cache",
+      "paths": [
+        "~/.cache/woow-release"
+      ],
+      "reason": "Checksummed application artifacts (the Nextcloud Office app archive) so the first-boot office step needs no download."
+    },
+    {
       "id": "native-pi-programs",
       "paths": [
         "~/.local/share/pi-agent/bin",
@@ -496,6 +582,16 @@
       "/etc/ssl/certs",
       "/etc/ca-certificates"
     ],
-    "max_bytes": 1048576
+    "max_bytes": 1048576,
+    "canary_extra_paths": [
+      "/var/log",
+      "/var/tmp",
+      "/var/lib/cloud",
+      "~/.local/share/containers/storage/db.sql",
+      "~/.local/share/containers/storage/libpod",
+      "~/.local/share/containers/storage/secrets",
+      "~/.local/share/containers/storage/overlay-containers"
+    ],
+    "canary_max_bytes": 268435456
   }
 }

@@ -102,15 +102,53 @@ class Context:
 
 
 # -- static -----------------------------------------------------------------------
-def leftover(path, action):
+def leftover(path, action, keep=()):
     path = Path(path)
     if action == 'truncate':
         return path.is_file() and not path.is_symlink() and path.stat().st_size > 0
     if action == 'remove-contents':
-        return path.is_dir() and not path.is_symlink() and any(path.iterdir())
+        return bool(lib.children_to_remove(path, keep))
     if action == 'remove-if-regular-file':
         return path.is_file() and not path.is_symlink() and path.stat().st_size > 0
     return lib.exists(path)
+
+
+def shadow_hashes(path):
+    """Account names whose password field in a shadow-style file holds a hash."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        return []
+    return [f[0] for f in (line.split(':') for line in path.read_text(errors='replace').splitlines())
+            if len(f) > 1 and lib.has_password_hash(f[1])]
+
+
+def files_under(base, max_bytes):
+    """Small regular files under base (or base itself), never following symlinks."""
+    base = Path(base)
+    if base.is_symlink():
+        return []
+    if base.is_file():
+        candidates = [base]
+    elif base.is_dir():
+        candidates = sorted(p for p in base.rglob('*') if p.is_file() and not p.is_symlink())
+    else:
+        return []
+    found = []
+    for path in candidates:
+        try:
+            if path.stat().st_size <= max_bytes:
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def contains(path, needle):
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return False
+    return any(pattern in data for pattern in lib.canary_patterns(needle))
 
 
 def podman_secret_count(ctx):
@@ -132,7 +170,7 @@ def static_checks(ctx):
     report = Report('static')
     seal = ctx.seal
     report.ok('seal-record', seal.get('state') == 'sealed', lib.SEAL_RECORD)
-    for marker in (lib.BUILD_MARKER, 'etc/woow-image/seal-in-progress.json'):
+    for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS, lib.CANARY_RECORD):
         report.ok('no-build-marker:' + Path(marker).name, not lib.exists(lib.under(ctx.root, marker)), marker)
     if not ctx.user:
         report.add('service-account', 'fail', 'unknown service account; pass --user')
@@ -149,8 +187,34 @@ def static_checks(ctx):
     for entry in ctx.manifest['remove']:
         if 'special' in entry or entry.get('podman'):
             continue
-        left = [ctx.rel(p) for pattern in entry['paths'] for p in ctx.paths(pattern) if leftover(p, entry['action'])]
+        left = [ctx.rel(p) for pattern in entry['paths'] for p in ctx.paths(pattern)
+                if leftover(p, entry['action'], entry.get('except', ()))]
         report.ok('removed:' + entry['id'], not left, ', '.join(left[:5]) + (f' (+{len(left) - 5})' if len(left) > 5 else ''))
+
+    # Network profiles: only the standard NetworkManager file may stay in /etc/netplan.
+    spec = ctx.manifest.get('netplan_default')
+    netplan = lib.under(ctx.root, 'etc/netplan')
+    if spec and netplan.is_dir():
+        target = lib.under(ctx.root, spec['path'])
+        extra = sorted(ctx.rel(p) for p in netplan.iterdir() if p != target)
+        standard = target.is_file() and not target.is_symlink() and target.read_text() == spec['content']
+        report.ok('netplan-reset', standard and not extra,
+                  'only ' + spec['path'] + ' with the standard content' + (('; also ' + ', '.join(extra[:5])) if extra else ''))
+    etc_cloud = lib.under(ctx.root, 'etc/cloud')
+    if etc_cloud.is_dir():
+        cloud_state = lib.under(ctx.root, 'var/lib/cloud')
+        report.ok('cloud-init-off', (etc_cloud / 'cloud-init.disabled').is_file() and not leftover(cloud_state, 'remove-contents'),
+                  'cloud-init disabled and its data (installer account, password hash) removed')
+    swaps = [s for s in lib.fstab_swaps(ctx.root) if s.startswith('/') and not s.startswith('/dev/')]
+    dirty_swap = [s for s in swaps if lib.under(ctx.root, s).is_file() and not lib.under(ctx.root, s).is_symlink()
+                  and not lib.is_zero_after(lib.under(ctx.root, s))]
+    devices = [s for s in lib.fstab_swaps(ctx.root) if s not in swaps]
+    report.ok('swap-cleared', not dirty_swap and not devices,
+              f'{len(swaps)} swap files checked' + (('; not zero: ' + ', '.join(dirty_swap)) if dirty_swap else '') +
+              (('; swap devices: ' + ', '.join(devices)) if devices else ''))
+    hashed = {name: shadow_hashes(lib.under(ctx.root, name)) for name in ('etc/shadow', 'etc/shadow-', 'etc/gshadow', 'etc/gshadow-')}
+    found = [f'{name}: {", ".join(accounts)}' for name, accounts in hashed.items() if accounts]
+    report.ok('no-password-hashes', not found, '; '.join(found) if found else 'no account or group carries a password hash')
     report.ok('podman-secrets-empty', podman_secret_count(ctx) == 0, f'{podman_secret_count(ctx)} secrets in the Podman store')
     volumes = ctx.home / '.local/share/containers/storage/volumes'
     names = sorted(p.name for p in volumes.iterdir() if p.is_dir()) if volumes.is_dir() else []
@@ -222,6 +286,26 @@ def static_checks(ctx):
                     hits.append(f'{ctx.rel(path)} [{",".join(names)}]')
     report.ok('secret-scan', not hits, '; '.join(hits[:10]) + (f' (+{len(hits) - 10})' if len(hits) > 10 else ''))
 
+    # The canary planted by build.py must be gone from every kept file we can read
+    # here; capture.py then proves it is not in free space either.
+    needle = lib.canary_needle(seal.get('canary'))
+    report.ok('canary-recorded', needle is not None,
+              'seal record carries the build canary' if needle else 'no canary: rebuild with the plant-canary step')
+    if needle is not None:
+        bases = list(scan['paths']) + list(scan.get('canary_extra_paths', []))
+        limit = scan.get('canary_max_bytes', 256 * 1024 * 1024)
+        seen, found = set(), []
+        for pattern in bases:
+            for base in ctx.paths(pattern):
+                for path in files_under(base, limit):
+                    if path in seen or any(ctx.rel(path) == e or ctx.rel(path).startswith(e + '/') for e in excluded):
+                        continue
+                    seen.add(path)
+                    if contains(path, needle):
+                        found.append(ctx.rel(path))
+        report.ok('canary-not-in-kept-files', not found, f'{len(seen)} files searched' +
+                  (('; found in ' + ', '.join(found[:10])) if found else ''))
+
     build_ips = set((seal.get('build_identity') or {}).get('ipv4_sha256', []))
     if build_ips:
         found = [ctx.rel(p) for base in (ctx.home / '.config', lib.under(ctx.root, 'etc/cockpit'), lib.under(ctx.root, 'etc/systemd/system'))
@@ -274,7 +358,10 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
     images = ctx.as_user(['podman', 'images', '--no-trunc', '--format', '{{.ID}}'])
     actual = {line.removeprefix('sha256:') for line in (images.stdout or '').split()}
     extra = sorted(actual - set(seal.get('images', [])))
-    report.ok('no-image-pulled', images.returncode == 0 and bool(seal.get('images')) and not extra, ', '.join(i[:12] for i in extra))
+    accepted = lib.exists(lib.under(ctx.root, lib.ALLOW_NEW_IMAGES))
+    report.ok('no-image-pulled', images.returncode == 0 and bool(seal.get('images')) and not extra,
+              ', '.join(i[:12] for i in extra) + (' (accepted by /' + lib.ALLOW_NEW_IMAGES + ')' if extra and accepted else ''),
+              warn_only=accepted)
 
     services = lib.quadlet_services(ctx.home / '.config/containers/systemd')
     gates = {g['unit']: g for g in ctx.plan['account_gated']}
@@ -324,6 +411,13 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
     found = [ctx.rel(p) for base in (ctx.home / '.config', lib.under(ctx.root, 'etc/cockpit'))
              if base.is_dir() for p in base.rglob('*') if build_ips and ipv4_hashes(p) & build_ips]
     report.ok('no-build-address', not found, ', '.join(found[:10]))
+    found_root = ctx.runner.run(['findmnt', '-n', '-o', 'SOURCE', '/'], check=False, capture=True)
+    part = lib.root_partition(ctx.root, (found_root.stdout or '').strip())
+    if part is None:
+        report.add('root-fills-disk', 'warn', 'the root file system is not on a plain partition')
+    else:
+        report.ok('root-fills-disk', not part['growable'],
+                  f'{part["unused_after"] * 512 // 1024 ** 2} MiB unused after the root partition', warn_only=True)
     if lib.under(ctx.root, 'usr/bin/tailscale').exists():
         status = ctx.runner.run(['tailscale', 'status', '--json'], check=False, capture=True)
         try:

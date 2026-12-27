@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 
@@ -34,6 +35,10 @@ USER_REPO = '.local/share/woow-image/repo'
 SUDOERS_BUILD = '/etc/sudoers.d/woow-image-build'
 UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service',
          'woow-first-login-check.service', 'woow-first-login-check.timer')
+# Steps that may run before this machine carries the build marker.
+UNMARKED_STEPS = ('preflight', 'mark-build-machine')
+CANARY_NAME = 'woow-image-canary'
+CANARY_ROOT_FILE = '/var/tmp/woow-image-canary'
 
 
 def load_release():
@@ -53,8 +58,19 @@ def repo_identity():
             bool(dirty.stdout.strip()) if dirty.returncode == 0 else True)
 
 
+def marker_matches(root='/'):
+    """True when this machine carries the build marker bound to its own machine-id."""
+    marker = lib.under(root, lib.BUILD_MARKER)
+    try:
+        data = lib.load_json(marker) if marker.is_file() and not marker.is_symlink() else {}
+    except (ValueError, OSError):
+        return False
+    current = lib.machine_id_sha256(root)
+    return bool(current) and data.get('machine_id_sha256') == current
+
+
 class Build:
-    def __init__(self, args, runner=None, home=None, plan=None, release=None, identity=None):
+    def __init__(self, args, runner=None, home=None, plan=None, release=None, identity=None, gather=None, marked=None):
         self.args = args
         self.home = Path(home or Path.home())
         self.state = self.home / lib.USER_STATE / 'build'
@@ -64,6 +80,18 @@ class Build:
         self.commit, self.dirty = identity or repo_identity()
         self.runner = runner or lib.Runner(dry_run=args.dry_run)
         self.user = os.environ.get('USER') or self.home.name
+        self.gather = gather or (lambda: preflight.gather(home=self.home))
+        self.marked = marked or marker_matches
+
+    def preflight_report(self):
+        return preflight.evaluate(self.gather(), self.args.min_free_gib)
+
+    def require_preflight(self):
+        """Every run, whatever --only says: a fresh machine, or the marked build machine resuming."""
+        report = self.preflight_report()
+        if not report['passed']:
+            raise lib.Refusal('Preflight refused: ' + '; '.join(report['reasons']))
+        return report
 
     # -- plan -------------------------------------------------------------
     def release_command(self, step):
@@ -119,16 +147,17 @@ class Build:
 
     # -- execution ----------------------------------------------------------
     def sudo_write(self, path, text, mode='0644'):
-        self.runner.run(['sudo', 'install', '-d', '-m', '0755', str(Path(path).parent)])
+        # mkdir -p leaves an existing folder alone (install -d would change the mode of /var/tmp, for example)
+        self.runner.run(['sudo', 'mkdir', '-p', '-m', '0755', str(Path(path).parent)])
         self.runner.run(['sudo', 'tee', path], input=text, capture=True)
         self.runner.run(['sudo', 'chmod', mode, path])
 
     def builtin(self, step):
         if step['id'] == 'preflight':
-            report = preflight.evaluate(preflight.gather(home=self.home), self.args.min_free_gib)
-            if not report['passed']:
-                raise lib.Refusal('Preflight refused: ' + '; '.join(report['reasons']))
+            self.require_preflight()
         elif step['id'] == 'mark-build-machine':
+            # Marking arms seal.py on this machine, so it never happens without a passing preflight.
+            self.require_preflight()
             record = {'schema_version': lib.SCHEMA, 'purpose': 'golden-image build machine',
                       'marked_utc': lib.utc_now(), 'machine_id_sha256': lib.machine_id_sha256('/'),
                       'service_user': self.user, 'repo_commit': self.commit, 'release': self.release,
@@ -141,6 +170,8 @@ class Build:
                 self.runner.run(['sudo', 'tee', SUDOERS_BUILD], input=f'{self.user} ALL=(ALL) NOPASSWD: ALL\n', capture=True)
                 self.runner.run(['sudo', 'chmod', '0440', SUDOERS_BUILD])
                 self.runner.run(['sudo', 'visudo', '-cf', SUDOERS_BUILD])
+        elif step['id'] == 'plant-canary':
+            self.plant_canary()
         elif step['id'] == 'install-first-boot':
             self.install_first_boot()
         elif step['id'] == 'build-record':
@@ -153,6 +184,44 @@ class Build:
             self.sudo_write('/' + lib.SYSTEM_STATE + '/build-record.json', json.dumps(record, indent=2) + '\n')
         else:
             raise lib.Refusal('Unknown builtin step: ' + step['id'])
+
+    def plant_canary(self):
+        """Put one random marker where build secrets live; seal.py must remove every copy.
+
+        capture.py refuses an image whose stream still contains the marker, and
+        verify.py searches the kept files for it. The record stores the marker
+        reversed, so the record itself never contains it.
+        """
+        run = self.runner.run
+        needle = lib.CANARY_PREFIX + secrets.token_hex(16)
+        # 1. a Podman secret (database and admin passwords live there)
+        if run(['podman', 'secret', 'exists', CANARY_NAME], check=False, capture=True).returncode == 0 and not self.runner.dry_run:
+            run(['podman', 'secret', 'rm', CANARY_NAME], capture=True)
+        run(['podman', 'secret', 'create', CANARY_NAME, '-'], input=needle, capture=True)
+        # 2. an application env file
+        env_file = self.home / '.config' / CANARY_NAME / 'canary.env'
+        if not self.runner.dry_run:
+            env_file.parent.mkdir(parents=True, exist_ok=True)
+            env_file.write_text('WOOW_IMAGE_CANARY=' + needle + '\n')
+            env_file.chmod(0o600)
+        # 3. the system journal and syslog (message on stdin, never in a command line)
+        run(['logger', '-t', CANARY_NAME], input=needle + '\n', capture=True)
+        # 4. a container's environment in Podman's database
+        listed = run(['podman', 'images', '--no-trunc', '--quiet'], check=False, capture=True)
+        image = next(iter((listed.stdout or '').split()), '').removeprefix('sha256:')
+        if not image and not self.runner.dry_run:
+            raise lib.Refusal('No container image is loaded yet; the canary step runs after release-images.')
+        run(['podman', 'rm', '--force', '--ignore', CANARY_NAME], check=False, capture=True)
+        run(['podman', 'create', '--pull=never', '--name', CANARY_NAME, '--env', 'WOOW_IMAGE_CANARY=' + needle,
+             image or '<first-image>', 'true'], capture=True)
+        run(['podman', 'rm', '--volumes', CANARY_NAME], capture=True)
+        # 5. a root-owned file
+        self.sudo_write(CANARY_ROOT_FILE, needle + '\n', mode='0600')
+        record = {'schema_version': lib.SCHEMA, 'needle_reversed': needle[::-1], 'planted_utc': lib.utc_now(),
+                  'locations': ['podman-secret:' + CANARY_NAME, '~/.config/' + CANARY_NAME + '/canary.env',
+                                'journal:' + CANARY_NAME, 'podman-database:container-environment', 'build-log',
+                                CANARY_ROOT_FILE]}
+        self.sudo_write('/' + lib.CANARY_RECORD, json.dumps(record, indent=2) + '\n')
 
     def install_first_boot(self):
         run = self.runner.run
@@ -207,12 +276,17 @@ class Build:
         if blocked and not self.args.allow_pending:
             raise lib.Refusal('Release build blocked until the new lock pins these steps: ' + '; '.join(blocked) +
                               '. Use --allow-pending only for a lab build that is never shipped.')
+        self.require_preflight()
         for number, step in enumerate(self.plan['steps'], 1):
             if self.args.only and step['id'] not in self.args.only:
                 continue
             if self.blocked(step):
                 print(f'[skip] {step["id"]}: {self.blocked(step)}', flush=True)
                 continue
+            if step['id'] not in UNMARKED_STEPS and not self.marked():
+                raise lib.Refusal(f'Step {step["id"]} needs the build marker of this machine (/{lib.BUILD_MARKER}); run '
+                                  'the mark-build-machine step first (add --force mark-build-machine if it is recorded '
+                                  'as done). Marking requires a passing preflight on a fresh machine.')
             if self.done(step) and step['id'] not in (self.args.force or []):
                 print(f'[done] {step["id"]}', flush=True)
                 continue

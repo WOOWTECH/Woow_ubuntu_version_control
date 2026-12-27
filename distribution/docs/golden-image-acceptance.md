@@ -26,6 +26,8 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 | A5 | Preflight | `python3 distribution/image/preflight.py` | Prints `Preflight passed`; exit code 0 |
 | A6 | Image materials | Materials disk mounted; sizes and digests match `materials.json` of the release | All match |
 | A7 | Reviewed commit | `git rev-parse HEAD` of the checkout | Equals the commit named in the release notes; `git status` clean |
+| A8 | Disk layout | `findmnt -n -o SOURCE,FSTYPE /`; `ls /sys/firmware/efi`; `swapon --show` | Root is ext4 directly on a partition (no `/dev/mapper`); UEFI; swap TYPE `file`; preflight checks `uefi`, `root-ext4-partition`, `no-swap-partition` pass |
+| A9 | Preflight cannot be skipped (negative test, on any machine that fails preflight) | `python3 distribution/image/build.py --allow-pending --only mark-build-machine --temporary-sudo` | `REFUSED: Preflight refused ...`, exit code 2; no `/etc/woow-image/build-machine.json`, no `/etc/sudoers.d/woow-image-build` |
 
 ## B. Build
 
@@ -38,6 +40,7 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 | B5 | All containers healthy | `podman ps -a --format '{{.Names}} {{.Status}}'` | Every container `Up`, none `unhealthy` or `starting` |
 | B6 | First-boot tools installed, not enabled | `systemctl is-enabled woow-first-boot.service` | Prints `disabled`; `/etc/woow-image/image.json` exists |
 | B7 | Logs private | `ls -l ~/.local/state/woow-image/build/logs` | Files readable by the service account only |
+| B8 | Canary planted | Step `plant-canary` done; `sudo python3 -m json.tool /etc/woow-image/canary.json` | Record exists with `needle_reversed` and five locations (Podman secret, env file, journal, removed container, root file) |
 
 ## C. Seal
 
@@ -52,10 +55,12 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 
 | ID | Check | How to check | Pass when |
 | --- | --- | --- | --- |
-| D1 | Static verification | Mount the root partition read-only at `/mnt`; `sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`; every `warn` explained |
+| D1 | Static verification | Mount the root partition read-only at `/mnt`; `sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`; every `warn` explained; includes `netplan-reset`, `cloud-init-off`, `swap-cleared`, `no-password-hashes`, `removed:podman-database`, `canary-recorded`, `canary-not-in-kept-files` |
 | D2 | Capture refuses a mounted disk (negative test) | Run `capture.py capture --dry-run` while `/mnt` is still mounted | Prints `REFUSED ... in use`, exit code 2 |
-| D3 | Capture | Unmount; `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<disk> --output <usb>/woow-golden-<release>.img.zst` | Three files written: `.img.zst`, `.img.zst.sha256`, `.manifest.json` |
-| D4 | Image verification | `python3 /tmp/woow-image/capture.py verify --image <usb>/woow-golden-<release>.img.zst` | `passed: true` |
+| D3 | Capture plan | Unmount; `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<disk> --output <usb>/woow-golden-<release>.img.zst --dry-run` | Layout lists the GPT parts and the EFI partition as `raw`, the root as `ext` (e2image), everything else `zero`; `canary_check: true` |
+| D3b | Capture | The same command without `--dry-run` | Three files written: `.img.zst`, `.img.zst.sha256`, `.manifest.json`; manifest has `canary_checked: true`, `canary_found: false` and the e2image `capture_method` |
+| D4 | Image verification | `python3 /tmp/woow-image/capture.py verify --image <usb>/woow-golden-<release>.img.zst` | `passed: true`, `canary_absent: true` |
+| D4b | Independent canary search | Reverse the manifest's `canary.needle_reversed` to get `<canary>`; `zstd -dc <image> \| grep -c -a -F '<canary>'` | Prints `0` |
 | D5 | Internal-only marking | Read the manifest | `internal_only: true`; file stored only on internal storage |
 
 ## E. Flash a second N100 (live USB on `<A>`)
@@ -64,6 +69,7 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 | --- | --- | --- | --- |
 | E1 | Confirmation required (negative test) | Run `flash` with `--confirm-erase` naming a different disk | `REFUSED`, nothing written |
 | E2 | Flash | `sudo python3 <usb>/woow-image/capture.py flash --image <file> --device /dev/<disk> --confirm-erase /dev/<disk>` | `raw_sha256_matches: true`, `readback_checked: true` |
+| E3 | Larger target disk (when one is available) | Flash a disk larger than the build disk; after first boot `lsblk`, `sudo sgdisk -v /dev/<disk>` | Root partition reaches the end of the disk; `sgdisk -v` reports no problems; F7 shows `root-fills-disk` pass |
 
 ## F. First boot (`<A>`)
 
@@ -77,7 +83,9 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 | F6 | Hand-over file private | `sudo ls -l /var/lib/woow-image/handover/` | Owner root, mode `-rw-------` |
 | F7 | Dynamic verification | `sudo python3 /usr/local/lib/woow-image/verify.py dynamic --with-release-verify` | `passed: true` |
 | F8 | No image pulled | Part of F7 (`no-image-pulled`) | pass |
-| F9 | Offline first boot (optional, on a re-flash) | Unplug network before first boot; plug in after it waited; `sudo systemctl restart woow-first-boot.service` | Clear failure message while offline; completes after the restart; no duplicate passwords |
+| F9 | Offline first boot (optional, on a re-flash) | Unplug network before first boot; plug in after it waited; `sudo systemctl restart woow-first-boot.service` | Clear failure message while offline; completes after the restart; no duplicate passwords. Record which steps needed Internet (see the guide's network table) |
+| F10 | Disk growth record | `sudo cat /var/lib/woow-image/first-boot/grow-root.json` | Same-size disk: `grown: false` with a small `unused_mib`; larger disk: `grown: true`, no `problems` |
+| F11 | First boot refuses the build machine (negative test, on a scratch VM or before sealing) | `sudo python3 /usr/local/lib/woow-image/first-boot.py identity` on the build machine | `first boot step failed: ... build machine ...`, nothing changed |
 
 ## G. Identities and secrets (`<A>` versus `<B>` and `<build>`)
 
@@ -93,6 +101,9 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 | G8 | Tunnels | `ls ~/.cloudflared ~/.config/ngrok ~/.config/apporo-cockpit-tunnel` | Missing or empty; `headscale-ngrok` and `apporo-cockpit-tunnel` not running |
 | G9 | Owner data and history | `ls ~/Desktop ~/Documents ~/Downloads`; `cat ~/.bash_history`; Cockpit backup list | Empty, no build history, no backups from the build |
 | G10 | Build address | Part of F7 (`no-build-address`) | pass |
+| G11 | Network profiles | `ls -l /etc/netplan/`; `nmcli -t -f NAME connection show` | Only `01-network-manager-all.yaml` plus profiles created on this device; no Wi-Fi or wired profile names from the build machine |
+| G12 | Passwords | `sudo passwd -S woow` before and after the first login | `P` after the change; D1 `no-password-hashes` passed for the image |
+| G13 | Swap | `swapon --show` | Swap active; D1 `swap-cleared` passed for the image |
 
 ## H. Every application works (`<A>`)
 
