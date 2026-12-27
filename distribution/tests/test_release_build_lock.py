@@ -1,0 +1,383 @@
+"""The release installer builds from the 2026.12.27-rc1 lock: plans, MCP builds, native CLIs, EMQX backport."""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+DIST = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+r = load('release_build_lock', DIST / 'installer/woow-release.py')
+PROVENANCE = json.loads((DIST / 'releases' / r.RELEASE / 'provenance.json').read_text())
+
+
+def git_blob(data):
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+
+def material_for(release):
+    """The committed brand material lock bound to RELEASE, or None."""
+    found = [p for p in sorted((DIST / 'brand-materials').glob('*.json'))
+             if json.loads(p.read_text())['base_release'] == release]
+    return found[-1] if found else None
+
+
+class ReleaseSelection(unittest.TestCase):
+    def test_the_installer_and_both_brand_profiles_use_the_new_lock(self):
+        self.assertEqual(r.RELEASE, '2026.12.27-rc1')
+        material = json.loads((DIST / 'brand-materials/2026.12.27-rc1-dual-brand.json').read_text())
+        self.assertEqual(material['base_release'], r.RELEASE)
+        for brand in r.brands.BRANDS:
+            self.assertEqual(r.brands.profile(brand)['material_lock'], '2026.12.27-rc1-dual-brand.json')
+
+    def test_every_committed_lock_plans_for_both_brands_without_commands(self):
+        real_run = subprocess.run
+
+        def read_only(args, **kwargs):  # only the committed-lock check of brand_profile may run
+            self.assertEqual(args[:4], ['git', '-C', str(DIST.parent), 'show'])
+            return real_run(args, **kwargs)
+
+        self.assertEqual(r.RELEASES, sorted(p.parent.name for p in (DIST / 'releases').glob('*/lock.json')))
+        self.assertIn(r.RELEASE, r.RELEASES)
+        self.assertGreater(len(r.RELEASES), 1)
+        for release in r.RELEASES:
+            lock = json.loads((DIST / 'releases' / release / 'lock.json').read_text())
+            material = material_for(release)
+            for brand in r.brands.BRANDS:
+                argv = ['woow-release.py', 'plan', '--release', release, '--brand', brand]
+                if material is not None:
+                    argv += ['--brand-lock', str(material)]
+                with self.subTest(release=release, brand=brand), tempfile.TemporaryDirectory() as tmp, \
+                        patch.object(r, 'STATE', Path(tmp) / 'state' / r.RELEASE), \
+                        patch.object(r.subprocess, 'run', side_effect=read_only), \
+                        patch('sys.argv', argv), contextlib.redirect_stdout(io.StringIO()) as out:
+                    r.main()
+                    plan = json.loads(out.getvalue())
+                    self.assertFalse((Path(tmp) / 'state').exists())
+                self.assertEqual(plan['release'], release)
+                self.assertEqual(plan['containers'], len(lock['containers']))
+                self.assertEqual(plan['pending_authorizations'], lock['external_authorizations'])
+                self.assertEqual(plan['branding']['brand'], brand)
+                self.assertEqual(plan['branding']['ready'], material is not None or brand == 'woowtech')
+
+    def test_another_release_is_for_plan_only(self):
+        other = next(name for name in r.RELEASES if name != r.RELEASE)
+        material = material_for(other)  # a valid selection: only the plan-only rule may refuse
+        for action in ('apply', 'verify', 'cockpit', 'images'):
+            argv = ['woow-release.py', action, '--release', other, '--brand', 'woowtech', '--brand-lock', str(material)]
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp, patch('sys.argv', argv), \
+                    patch.object(r, 'STATE', Path(tmp) / 'state'), patch.object(r, 'run') as command, \
+                    patch.object(r, 'device_address') as address, patch.object(r, 'preflight') as checks, \
+                    patch.object(r, 'output') as query, contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
+                r.main()
+            self.assertIn('--release is for plan only', err.getvalue())
+            for mock in (command, address, checks, query):
+                mock.assert_not_called()
+
+    def test_helper_scripts_take_the_release_from_the_installer(self):
+        for path in sorted((DIST / 'installer').glob('*.py')):
+            with self.subTest(script=path.name):
+                self.assertNotIn('2026.11.15-rc1', path.read_text())
+        for name in ('app-smoke.py', 'backup-catalog.py', 'bootstrap-ha.py', 'bootstrap-n8n.py', 'local-links.py',
+                     'queue-smoke.py'):
+            with self.subTest(script=name):
+                self.assertEqual(load('helper_' + name.replace('-', '_'), DIST / 'installer' / name).STATE, r.STATE)
+        self.assertEqual(load('helper_ingress', DIST / 'installer/parallel-ingress.py').RELEASE, r.RELEASE)
+
+
+class McpBuilds(unittest.TestCase):
+    def test_each_admin_is_installed_from_the_commit_its_image_was_built_from(self):
+        checkouts = r.mcp_checkouts()
+        shared = r.LOCK['sources'][r.MCP_REPO]
+        self.assertEqual(set(checkouts), {product for product, _ in r.MCP_PRODUCTS})
+        for product, (commit, path) in checkouts.items():
+            with self.subTest(product=product):
+                label = r.LOCK['mcp_provenance'][product + '-mcp-admin']['org.opencontainers.image.revision']
+                self.assertEqual(commit, label)
+                expected = r.MCP_REPO if commit == shared else r.MCP_REPO + '-' + commit[:12]
+                self.assertEqual(path, r.SOURCES / expected)
+        self.assertEqual(checkouts['odoo'][0], 'b17fa3d7e4b4695bc72a2303e959de62b1142411')
+        self.assertEqual(checkouts['odoo'][1].name, 'Woow_podman__mcp_server-b17fa3d7e4b4')
+        self.assertEqual({c for c, _ in checkouts.values()} - {shared}, {checkouts['odoo'][0]})
+        # sources, modes and verification cover the extra checkout too
+        trees = r.source_trees()
+        self.assertEqual(len(trees), len(r.LOCK['sources']) + 1)
+        self.assertIn((r.MCP_REPO, checkouts['odoo'][0], checkouts['odoo'][1]), trees)
+        self.assertEqual(sorted(PROVENANCE['mcp_builds'], key=lambda b: b['commit'])[0]['commit'][:7], 'a63ba85')
+
+    def test_admin_without_a_label_uses_the_shared_checkout_and_bad_labels_stop(self):
+        lock = {'sources': {r.MCP_REPO: 'a' * 40}, 'mcp_provenance': {'odoo-mcp-admin': {}}}
+        self.assertEqual({c for c, _ in r.mcp_checkouts(lock).values()}, {'a' * 40})
+        self.assertEqual(r.mcp_checkouts({'sources': {}}), {})
+        bad = {'sources': {r.MCP_REPO: 'a' * 40},
+               'mcp_provenance': {'odoo-mcp-admin': {'org.opencontainers.image.revision': 'b17fa3d'}}}
+        with self.assertRaises(SystemExit):
+            r.mcp_checkouts(bad)
+
+
+class NativeClis(unittest.TestCase):
+    def test_release_pins_are_claude_code_2_1_346_and_codex_0_177_4(self):
+        self.assertEqual({name: pin['version'] for name, pin in r.NATIVE_CLIS.items()},
+                         {'claude': '2.1.346', 'codex': '0.177.4'})
+        expected = r.native_expectations('PIN_NODE_VERSION=22.23.4\nPIN_CLAUDE_VERSION=2.1.296\nPIN_CODEX_VERSION=0.162.1\n')
+        self.assertEqual(expected, {'node': '22.23.4', 'claude': '2.1.346', 'codex': '0.177.4',
+                                    'pi': r.LOCK['native_pi_version']})
+        self.assertEqual(r.native_expectations('PIN_NODE_VERSION=1\nPIN_CLAUDE_VERSION=2\nPIN_CODEX_VERSION=3\n',
+                                               pins_override={})['claude'], '2')
+
+    def test_committed_lockfiles_are_the_recorded_ones_and_pin_only_the_public_registry(self):
+        release = DIST / 'releases' / r.RELEASE
+        for name, pin in r.NATIVE_CLIS.items():
+            with self.subTest(cli=name):
+                for key in ('package_json', 'package_lock'):
+                    self.assertEqual(hashlib.sha256((release / pin[key]['path']).read_bytes()).hexdigest(), pin[key]['sha256'])
+                manifest = json.loads((release / pin['package_json']['path']).read_text())
+                self.assertEqual(manifest, {'dependencies': {pin['package']: pin['version']}})
+                lock = json.loads((release / pin['package_lock']['path']).read_text())
+                main = lock['packages']['node_modules/' + pin['package']]
+                self.assertEqual((main['version'], main['integrity']), (pin['version'], pin['integrity']))
+                platform = lock['packages']['node_modules/' + pin['platform_package']['name']]
+                self.assertEqual((platform['version'], platform['integrity']),
+                                 (pin['platform_package']['version'], pin['platform_package']['integrity']))
+                for path, package in lock['packages'].items():
+                    if path:
+                        self.assertTrue(package['resolved'].startswith('https://registry.npmjs.org/'), path)
+                        self.assertRegex(package['integrity'], r'^sha512-[A-Za-z0-9+/]{86}==$')
+
+    def fake_npm(self, version, musl=True, binary_version=None):
+        def command(args, **kwargs):
+            args = [str(a) for a in args]
+            self.calls.append(args)
+            prefix = Path(args[args.index('--prefix') + 1])
+            for name, pin in r.NATIVE_CLIS.items():
+                if prefix.name == name:
+                    package = prefix / 'node_modules' / pin['package']
+                    package.mkdir(parents=True)
+                    (package / 'package.json').write_text(json.dumps({'version': version}))
+                    binary = prefix / 'node_modules/.bin' / pin['bin']
+                    binary.parent.mkdir(parents=True)
+                    binary.write_text('#!/bin/sh\necho "' + (binary_version or version) + ' (fake)"\n')
+                    binary.chmod(0o755)
+                    if musl:
+                        (prefix / 'node_modules/@scope/pkg-linux-x64-musl').mkdir(parents=True)
+            return subprocess.CompletedProcess(args, 0)
+        return command
+
+    def test_npm_ci_installs_each_cli_from_its_committed_lockfile(self):
+        for name, pin in r.NATIVE_CLIS.items():
+            with self.subTest(cli=name), tempfile.TemporaryDirectory() as tmp:
+                root, log = Path(tmp) / 'pi-agent', io.StringIO()
+                self.calls = []
+                with patch.object(r, 'run', side_effect=self.fake_npm(pin['version'])):
+                    r.install_native_clis(log, {name: pin}, root)
+                prefix = root / pin['prefix']
+                self.assertEqual(self.calls, [[str(root / 'node/bin/node'), str(root / 'node/bin/npm'), 'ci', '--prefix',
+                                               str(prefix), '--no-audit', '--no-fund']])
+                release = DIST / 'releases' / r.RELEASE
+                self.assertEqual((prefix / 'package-lock.json').read_bytes(), (release / pin['package_lock']['path']).read_bytes())
+                self.assertEqual((prefix / 'package.json').read_bytes(), (release / pin['package_json']['path']).read_bytes())
+                self.assertFalse((prefix / 'node_modules/@scope/pkg-linux-x64-musl').exists())
+                self.assertIn(f'{name} {pin["version"]} installed', log.getvalue())
+
+    def test_a_changed_lockfile_or_a_wrong_result_stops_the_native_step(self):
+        name, pin = next(iter(sorted(r.NATIVE_CLIS.items())))
+        cases = {'file differs from provenance': dict(pin, package_lock=dict(pin['package_lock'], sha256='0' * 64)),
+                 'lockfile pins another version': dict(pin, version='9.9.9'),
+                 'lockfile pins another tarball': dict(pin, integrity='sha512-' + 'A' * 86 + '==')}
+        for case, changed in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, patch.object(r, 'run') as command, \
+                    self.assertRaises(SystemExit):
+                r.install_native_clis(io.StringIO(), {name: changed}, Path(tmp))
+            command.assert_not_called()
+        # after npm ci both the installed package and the command must report the release version
+        for case, fake in {'both wrong': self.fake_npm('1.0.0'),
+                           'package wrong': self.fake_npm('1.0.0', binary_version=pin['version']),
+                           'command wrong': self.fake_npm(pin['version'], binary_version='1.0.0')}.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit):
+                self.calls = []
+                with patch.object(r, 'run', side_effect=fake):
+                    r.install_native_clis(io.StringIO(), {name: pin}, Path(tmp))
+
+    def test_native_runs_the_release_clis_right_after_the_pinned_installer(self):
+        order = []
+        with tempfile.TemporaryDirectory() as tmp:
+            state, home = Path(tmp) / 'state', Path(tmp) / 'home'
+            asset = r.LOCK['native_assets']['piweb']
+            cached = state / 'assets' / asset['url'].rsplit('/', 1)[-1]
+            cached.parent.mkdir(parents=True)
+            cached.write_text('artifact')
+
+            def installer(args, **kwargs):
+                order.append('install.sh')
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(r, 'STATE', state), patch.object(r, 'SOURCES', state / 'sources'), \
+                    patch.object(r.Path, 'home', return_value=home), patch.object(r, 'digest', return_value=asset['sha256']), \
+                    patch.object(r.subprocess, 'run', side_effect=installer), \
+                    patch.object(r, 'install_native_clis', side_effect=lambda log: order.append('clis')), \
+                    patch.object(r, 'run', side_effect=lambda args, **kw: order.append(Path(str(args[1])).name if
+                                                                                       str(args[0]) == 'python3' else ' '.join(map(str, args)))):
+                r.native()
+        self.assertEqual(order[:3], ['install.sh', 'clis', 'patch-native-startup.py'])
+
+    def test_startup_overlay_only_for_the_reviewed_plugin_and_accepts_the_upstream_default(self):
+        script = DIST / 'installer/patch-native-startup.py'
+        old = 'const result = await run(command, args, { env, timeoutMs: 5_000 });'
+        upstream = 'const result = await run(command, args, { env, timeoutMs: probeTimeoutMs(env) });'
+        cases = {'0.3.31': (old, '', 'release-overlay'),
+                 '0.3.51-antigravity.0': (upstream, 'export const PROBE_TIMEOUT_MS = 30_000;\n', 'upstream-default'),
+                 '0.3.52': (upstream, 'export const PROBE_TIMEOUT_MS = 5_000;\n', None),
+                 '0.4.0': (old, '', None)}
+        for version, (probe, common, source) in cases.items():
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                plugin = home / '.local/share/pi-agent/plugins/pi-omnigent-plugin'
+                (plugin / 'src').mkdir(parents=True)
+                (plugin / 'package.json').write_text(json.dumps({'version': version}))
+                (plugin / 'src/installer.mjs').write_text('a\n' + probe + '\nb\n')
+                (plugin / 'src/common.mjs').write_text(common)
+                state = home / '.local/state/woow-release' / r.RELEASE
+                state.mkdir(parents=True)
+                module = load('startup_' + version.replace('.', '_').replace('-', '_'), script)
+                with patch.object(module.Path, 'home', return_value=home), contextlib.redirect_stdout(io.StringIO()):
+                    if source is None:
+                        with self.assertRaises(SystemExit):
+                            module.main()
+                        self.assertFalse((state / 'native-startup-overlay.json').exists())
+                        continue
+                    module.main()
+                report = json.loads((state / 'native-startup-overlay.json').read_text())
+                self.assertEqual((report['source'], report['probe_timeout_ms']), (source, 30000))
+                text = (plugin / 'src/installer.mjs').read_text()
+                self.assertEqual(report['installed_sha256'], hashlib.sha256(text.encode()).hexdigest())
+                self.assertEqual(module.NEW in text, version == '0.3.31')
+
+
+class EmqxBackport(unittest.TestCase):
+    def setUp(self):
+        self.backport = next(b for b in PROVENANCE['backports'] if b['repo'] == 'Woow_podman_emqx')
+        self.locked = (FIXTURES / 'emqx-unit-937ab4b.container').read_bytes()
+        self.upstream = (FIXTURES / 'emqx-unit-a0f1eac.container').read_bytes()
+
+    def test_the_backport_is_recorded_with_its_source_commit(self):
+        self.assertEqual(self.backport['line'], r.EMQX_CLEANUP)
+        self.assertEqual(self.backport['applies_to'], r.LOCK['sources']['Woow_podman_emqx'])
+        self.assertEqual(self.backport['source_commit'], 'a0f1eac0f2959f2843a1d26248787f6ca00e76ed')
+        self.assertEqual(self.backport['file'], 'quadlet/emqx.container')
+        # the fixtures are the upstream files: the locked unit and the unit at the source commit
+        self.assertEqual(git_blob(self.locked), self.backport['unit_blob'])
+        self.assertEqual(git_blob(self.upstream), '579b5fa3bb77da40d3f086f880a78169cf3de3c4')
+        self.assertEqual(self.upstream.decode().splitlines().count(r.EMQX_CLEANUP), 1)
+
+    def test_the_line_is_added_once_and_nothing_else_in_the_unit_changes(self):
+        text = self.locked.decode()
+        self.assertNotIn(r.EMQX_CLEANUP, text)
+        patched = r.backport_emqx_cleanup(text)
+        lines, before = patched.splitlines(keepends=True), text.splitlines(keepends=True)
+        self.assertEqual(lines.count(r.EMQX_CLEANUP + '\n'), 1)
+        at = lines.index(r.EMQX_CLEANUP + '\n')
+        self.assertEqual(lines[at - 1], '[Service]\n')  # where a0f1eac puts it
+        self.assertEqual(lines[:at] + lines[at + 1:], before)
+        self.assertEqual(r.backport_emqx_cleanup(patched), patched)
+        # an upstream unit that already has it (a28604d21cd9 and later) is left alone
+        self.assertEqual(r.backport_emqx_cleanup(self.upstream.decode()), self.upstream.decode())
+        for broken in (text.replace('[Service]\n', ''), text + '\n[Service]\nRestart=always\n'):
+            with self.assertRaises(SystemExit):
+                r.backport_emqx_cleanup(broken)
+
+    def test_patch_first_boot_applies_the_backport_to_the_locked_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sources = Path(tmp)
+            files = {
+                'Woow_podman_emqx/quadlet/emqx.container': self.locked.decode(),
+                'Woow_podman_emqx/config/acl.conf': '{deny, all}.\n',
+                'Woow_podman_opendesign/quadlet/open-design.container': '[Service]\nRestart=always\n',
+                'Woow_podman_odoo/scripts/common.sh': 'REPO_GATEWAY_IMAGE=old\n',
+                'Woow_podman_odoo/scripts/odoo-helpers.sh': '',
+                'Woow_podman_hermes/systemd/hermes-provision.service': 'ExecStart=woow-provision --wait 300\n',
+                'Woow_podman_nextcloud/systemd/nextcloud-cron.service': 'ExecStart=/bin/true\n'}
+            for name, text in files.items():
+                (sources / name).parent.mkdir(parents=True, exist_ok=True)
+                (sources / name).write_text(text)
+            with patch.object(r, 'SOURCES', sources), patch.object(r, 'run'):
+                r.patch_first_boot()
+                r.patch_first_boot()  # resume: still exactly one line
+            unit = (sources / 'Woow_podman_emqx/quadlet/emqx.container').read_text()
+        self.assertEqual(unit.splitlines().count(r.EMQX_CLEANUP), 1)
+        health = self.locked.decode().replace('HealthCmd=emqx ctl status', 'HealthCmd=curl -fsS --max-time 8 -o /dev/null '
+                                              'http://127.0.0.1:18093/status')
+        self.assertEqual(unit, r.backport_emqx_cleanup(health))
+
+
+class PiEntrance(unittest.TestCase):
+    def test_first_boot_maps_both_entrances_to_deploy_py_modes(self):
+        plan = json.loads((DIST / 'image/first-boot-plan.json').read_text())
+        gated = {e['id']: e for e in plan['account_gated']}
+        public, vpn = gated['piweb-public'], gated['piweb-vpn']
+        self.assertEqual((public['scope'], public['unit'], public['pi_mode']), ('system', r.PI_PUBLIC_UNIT, 'cloudflare'))
+        self.assertEqual((vpn['scope'], vpn['unit'], vpn['pi_mode']), ('user', r.PI_VPN_PROXY + '.service', 'vpn'))
+        self.assertEqual({e['pi_mode'] for e in gated.values() if 'pi_mode' in e}, set(r.PI_ENTRANCE_KEYS))
+        self.assertFalse({e['unit'] for e in gated.values()} & set(r.LEGACY_PI_UNITS))
+        self.assertEqual(plan['pi_entrance']['modes'], sorted(r.PI_ENTRANCE_KEYS))
+        self.assertEqual(plan['pi_entrance']['config'], '~/' + str(r.PI_ENTRANCE.relative_to(Path.home())))
+        self.assertNotIn('woowtech-piweb-gateway.service', json.dumps(plan))
+        self.assertNotIn('woowtech-piweb-gateway-vpn.service', json.dumps(plan))
+        build_plan = json.dumps(json.loads((DIST / 'image/build-plan.json').read_text()))
+        self.assertNotIn('woowtech-piweb-gateway.service', build_plan)
+
+    def test_deploy_arguments_follow_the_device_file(self):
+        self.assertEqual(r.deploy_args({'mode': 'cloudflare', 'cockpit_origin': 'https://c.example.com'}),
+                         ['--mode', 'cloudflare', '--cockpit-origin', 'https://c.example.com'])
+        self.assertEqual(r.deploy_args({'mode': 'vpn', 'cockpit_origin': 'https://c.example.com',
+                                        'vpn_origin': 'https://d.example.ts.net', 'tailnet_label': 'Lab'}),
+                         ['--mode', 'vpn', '--cockpit-origin', 'https://c.example.com', '--vpn-origin',
+                          'https://d.example.ts.net', '--tailnet-label', 'Lab'])
+
+    def test_deployed_mode_is_read_from_the_cockpit_state_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'pi-web-mode.json'
+            self.assertIsNone(r.deployed_pi_mode(state))
+            for mode in ('cloudflare', 'vpn'):
+                state.write_text(json.dumps({'schema': 1, 'mode': mode, 'cockpit_origin': 'https://c.example.com'}))
+                self.assertEqual(r.deployed_pi_mode(state), mode)
+            for text in (json.dumps({'schema': 1, 'mode': 'lan'}), '[]', 'not json'):
+                state.write_text(text)
+                with self.subTest(text=text), self.assertRaises(SystemExit):
+                    r.deployed_pi_mode(state)
+                with self.subTest(text=text), patch.object(r, 'PI_MODE_STATE', state), \
+                        patch.object(r, 'pi_entrance', return_value=None):
+                    self.assertFalse(r.pi_entrance_status()['passed'])  # verify reports it, never stops
+
+
+class Materials(unittest.TestCase):
+    def test_private_images_need_a_committed_checksum_index(self):
+        private = [i for i, rec in r.LOCK['images'].items() if rec['private_material']]
+        self.assertTrue(private)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(r, 'MATERIALS', None), \
+                patch.object(r, 'image_exists', return_value=False), patch.object(r, 'run') as command, \
+                patch.object(r.subprocess, 'Popen') as stream, self.assertRaises(SystemExit) as refused:
+            r.import_images(Path(tmp))
+        command.assert_not_called()
+        stream.assert_not_called()
+        self.assertIn(f'{len(private)} private images', str(refused.exception))
+
+
+if __name__ == '__main__':
+    unittest.main()

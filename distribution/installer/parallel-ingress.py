@@ -9,7 +9,10 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE = '2026.11.15-rc1'
+_release_spec = importlib.util.spec_from_file_location('woow_release', Path(__file__).with_name('woow-release.py'))
+_release = importlib.util.module_from_spec(_release_spec)
+_release_spec.loader.exec_module(_release)  # the one release this installer installs
+RELEASE = _release.RELEASE
 # Keep source staging separate from the primary installation's brand.json.
 STATE = Path.home() / '.local/state/woow-release' / RELEASE / 'parallel-ingress'
 _spec = importlib.util.spec_from_file_location('parallel_ingress_brands', ROOT / 'installer/brand_profile.py')

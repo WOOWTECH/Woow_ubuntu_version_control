@@ -53,7 +53,9 @@ class ReleaseSafety(unittest.TestCase):
             material = Path(tmp)
             (material / 'materials.json').write_text(json.dumps({'release': release.RELEASE, 'images': {ident: {'file': '../outside', 'sha256': 'bad'}}}))
             lock = {'images': {ident: {'private_material': True}}}
-            with patch.object(release, 'LOCK', lock), patch.object(release, 'image_exists', return_value=False), patch.object(release, 'run') as command:
+            # MATERIALS: the committed checksum index (a release without one refuses before any path is read)
+            with patch.object(release, 'LOCK', lock), patch.object(release, 'MATERIALS', {}), \
+                    patch.object(release, 'image_exists', return_value=False), patch.object(release, 'run') as command:
                 with self.assertRaisesRegex(SystemExit, 'checksum/path'):
                     release.import_images(material)
                 command.assert_not_called()

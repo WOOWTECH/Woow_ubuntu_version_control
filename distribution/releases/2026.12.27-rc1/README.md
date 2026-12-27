@@ -20,9 +20,10 @@ upstream versions go into the second image (all decisions:
 - [../../brand-materials/2026.12.27-rc1-dual-brand.json](../../brand-materials/2026.12.27-rc1-dual-brand.json):
   the Cockpit brand material bound to this lock (both brands).
 
-Status: candidate. `distribution/installer/woow-release.py` still installs
-2026.11.15-rc1. Switching the installer to this lock is phase 2 (validation on a
-clean machine).
+Status: candidate. `distribution/installer/woow-release.py` and both brand
+profiles now install this lock (phase 2); the open items are in
+[Known phase-2 work](#known-phase-2-work). It is not validated on a clean
+machine yet.
 
 ## Decisions (decided 2026-12-27)
 
@@ -105,7 +106,12 @@ installed package runs from a clean checkout at the commit.
   templates only in the filled-in Environment values (not recorded). The pinned
   commit keeps the same templates, but its `deploy.py` calls the LAN and VPN
   units legacy listeners and installs the public gateway or a VPN proxy
-  container instead.
+  container instead. The build installs none of them: each device chooses its
+  own Pi entrance in `~/.config/woow-release/pi-entrance.json`, and
+  `woow-release.py cockpit` runs the pinned `deploy.py` in that mode
+  (`cloudflare`: the public gateway, which needs Node.js 20 or later at
+  `/usr/bin/node`; `vpn`: the `woow-pi-vpn-proxy` container on the locked nginx
+  image ID). Without the file no Pi entrance is installed.
 - **Woow_podman__mcp_server**: 8 admins run images built from `a63ba8574a8d`,
   `odoo-mcp-admin` runs an image built from `b17fa3d7e4b4`. Both are recorded in
   `mcp_provenance`.
@@ -116,11 +122,13 @@ EMQX and Nextcloud stay pinned to what the reference machine runs until the
 reference machine is updated. Planned swaps:
 
 - **EMQX stays on `937ab4b15fb7`** (the reference machine also has a
-  hand-added cleanup line, which the build does not re-apply). Planned swap:
-  `a28604d21cd9`, the PR #18 merge on main. PR #18 packages that cleanup line;
-  the commit also contains PR #19 (settings engine 2.0.8), which needs Cockpit
-  2026.12.27.1 (`f6f74cd53efb`) installed first. Order: Cockpit
-  2026.12.27.1, then EMQX.
+  hand-added cleanup line, which the build does not re-apply). Until the swap
+  the build adds the exact upstream line from PR #18 as a recorded backport
+  (see [Backports](#backports)). Planned swap: `a28604d21cd9`, the PR #18 merge
+  on main. PR #18 packages that cleanup line; the commit also contains PR #19
+  (settings engine 2.0.8), which needs Cockpit 2026.12.27.1 (`f6f74cd53efb`)
+  installed first. Order: Cockpit 2026.12.27.1, then EMQX. EMQX main is now
+  `25a2352d24a7` (PR #20, settings only).
 - **Nextcloud stays on `19a76095e00f`**: that commit is on `maint/image-v1`
   (the commit just before the PR #13 merge), so it stays reachable. It is also
   the head of open draft PR #7, which targets main. Main is 13 commits past
@@ -141,11 +149,25 @@ reference machine. Each one becomes a GitHub change or is dropped.
 
 | Host-local edit | Status |
 | --- | --- |
-| EMQX: the cleanup line `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance` | resolved upstream by Woow_podman_emqx #18 (`a28604d21cd9`); it arrives with the planned EMQX swap |
-| code-server: an extra `WOOW_CONNECTOR_DATA_DIR` environment line (value not recorded) | pending: GitHub change or drop |
-| code-server: the image referenced by digest instead of the local tag (same image ID) | pending: GitHub change or drop |
-| Cockpit: the two apps-page files above (`app-settings.js`, `apps.css` from `29befbc91173`) | pending: GitHub change or drop |
-| Cockpit Pi Web: the 2026-11-13 LAN and VPN gateway units above (the pinned Cockpit treats them as legacy) | pending: GitHub change or drop |
+| EMQX: the cleanup line `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance` | fixed upstream by Woow_podman_emqx #18 (`a0f1eac0f295`, merged as `a28604d21cd9`); the build applies the exact upstream line as a backport until the swap ([Backports](#backports)) |
+| code-server: an extra `WOOW_CONNECTOR_DATA_DIR` environment line (value not recorded) | dropped: a device-local connector folder |
+| code-server: the image referenced by digest instead of the local tag (same image ID) | dropped: the installer pins every image by ID |
+| Cockpit: the two apps-page files above (`app-settings.js`, `apps.css` from `29befbc91173`) | dropped for the first image: fixed upstream in Cockpit 2026.12.27.1 (`f6f74cd53efb`) |
+| Cockpit Pi Web: the 2026-11-13 LAN and VPN gateway units above (the pinned Cockpit treats them as legacy) | dropped: retired upstream; each device installs its own Pi entrance with the pinned `deploy.py` |
+
+## Backports
+
+One upstream fix is applied by the build on top of a locked commit
+(`backports` in [provenance.json](provenance.json)):
+
+- **EMQX cleanup line**: `woow-release.py` adds
+  `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok`
+  right after `[Service]` in `quadlet/emqx.container` of `937ab4b15fb7`, the
+  line exactly as Woow_podman_emqx `a0f1eac0f295` (PR #18) has it. Nothing else
+  in the unit changes, and a template that already has the line is left as it
+  is, so the backport stops doing anything after the swap. Without it a stop
+  that never finished (for example at shutdown) leaves the broker's namespace
+  joiners behind and every later broker start exits 125.
 
 ## Remote access: RustDesk and Tailscale
 
@@ -218,17 +240,22 @@ incomplete.
 
 ## Known phase-2 work
 
-- `woow-release.py` is pinned to 2026.11.15-rc1 (`RELEASE`), and so are the
-  brand profiles.
-- The MCP step installs all nine admins from one checkout. The unsigned path
-  requires each image's revision label to equal that checkout, so
-  `odoo-mcp-admin` needs its own checkout at `b17fa3d7e4b4`.
-- The native installer at v0.2.27 would install Claude Code 2.1.296 and
-  Codex 0.162.1. Decided 2026-12-27: the image keeps 2.1.346 and 0.177.4, so
-  the build overrides those pins (not implemented yet).
-- `distribution/image/build-plan.json` steps marked `pending-new-lock`.
-  `remote-tailscale` and `remote-rustdesk` must install exactly the versions
-  and sha256 above.
+Done in phase 2: `woow-release.py` (`RELEASE`) and both brand profiles use this
+lock; `odoo-mcp-admin` gets its own checkout at `b17fa3d7e4b4` (the other eight
+admins keep `a63ba8574a8d`); after the native installer the build runs `npm ci`
+from the committed lockfiles in [native-clis/](native-clis/) (Claude Code
+2.1.346, Codex 0.177.4); `remote-tailscale` and `remote-rustdesk` install the
+versions above after checking size and sha256; the Pi entrance follows the
+upstream `deploy.py` modes. Still open:
+
+- `distribution/image/build-plan.json` steps marked `pending-new-lock`
+  (woowtechbot, MCP edge, watchdog, Headscale ngrok, Apporo ingress).
+- `materials.json` for the private images.
+- The source overlays and smoke checks were written against the
+  2026.11.15-rc1 commits; the first build-machine run checks them against these.
+- A `cloudflare` Pi entrance needs Node.js 20 or later at `/usr/bin/node`;
+  Ubuntu 24.04 ships 18 and the reference machine's Node.js 20 package is not in
+  this lock. A `vpn` entrance and devices without an entrance are not affected.
 
 ## How to re-check
 

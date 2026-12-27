@@ -361,8 +361,13 @@ and `ssh-host-keys-absent` as a warning on that device; record the exception.
   in the image (from the build machine's last Pi Web start) never serve on a device:
   each device gets its own at its first Pi Web start, and new ones at every restart.
   `verify.py static` fails `piweb-preview-key-rotation` when the kept Pi Web launcher
-  no longer replaces the keys before it starts (it looks for a call statement in the
-  launcher's code: a call that is commented out or only in a string does not count).
+  no longer replaces the keys before it starts. The check is a heuristic, not a
+  JavaScript parser: it looks for a call statement of `preparePreviewSecrets` at the
+  start of a statement in the launcher's code. A call that is commented out or only in
+  a string does not count, and neither does a definition (also one with its brace on
+  the next line), an export or a method of another object (`x.preparePreviewSecrets(`);
+  a launcher that calls the function in another way therefore fails the check and
+  needs a look by hand.
   Seal must not delete these files: Pi Web refuses to start without them. The
   server-action key (`encryptionKey` in
   `.next/server/server-reference-manifest.json`) is a per-build value that nothing

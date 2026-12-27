@@ -8,9 +8,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 BRANDS = ('woowtech', 'apporo')
 COCKPIT_REPOSITORY = 'https://github.com/WOOWTECH/Woow_cockpit.git'
-OVERLAYS = frozenset(('scripts/manage.py', 'backup/manifest.json',
-                      'pi-web-integration/woowtech-piweb-gateway.service',
-                      'pwa-gateway/woow-cockpit-pwa.container'))
+# The Pi entrance is installed by the pinned deploy.py without source edits (no gateway unit overlay).
+OVERLAYS = frozenset(('scripts/manage.py', 'backup/manifest.json', 'pwa-gateway/woow-cockpit-pwa.container'))
 
 
 def sha256(path):

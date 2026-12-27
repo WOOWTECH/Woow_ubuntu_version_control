@@ -2,6 +2,7 @@
 """Read-only inventory for an EXISTING device; never adopts, stops or upgrades services."""
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,9 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+_release_spec = importlib.util.spec_from_file_location('woow_release', Path(__file__).with_name('woow-release.py'))
+_release = importlib.util.module_from_spec(_release_spec)
+_release_spec.loader.exec_module(_release)  # the one release this installer installs
 
 
 def query(args):
@@ -97,7 +101,7 @@ def audit(lock):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--lock', type=Path, default=ROOT / 'releases/2026.11.15-rc1/lock.json')
+    parser.add_argument('--lock', type=Path, default=ROOT / 'releases' / _release.RELEASE / 'lock.json')
     parser.add_argument('--output', type=Path, required=True,
                         help='New private report file (existing paths are refused).')
     args = parser.parse_args()

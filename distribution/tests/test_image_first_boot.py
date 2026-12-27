@@ -355,6 +355,17 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(lib.ssh_setting(plan, record), 'on')
         self.assertEqual(lib.ssh_setting(self.plan, record), 'off')
 
+    def test_each_device_gets_its_own_rustdesk_password_kept_only_in_the_handover(self):
+        self.boot().run()
+        [command] = [c for c in self.runner.calls if c[:2] == ['rustdesk', '--password']]
+        password = command[2]
+        handover = self.root / fb.HANDOVER / 'device-handover.json'
+        self.assertEqual(json.loads(handover.read_text())['rustdesk_password'], password)
+        self.assertGreaterEqual(len(password), 16)
+        holders = [p for p in self.root.rglob('*') if p.is_file() and password in p.read_text(errors='ignore')]
+        self.assertEqual(holders, [handover])  # nowhere else on the disk
+        self.assertNotEqual(fb.new_password(), fb.new_password())  # random per device, never derived
+
     def test_cloned_rustdesk_id_is_refused(self):
         self.runner.rustdesk_id = '123456789'
         with self.assertRaises(fb.Failure):

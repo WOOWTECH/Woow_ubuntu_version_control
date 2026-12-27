@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Verify the native host remains connected and all three CLIs are detected."""
+import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import time
 
+_release_spec = importlib.util.spec_from_file_location('woow_release', Path(__file__).with_name('woow-release.py'))
+_release = importlib.util.module_from_spec(_release_spec)
+_release_spec.loader.exec_module(_release)  # the one release this installer installs
+
 
 def main():
     os.umask(0o077)
     root = Path.home() / '.local/share/pi-agent'
-    state = Path.home() / '.local/state/woow-release/2026.11.15-rc1'
+    state = Path.home() / '.local/state/woow-release' / _release.RELEASE
     proof = json.loads((root / 'data/omnigent-plugin/connection.json').read_text())
     deadline = time.monotonic() + 240
     while True:

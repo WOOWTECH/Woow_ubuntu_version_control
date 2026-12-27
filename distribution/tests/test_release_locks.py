@@ -159,18 +159,41 @@ class ReleaseLocks(unittest.TestCase):
     def test_host_local_changes_are_never_reapplied(self):
         # Decided 2026-12-27: the build never re-applies a hand edit of the reference machine. Each
         # one becomes a GitHub change or is dropped, so each records which of the two it is waiting for.
-        statuses = ('pending: GitHub change or drop', 'resolved upstream by ')
+        statuses = ('pending: GitHub change or drop', 'resolved upstream by ', 'fixed upstream by ', 'dropped')
         for name in locks():
             path = RELEASES / name / 'provenance.json'
             if not path.exists():
                 continue
             provenance = json.loads(path.read_text())
             edits = [e for entry in provenance['sources'].values() for e in entry.get('host_local_changes', [])]
-            edits += [e for entry in provenance['sources'].values() for e in entry.get('older_components', [])
-                      if 'status' in e]
+            # every older component too: one without a status would pass unseen
+            edits += [e for entry in provenance['sources'].values() for e in entry.get('older_components', [])]
             for edit in edits:
                 with self.subTest(release=name, edit=edit['what']):
                     self.assertTrue(edit.get('status', '').startswith(statuses), edit.get('status'))
+
+    def test_first_image_decisions_for_the_host_local_edits(self):
+        # Decided 2026-12-27 for the first image: each edit is dropped, or fixed upstream and backported by the build.
+        sources = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())['sources']
+
+        def status(repo, key, start):
+            [entry] = [e for e in sources[repo][key] if e['what'].startswith(start)]
+            return entry['status']
+
+        code_server = sources['Woow_podman_code_server_package']['host_local_changes']
+        self.assertEqual(len(code_server), 2)
+        for entry in code_server:
+            self.assertTrue(entry['status'].startswith('dropped: '), entry['what'])
+        self.assertIn('WOOW_CONNECTOR_DATA_DIR', ' '.join(e['what'] for e in code_server))
+        apps = status('Woow_cockpit', 'host_local_changes', 'apps page')
+        self.assertTrue(apps.startswith('dropped for the first image'))
+        self.assertIn('2026.12.27.1 (f6f74cd53efb)', apps)
+        for start in ('Pi Web gateway system units', 'Pi Web gateway program'):
+            self.assertTrue(status('Woow_cockpit', 'older_components', start).startswith('dropped: '), start)
+        emqx = status('Woow_podman_emqx', 'host_local_changes', 'emqx.container')
+        self.assertTrue(emqx.startswith('fixed upstream by Woow_podman_emqx #18 (a0f1eac0f295'))
+        self.assertIn('backport', emqx)
+        self.assertIn('25a2352d24a7', emqx)
 
     def test_remote_access_packages_are_pinned(self):
         # Delivered devices are maintained through RustDesk or Tailscale (no SSH), so the

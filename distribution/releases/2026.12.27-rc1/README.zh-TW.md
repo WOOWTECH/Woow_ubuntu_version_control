@@ -15,8 +15,8 @@
 - [../../brand-materials/2026.12.27-rc1-dual-brand.json](../../brand-materials/2026.12.27-rc1-dual-brand.json)：
   綁定這份版本鎖的 Cockpit 品牌素材（兩個品牌都有）。
 
-狀態：候選版。`distribution/installer/woow-release.py` 目前還是安裝 2026.11.15-rc1。
-把安裝程式換成這份版本鎖，是第二階段（在乾淨機器上驗證）的工作。
+狀態：候選版。`distribution/installer/woow-release.py` 和兩份品牌設定已經改成安裝這份版本鎖（第二階段）；
+還沒做完的見[第二階段要處理的事](#第二階段要處理的事)。還沒在乾淨機器上驗證。
 
 ## 已決定的事項（2026-12-27 決定）
 
@@ -92,9 +92,11 @@
 EMQX 和 Nextcloud 固定在參考機現在跑的版本，參考機更新之前都不換。預定要換的版本：
 
 - **EMQX 固定在 `937ab4b15fb7`**（參考機另外手動加了一行清理指令，建置時不照做）。
+  換版之前，建置時會把 PR #18 上游那一行原封不動補上，並記錄成補丁（見[補丁](#補丁)）。
   預定換成 `a28604d21cd9`，也就是 main 上合併 PR #18 的 commit。PR #18 把那一行清理指令正式做進套件；
   這個 commit 也包含 PR #19（設定引擎 2.0.8），而設定引擎 2.0.8 需要先裝好 Cockpit 2026.12.27.1
-  （`f6f74cd53efb`）。順序：先換 Cockpit 2026.12.27.1，再換 EMQX。
+  （`f6f74cd53efb`）。順序：先換 Cockpit 2026.12.27.1，再換 EMQX。EMQX 的 main 現在是
+  `25a2352d24a7`（PR #20，只有設定）。
 - **Nextcloud 固定在 `19a76095e00f`**：這個 commit 在 `maint/image-v1` 上
   （PR #13 合併前的那個 commit），會一直留在那條分支上。它也剛好是草稿 PR #7 的最新版，
   但 PR #7 是要合進 main，而 main 已經比兩者的共同起點多了 13 個 commit，裡面有參考機沒在跑的變更。
@@ -109,11 +111,26 @@ EMQX 和 Nextcloud 固定在參考機現在跑的版本，參考機更新之前�
 
 | 參考機上的手動修改 | 狀態 |
 | --- | --- |
-| EMQX：清理指令 `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance` | 上游已解決：Woow_podman_emqx #18（`a28604d21cd9`），跟著預定的 EMQX 換版一起進來 |
-| code-server：多一行 `WOOW_CONNECTOR_DATA_DIR` 環境變數（值不記錄） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
-| code-server：映像改用雜湊指定，不用本機的標籤（映像 ID 相同） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
-| Cockpit：上面說的應用頁兩個檔（`app-settings.js`、`apps.css`，來自 `29befbc91173`） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
-| Cockpit Pi Web：上面說的 2026-11-13 區網和 VPN 入口服務（固定的 Cockpit 把它們當成舊入口） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
+| EMQX：清理指令 `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance` | 上游已修好：Woow_podman_emqx #18（`a0f1eac0f295`，合併成 `a28604d21cd9`）；換版之前由建置補上上游原本那一行（見[補丁](#補丁)） |
+| code-server：多一行 `WOOW_CONNECTOR_DATA_DIR` 環境變數（值不記錄） | 捨棄：這是參考機自己的連接器資料夾 |
+| code-server：映像改用雜湊指定，不用本機的標籤（映像 ID 相同） | 捨棄：安裝程式本來就用映像 ID 固定每個映像 |
+| Cockpit：上面說的應用頁兩個檔（`app-settings.js`、`apps.css`，來自 `29befbc91173`） | 第一版母片捨棄：上游已在 Cockpit 2026.12.27.1（`f6f74cd53efb`）修好 |
+| Cockpit Pi Web：上面說的 2026-11-13 區網和 VPN 入口服務（固定的 Cockpit 把它們當成舊入口） | 捨棄：上游已退役；每台設備用固定的 `deploy.py` 裝自己的 Pi 入口 |
+
+## 補丁
+
+建置時在固定的 commit 上面補一項上游修正（記在 [provenance.json](provenance.json) 的 `backports`）：
+
+- **EMQX 清理指令**：`woow-release.py` 在 `937ab4b15fb7` 的 `quadlet/emqx.container` 裡、`[Service]`
+  的下一行加上 `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok`，
+  跟 Woow_podman_emqx `a0f1eac0f295`（PR #18）那一行一模一樣。檔案的其他地方都不動；已經有這一行的
+  檔案就不改，所以換版之後這個補丁自然不再作用。少了這一行，沒有正常結束的停止（例如關機時）會留下
+  broker 的命名空間容器，之後每次啟動 broker 都會失敗（exit 125）。
+
+每台設備的 Pi 入口：每台設備在 `~/.config/woow-release/pi-entrance.json` 選擇自己的入口，
+`woow-release.py cockpit` 用固定的 `deploy.py` 以那個模式安裝（`cloudflare`：公開入口，需要
+`/usr/bin/node` 為 Node.js 20 以上；`vpn`：`woow-pi-vpn-proxy` 容器，用版本鎖裡的 nginx 映像 ID）。
+沒有這個檔案就不裝 Pi 入口。
 
 ## 遠端維護：RustDesk 和 Tailscale
 
@@ -173,13 +190,18 @@ woowtechbot 映像是本機自建的私有映像，裡面有 Google Antigravity�
 
 ## 第二階段要處理的事
 
-- `woow-release.py` 和品牌設定還固定在 2026.11.15-rc1（`RELEASE`）。
-- MCP 步驟用同一個資料夾裝 9 個管理容器，而且沒簽章時要求每個映像的 revision 標籤等於
-  那個資料夾的 commit，所以 `odoo-mcp-admin` 需要自己一個 `b17fa3d7e4b4` 的資料夾。
-- v0.2.27 的原生安裝程式會裝 Claude Code 2.1.296 和 Codex 0.162.1。2026-12-27 決定：
-  母片保留 2.1.346 和 0.177.4，所以建置時要蓋掉這兩個預設版本（還沒做）。
-- `distribution/image/build-plan.json` 裡標成 `pending-new-lock` 的步驟；
-  `remote-tailscale` 和 `remote-rustdesk` 要裝的正是上面的版本和 sha256。
+第二階段已經做好的：`woow-release.py`（`RELEASE`）和兩份品牌設定改用這份版本鎖；`odoo-mcp-admin`
+有自己一個 `b17fa3d7e4b4` 的資料夾（另外 8 個還是 `a63ba8574a8d`）；原生安裝程式之後，建置用
+[native-clis/](native-clis/) 裡提交的 npm 檔案跑 `npm ci`（Claude Code 2.1.346、Codex 0.177.4）；
+`remote-tailscale` 和 `remote-rustdesk` 先核對大小和 sha256 再安裝上面的版本；Pi 入口改用上游
+`deploy.py` 的模式。還沒做完的：
+
+- `distribution/image/build-plan.json` 裡標成 `pending-new-lock` 的步驟（woowtechbot、MCP 入口、
+  看門狗、Headscale ngrok、Apporo 入口）。
+- 私有映像的 `materials.json`。
+- 來源修改和冒煙檢查是照 2026.11.15-rc1 的 commit 寫的；第一次在建置機上跑時才會對這些 commit 檢查。
+- `cloudflare` 模式的 Pi 入口需要 `/usr/bin/node` 為 Node.js 20 以上；Ubuntu 24.04 內建 18，
+  參考機上的 Node.js 20 套件不在這份版本鎖裡。`vpn` 模式和沒有入口的設備不受影響。
 
 ## 怎麼重新檢查
 
