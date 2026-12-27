@@ -19,6 +19,7 @@ def load(name, filename):
 
 seal = load('golden_seal', 'seal.py')
 verify = load('golden_verify', 'verify.py')
+build = load('golden_build_for_verify', 'build.py')  # scoped_first_boot_plan: the plan a CI-scoped image installs
 lib = seal.lib
 
 BUILD_ID = '0123456789abcdef0123456789abcdef'
@@ -1066,6 +1067,102 @@ class DynamicUserManagerPamTests(unittest.TestCase):
         self.assertEqual(self.checks()[verify.PAM_CHECK]['status'], 'warn')
         (self.root / lib.PAM_SYSTEMD_USER).write_text('account required pam_permit.so\n')
         self.assertEqual(self.checks()[verify.PAM_CHECK]['status'], 'warn')
+
+
+class DynamicCiScopeTests(unittest.TestCase):
+    """verify.py dynamic on a device flashed from a CI-scoped image (build.py --ci-scope, CI virtual machines only):
+    what the scope does not install is named, never failed; every other device is checked as before."""
+
+    setUp = DynamicSshTests.setUp  # the same flashed device after its first boot
+    PLAN = lib.load_json(IMAGE / 'first-boot-plan.json')
+
+    def scoped(self, scope, image=True, seal=True, plan=True):
+        """Record the scope the way build.py (image.json, the installed plan) and seal.py (the seal record) do."""
+        if image:
+            write(self.root, 'etc/woow-image/image.json', json.dumps({'release': 'r', 'ci_scope': scope}))
+        if seal:
+            write(self.root, lib.SEAL_RECORD, json.dumps(dict(self.seal, ci_scope=scope)))
+        return build.scoped_first_boot_plan(self.PLAN, scope) if plan else self.PLAN
+
+    def checks(self, plan=None, secrets='', secrets_exit=0, down=()):
+        asked = []
+
+        class Device:
+            def run(self, args, **kw):
+                if args[:3] == ['podman', 'secret', 'ls']:
+                    return subprocess.CompletedProcess(args, secrets_exit, secrets, '')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+        def http(url):
+            name = next(n for n, u in verify.HTTP.items() if u == url)
+            asked.append(name)
+            return 'URLError' if name in down else 200
+
+        ctx = verify.Context(self.root, user='woow', home='home/woow', runner=Device(), plan=plan or self.PLAN)
+        return {c['name']: c for c in verify.dynamic_checks(ctx, http=http)['checks']}, asked
+
+    def test_a_device_of_a_normal_image_answers_on_every_entry_point(self):
+        checks, asked = self.checks(secrets='app-db\n', down=('litellm',))
+        self.assertEqual(asked, list(verify.HTTP))
+        self.assertEqual((checks['http-entry-points']['status'], checks['http-entry-points']['detail']),
+                         ('fail', 'litellm=URLError'))
+        self.assertEqual(checks['ci-scoped-image']['status'], 'pass')
+        self.assertEqual(checks['podman-secrets-created']['status'], 'pass')
+        self.assertFalse([name for name, c in checks.items() if 'outside_ci_scope' in c])
+        checks, _ = self.checks()  # no service secret on a device that installs every application
+        self.assertEqual(checks['podman-secrets-created']['status'], 'fail')
+
+    def test_stage2_asks_only_for_the_applications_of_its_scope(self):
+        plan = self.scoped('stage2')
+        checks, asked = self.checks(plan, secrets='emqx-dashboard\nn8n-db\n')
+        self.assertEqual(asked, ['cockpit', 'emqx', 'n8n', 'pi-web'])
+        check = checks['http-entry-points']
+        self.assertEqual((check['status'], check['outside_ci_scope']), ('pass', ['ha', 'nextcloud', 'odoo', 'litellm']))
+        self.assertEqual(check['detail'], 'not asked, outside CI scope stage2: ha, nextcloud, odoo, litellm')
+        self.assertEqual(checks['ci-scoped-image']['status'], 'warn')
+        self.assertEqual(checks['podman-secrets-created']['status'], 'pass')
+        self.assertNotIn('outside_ci_scope', checks['podman-secrets-created'])
+        # an application of the scope, Cockpit and Pi Web still have to answer; its packages need their secrets
+        for down in ('emqx', 'n8n', 'cockpit', 'pi-web'):
+            check = self.checks(plan, secrets='emqx-dashboard\n', down=(down,))[0]['http-entry-points']
+            self.assertEqual(check['status'], 'fail', down)
+            self.assertTrue(check['detail'].startswith(down + '=URLError; not asked'), check['detail'])
+        self.assertEqual(self.checks(plan)[0]['podman-secrets-created']['status'], 'fail')
+
+    def test_stage1_installs_no_application(self):
+        plan = self.scoped('stage1')
+        checks, asked = self.checks(plan)
+        self.assertEqual(asked, ['cockpit', 'pi-web'])
+        self.assertEqual(checks['http-entry-points']['outside_ci_scope'],
+                         ['ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'])
+        check = checks['podman-secrets-created']
+        self.assertEqual((check['status'], check['outside_ci_scope']), ('pass', [verify.NO_APPLICATION]))
+        self.assertIn('CI scope stage1 installs no application', check['detail'])
+        self.assertEqual(self.checks(plan, secrets_exit=125)[0]['podman-secrets-created']['status'], 'fail')
+        self.assertEqual(self.checks(plan, down=('pi-web',))[0]['http-entry-points']['status'], 'fail')
+
+    def test_a_scope_that_the_records_do_not_agree_on_changes_nothing(self):
+        for missing in ('image', 'seal', 'plan'):
+            with self.subTest(missing=missing):
+                self.setUp()
+                plan = self.scoped('stage2', **{missing: False})
+                checks, asked = self.checks(plan, secrets='emqx-dashboard\n')
+                self.assertEqual(asked, list(verify.HTTP))
+                self.assertEqual(checks['ci-scoped-image']['status'], 'warn')
+                self.assertIn('do not name the same one', checks['ci-scoped-image']['detail'])
+                self.assertFalse([name for name, c in checks.items() if 'outside_ci_scope' in c])
+        self.setUp()
+        self.scoped('stage1')
+        checks, asked = self.checks(self.scoped('stage2', image=False, seal=False))  # stage1 records, stage2 plan
+        self.assertEqual(asked, list(verify.HTTP))
+        self.assertEqual(checks['podman-secrets-created']['status'], 'fail')
+
+    def test_an_apps_step_without_apps_installs_every_application(self):
+        plan = self.scoped('stage2')
+        plan['user_steps'] = [dict(s, args=[]) if s.get('release_action') == 'apps' else s for s in plan['user_steps']]
+        checks, asked = self.checks(plan, secrets='x\n')
+        self.assertEqual(asked, list(verify.HTTP))
+        self.assertNotIn('outside_ci_scope', checks['http-entry-points'])
 
 
 class AcceptanceChecklistTests(unittest.TestCase):
