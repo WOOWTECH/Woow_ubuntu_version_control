@@ -225,6 +225,12 @@ def facts(user=SERVICE_USER):
         out['containers'] = None
     code, text, _ = run(['podman', 'secret', 'ls', '--noheading', '--format', '{{.Name}}'], user=user)
     out['podman_secret_names'] = sorted(text.split()) if code == 0 else None
+    # G5: hashes of the values (never the values), to show the device made its own
+    out['podman_secret_sha256'] = {}
+    for name in out['podman_secret_names'] or []:
+        code, value, _ = run(['podman', 'secret', 'inspect', '--showsecret', '--format', '{{.SecretData}}', name], user=user)
+        if code == 0:
+            out['podman_secret_sha256'][name] = sha256(value.strip())
     out['tailscale'] = tailscale_state()
     out['rustdesk'] = rustdesk_state()
     cloud = Path('/var/lib/cloud')
@@ -294,7 +300,13 @@ def build_checks(user=SERVICE_USER):
     entry = pwd.getpwnam(user)
     home = Path(entry.pw_dir)
     out = {}
-    code, text, _ = run(['podman', 'ps', '-a', '--format', '{{.Names}}\t{{.Status}}'], user=user)
+    # B5 as an operator checks it: after the containers with a health check have finished starting
+    deadline = time.monotonic() + 15 * 60
+    while True:
+        code, text, _ = run(['podman', 'ps', '-a', '--format', '{{.Names}}\t{{.Status}}'], user=user)
+        if code != 0 or '(starting)' not in text or time.monotonic() > deadline:
+            break
+        time.sleep(15)
     out['B5_containers'] = [line.split('\t') for line in text.splitlines()] if code == 0 else None
     out['B6_first_boot_enabled'] = run(['systemctl', 'is-enabled', 'woow-first-boot.service'])[1].strip()
     out['B6_image_json'] = Path('/etc/woow-image/image.json').is_file()
@@ -620,6 +632,50 @@ def step_logs(user, scrub, lines=80):
     return scrub('\n'.join(text) + '\n')
 
 
+def scoped_apps(plan_path=TOOLS / 'first-boot-plan.json'):
+    """The packages a CI-scoped image installs: the --apps of its first-boot apps step ([] for stage 1)."""
+    try:
+        plan = json.loads(Path(plan_path).read_text())
+    except (OSError, ValueError):
+        return []
+    for step in plan.get('user_steps', []):
+        args = [str(a) for a in step.get('args') or []]
+        if step.get('release_action') == 'apps' and '--apps' in args:
+            return args[args.index('--apps') + 1:]
+    return []
+
+
+def app_smoke(user, apps, scrub):
+    """Each package's own tests/smoke.sh through the release installer's smoke.py, as the service account.
+    Images a smoke test pulls (EMQX's pinned MQTT client) are removed again afterwards and named, so the
+    later checks of this device see the images of the golden image only."""
+    entry = pwd.getpwnam(user)
+    home = Path(entry.pw_dir)
+    repo = home / '.local/share/woow-image/repo'
+    before = run(['podman', 'images', '--no-trunc', '--format', '{{.ID}}'], user=user)[1].split()
+    started = time.monotonic()
+    code, text, err = run(['python3', repo / 'distribution/installer/smoke.py', '--apps', *apps], user=user, timeout=3000)
+    out = {'apps': apps, 'exit_code': code, 'seconds': int(time.monotonic() - started),
+           'output_tail': scrub(text)[-2000:], 'stderr_tail': scrub(err)[-2000:]}
+    states = sorted(home.glob('.local/state/woow-release/*/smoke-results.json'))
+    if states:
+        try:
+            out['results'] = json.loads(states[-1].read_text())
+        except ValueError:
+            out['results'] = None
+        out['checks'] = {}
+        for app in apps:
+            log = states[-1].parent / f'smoke-{app}.log'
+            lines = [line.strip() for line in read(log).splitlines() if re.match(r'\s*(PASS|FAIL|ok|not ok)\b', line)]
+            out['checks'][app] = scrub('\n'.join(lines[-80:]))
+    after = run(['podman', 'images', '--no-trunc', '--format', '{{.ID}}'], user=user)[1].split()
+    pulled = sorted(set(after) - set(before))
+    for image in pulled:
+        run(['podman', 'rmi', '--force', image], user=user)
+    out['images_pulled_by_the_smoke_tests_and_removed'] = [i.removeprefix('sha256:')[:12] for i in pulled]
+    return out
+
+
 def device_hook(user=SERVICE_USER):
     started = time.monotonic()
     deadline = started + 20 * 60  # settling; the runner allows each boot well over this (device.sh run_boot)
@@ -681,6 +737,12 @@ def device_hook(user=SERVICE_USER):
             report['gates'] = gate_tests(user, functional=True)
             report['negative'] = negative_tests(user)
             note('gates and negative tests done')
+            apps = scoped_apps()
+            if apps:
+                note('smoke checks: ' + ' '.join(apps))
+                report['smoke'] = app_smoke(user, apps, scrub)
+                write('device.json', report)
+                note('smoke checks done')
         else:
             report['gates'] = gate_tests(user, functional=False)
         report['canary'] = canary_search()

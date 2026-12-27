@@ -21,7 +21,40 @@ from pathlib import Path
 import re
 import sys
 
-STAGE1_APPS_OUT_OF_SCOPE = ('ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm')
+# verify.py http-entry-points names of the applications outside each stage
+APPS_OUT_OF_SCOPE = {1: ('ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'),
+                     2: ('ha', 'nextcloud', 'odoo', 'litellm')}
+# stage 2 (build.py --ci-scope stage2): packages whose images are all public, with their checklist row
+STAGE_PACKAGES = {
+    2: {'emqx': ('H3', 'EMQX', ('woow-emqx', 'woow-emqx-entrance'),
+                 'the Clients page with Home Assistant connected needs Home Assistant (private image)'),
+        'n8n': ('H4', 'n8n', ('n8n', 'n8n-worker', 'n8n-webhook', 'n8n-runners', 'n8n-worker-runners', 'n8n-postgres',
+                              'n8n-valkey'),
+                'the owner setup and a manual test workflow need a browser'),
+        'woow-code-server': ('H13', 'code-server', ('code-server',),
+                             'the editor page needs a browser (the smoke test posts the device password to /login)')},
+}
+# H rows no stage covers, and why
+H_NOT_COVERED = {
+    'H2': 'Home Assistant runs a private image (homeassistant), never pulled in public CI',
+    'H5': 'LiteLLM runs a private image (litellm), never pulled in public CI',
+    'H6': 'Hermes runs a private image (hermes-agent), never pulled in public CI',
+    'H7': 'Open Design runs a private image (open-design), never pulled in public CI',
+    'H8': 'Omnigent runs a private image (omnigent-runner), never pulled in public CI',
+    'H9': 'Nextcloud runs a private image (nextcloud-app), never pulled in public CI',
+    'H10': 'Odoo runs private images (odoo18-web, odoo18-db), never pulled in public CI',
+    'H11': 'Headscale runs private images (headscale, headplane), never pulled in public CI',
+    'H12': 'the Cloudflare tunnel web GUI runs a private image (woow-cf-tunnel), never pulled in public CI',
+    'H14': 'the MCP management containers run private images (*-mcp-admin), never pulled in public CI',
+    'H15': 'MCP edge is a build component (component-mcp-edge) outside the CI scopes',
+    'H17': 'internal-only image; never built or pulled in public CI',
+    'H19': 'the backup catalog (release-backup-catalog) lists every application; outside the CI scopes',
+    'H20': 'the health-check watchdog is a build component (component-hc-watchdog) outside the CI scopes',
+}
+# containers named by H_NOT_COVERED as private (checked against the lock by the unit tests)
+H_PRIVATE_CONTAINERS = {'H2': ('homeassistant',), 'H5': ('litellm',), 'H6': ('hermes-agent',), 'H7': ('open-design',),
+                        'H8': ('omnigent-runner',), 'H9': ('nextcloud-app',), 'H10': ('odoo18-web', 'odoo18-db'),
+                        'H11': ('headscale', 'headplane'), 'H12': ('woow-cf-tunnel',), 'H17': ('woowtechbot',)}
 KNOWN_LOCK_GAPS = {
     '2026.11.15-rc1': {
         'piweb-preview-key-rotation': 'release 2026.11.15-rc1 pins Pi Web 0.10.0, which keeps the preview keys of its '
@@ -93,7 +126,7 @@ class Checklist:
 
 
 def verify_report_rows(checklist, ident, title, step, code, report, mode):
-    """One row for a verify.py report: failures explained by stage 1 or a known lock gap are named, not hidden."""
+    """One row for a verify.py report: failures explained by the stage or a known lock gap are named, not hidden."""
     if report is None:
         checklist.ok(ident, title, None, step, f'no verify.py {mode} output (exit {code})')
         return
@@ -106,10 +139,11 @@ def verify_report_rows(checklist, ident, title, step, code, report, mode):
             gaps.append(name)
         elif checklist.stage == 1 and name == 'podman-secrets-created':
             stage1.append(name + ' (stage 1 installs no application, so no service secret exists)')
-        elif checklist.stage == 1 and name == 'http-entry-points':
+        elif checklist.stage in APPS_OUT_OF_SCOPE and name == 'http-entry-points':
             bad = [item.split('=')[0] for item in check.get('detail', '').split(', ') if '=' in item]
-            if bad and all(b in STAGE1_APPS_OUT_OF_SCOPE for b in bad):
-                stage1.append(name + ' (only entry points of applications outside stage 1: ' + ', '.join(bad) + ')')
+            if bad and all(b in APPS_OUT_OF_SCOPE[checklist.stage] for b in bad):
+                stage1.append(name + f' (only entry points of applications outside stage {checklist.stage}: '
+                              + ', '.join(bad) + ')')
             else:
                 unexplained.append(name + ': ' + check.get('detail', ''))
         else:
@@ -119,7 +153,7 @@ def verify_report_rows(checklist, ident, title, step, code, report, mode):
     if warns:
         detail += '; warn: ' + ', '.join(warns)
     if stage1:
-        detail += '; not applicable to stage 1: ' + '; '.join(stage1)
+        detail += f'; not applicable to stage {checklist.stage}: ' + '; '.join(stage1)
     if unexplained:
         detail += '; FAIL: ' + '; '.join(unexplained)
     if gaps:
@@ -163,7 +197,8 @@ def evaluate(folder, commit=None, stage=1):
     c.not_covered('A4', 'Stable address', 'QEMU user network (documentation range 198.51.100.0/24); no router')
     c.ok('A5', 'Preflight', None if code is None else (code == 0 and bool(pre and pre.get('passed'))), 'build',
          f'preflight.py exit {code}, default thresholds')
-    c.not_covered('A6', 'Image materials', 'stage 1 uses no private image material (public images only)')
+    c.not_covered('A6', 'Image materials', f'stage {stage} uses no private image material (public images only, '
+                  'pulled by the digest the lock records)')
     _, dry, _ = res.wrapped('build-dry-run.json')
     plan = (dry or {}).get('plan') or {}
     if dry is None:
@@ -203,7 +238,7 @@ def evaluate(folder, commit=None, stage=1):
         c.add('B4', 'Build record', 'pass' if eligible is False and record.get('ci_scope') else
               ('pass' if eligible else 'fail'), 'build',
               f"release_eligible {eligible}; lab build: CI scope {record.get('ci_scope')} is never release eligible")
-    c.not_covered('B3', 'Release verification', 'release-verify needs every application; outside the stage 1 scope')
+    c.not_covered('B3', 'Release verification', f'release-verify needs every application; outside the stage {stage} scope')
     vmc = res.load('build-checks-vm.json')
     if vmc is None:
         for ident, title in (('B5', 'All containers healthy'), ('B6', 'First-boot tools installed, not enabled'),
@@ -436,9 +471,19 @@ def evaluate(folder, commit=None, stage=1):
              f'{host} (build VM: {build.get("hostname")})')
         dev_secrets = facts1.get('secret_files_sha256') or {}
         same = sorted(k for k, v in dev_secrets.items() if (build.get('secret_files_sha256') or {}).get(k) == v)
-        c.add('G5', 'Service secrets', ('partial' if dev_secrets and not same else 'fail') if dev_secrets else 'fail',
-              'device', f'{len(dev_secrets)} secret files, same as the build: {same or "none"}; Podman secrets '
-              f"{facts1.get('podman_secret_names')} (stage 1 has no application secrets)")
+        if stage >= 2:
+            names = facts1.get('podman_secret_names') or []
+            hashes = facts1.get('podman_secret_sha256') or {}
+            same_values = sorted(n for n, h in hashes.items() if (build.get('podman_secret_sha256') or {}).get(n) == h)
+            good = bool(names) and len(hashes) == len(names) and not same_values and dev_secrets and not same
+            c.add('G5', 'Service secrets', 'partial' if good else 'fail', 'device',
+                  f'{len(names)} Podman secrets, same value as the build VM: {same_values or "none"} (value hashes); '
+                  f'{len(dev_secrets)} secret files, same as the build VM: {same or "none"}; '
+                  'device A versus device B needs a second device')
+        else:
+            c.add('G5', 'Service secrets', ('partial' if dev_secrets and not same else 'fail') if dev_secrets else 'fail',
+                  'device', f'{len(dev_secrets)} secret files, same as the build: {same or "none"}; Podman secrets '
+                  f"{facts1.get('podman_secret_names')} (stage 1 has no application secrets)")
         # 'from the build': the sealed image holds none of these (D1 removed:agent-logins), so a folder on
         # the device was made there (the native Pi Agent writes ~/.codex/config.toml); no login file may exist
         present = facts1.get('agent_logins_present') or []
@@ -523,9 +568,13 @@ def evaluate(folder, commit=None, stage=1):
                          ('H12', 'Cloudflare tunnel web GUI'), ('H13', 'code-server'), ('H14', 'MCP management'),
                          ('H15', 'MCP edge'), ('H17', 'woowtechbot (internal only)'), ('H19', 'Backup'),
                          ('H20', 'Health-check watchdog')):
-        reason = ('internal-only image; never built or pulled in public CI' if ident == 'H17' else
-                  'stage 1 has no application containers or components (stage 2 adds the public-image packages)')
-        c.not_covered(ident, title, reason)
+        package = next(((app, spec) for app, spec in STAGE_PACKAGES.get(stage, {}).items() if spec[0] == ident), None)
+        if package:
+            package_row(c, ident, title, package[0], package[1], boot1, boot2)
+        elif ident in H_NOT_COVERED:
+            c.not_covered(ident, title, H_NOT_COVERED[ident])
+        else:
+            c.not_covered(ident, title, f'not in stage {stage} (stage 2 runs EMQX, n8n and code-server)')
 
     # -- I. reboot --------------------------------------------------------------------------------------------
     if not boot2:
@@ -535,9 +584,13 @@ def evaluate(folder, commit=None, stage=1):
     else:
         http2 = boot2.get('http') or {}
         users2 = boot2.get('user_units') or {}
+        containers2 = {x['name']: x for x in (boot2.get('facts') or {}).get('containers') or []}
+        wanted = ['woow-cockpit-pwa'] + [n for spec in STAGE_PACKAGES.get(stage, {}).values() for n in spec[2]]
+        down = [n for n in wanted if n not in containers2 or not container_healthy(containers2[n])]
         c.ok('I1', 'Services return', http2.get('cockpit') == 200 and http2.get('pi-web') == 200 and
-             http2.get('cockpit-pwa') == 200, 'device',
-             f"http {http2}; user units {users2}; settled {boot2.get('settled')}")
+             http2.get('cockpit-pwa') == 200 and not down, 'device',
+             f"http {http2}; user units {users2}; containers not up and healthy: {down or 'none'} of {len(wanted)}; "
+             f"settled {boot2.get('settled')}")
         fb2 = boot2.get('first_boot') or {}
         unit2 = fb2.get('woow-first-boot.service') or {}
         identity2 = fb2.get('woow-first-boot-identity.service') or {}
@@ -557,6 +610,32 @@ def evaluate(folder, commit=None, stage=1):
     c.ok('VM-IMAGE-UNCHANGED', 'The captured image is unchanged at the end', unchanged, 'device',
          f"sha256 after capture {harness.get('image_sha256_after_capture')}, at the end {harness.get('image_sha256_at_end')}")
     return c
+
+
+def container_healthy(container):
+    status = container.get('status') or ''
+    return container.get('state') == 'running' and '(unhealthy)' not in status and '(starting)' not in status
+
+
+def package_row(c, ident, title, app, spec, boot1, boot2):
+    """H3, H4, H13 in stage 2: the package's own smoke test on the device, and its containers on both boots."""
+    _, _, names, browser = spec
+    smoke = (boot1 or {}).get('smoke')
+    if not smoke:
+        c.ok(ident, title, None, 'device', 'no smoke result from boot 1')
+        return
+    code = ((smoke.get('results') or {}).get(app) or {}).get('exit_code')
+    lines = ((smoke.get('checks') or {}).get(app) or '').splitlines()
+    fails = [line for line in lines if re.match(r'\s*(FAIL|not ok)\b', line)]
+    down = []
+    for boot, report in (('boot 1', boot1), ('boot 2', boot2)):
+        containers = {x['name']: x for x in ((report or {}).get('facts') or {}).get('containers') or []}
+        down += [f'{n} ({boot})' for n in names if n not in containers or not container_healthy(containers[n])]
+    good = code == 0 and not down
+    c.add(ident, title, 'partial' if good else 'fail', 'device',
+          f"smoke.py --apps {app}: exit {code}, {len(lines) - len(fails)} PASS, {len(fails)} FAIL"
+          + (f" ({'; '.join(fails[:5])})" if fails else '')
+          + f"; containers not up and healthy: {', '.join(down) or 'none'} of {len(names)} on two boots; {browser}")
 
 
 def remote_access(c, boot1, build, dyn1, release):

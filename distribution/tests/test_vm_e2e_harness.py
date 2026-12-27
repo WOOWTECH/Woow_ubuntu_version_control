@@ -122,7 +122,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                     'bash_history_bytes': 0, 'netplan': ['01-network-manager-all.yaml'], 'nm_connections': ['Wired:x'],
                     'passwd_status': ['P', '01/01/1970'], 'swap': ['/var/lib/woow-release/swapfile file'],
                     'pi_version': json.loads((ROOT / 'distribution/releases' / release / 'lock.json').read_text())
-                    ['native_pi_version'], 'piweb_preview': preview_device}
+                    ['native_pi_version'], 'piweb_preview': preview_device,
+                    'containers': [{'name': 'woow-cockpit-pwa', 'state': 'running', 'status': 'Up 2 minutes'}]}
     boot1 = {'first_boot': {'status': {'first_boot_done': True, 'user_done': True, 'seal_state': 'booted'},
                             'system_step_records': {'grow-root': {'grown': True, 'unused_mib_before': 20480, 'problems': []}}},
              'units': {'gdm.service': 'active', 'woowtech-piweb-gateway-vpn.service': 'inactive',
@@ -143,12 +144,142 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     boot2 = {'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200}, 'user_units': {},
              'first_boot': {'woow-first-boot.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'},
                             'woow-first-boot-identity.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'}},
-             'handover': {'sha256': 'h1'}}
+             'handover': {'sha256': 'h1'},
+             'facts': {'containers': [{'name': 'woow-cockpit-pwa', 'state': 'running', 'status': 'Up 1 minute'}]}}
     put('device/boot2/device.json', boot2)
     put('device/boot2/verify-dynamic.json', {'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}})
     (folder / 'ssh-probes-boot1.tsv').write_text('10\t255\tConnection closed by remote host\n'
                                                  '70\t255\tConnection closed by remote host\n')
     return folder
+
+
+STAGE2_CONTAINERS = ('woow-emqx', 'woow-emqx-entrance', 'n8n', 'n8n-worker', 'n8n-webhook', 'n8n-runners',
+                     'n8n-worker-runners', 'n8n-postgres', 'n8n-valkey', 'code-server')
+
+
+def stage2_results(folder):
+    """A complete, passing stage-2 result set: stage 1 plus EMQX, n8n and code-server."""
+    folder = good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+
+    def edit(name, change):
+        path = folder / name
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+
+    def running(names, status='Up 5 minutes (healthy)'):
+        return [{'name': n, 'state': 'running', 'status': status} for n in ('woow-cockpit-pwa', *names)]
+
+    edit('build-record.json', lambda d: d.update(ci_scope='stage2'))
+    edit('build-checks-vm.json', lambda d: d.update(B5_containers=[[n, 'Up 4 minutes (healthy)'] for n in STAGE2_CONTAINERS]))
+    edit('build-facts.json', lambda d: d.update(podman_secret_sha256={'n8n-encryption-key': 'build-1', 'woow-emqx-dashboard-password': 'build-2'}))
+
+    def device1(d):
+        d['facts'].update(podman_secret_names=['n8n-encryption-key', 'woow-emqx-dashboard-password'],
+                          podman_secret_sha256={'n8n-encryption-key': 'dev-1', 'woow-emqx-dashboard-password': 'dev-2'},
+                          containers=running(STAGE2_CONTAINERS))
+        d['smoke'] = {'apps': ['emqx', 'n8n', 'woow-code-server'], 'exit_code': 0,
+                      'results': {'emqx': {'exit_code': 0}, 'n8n': {'exit_code': 0}, 'woow-code-server': {'exit_code': 0}},
+                      'checks': {'emqx': 'PASS A1 emqx.service is active\nPASS A4 dashboard login',
+                                 'n8n': 'ok n8n.service is active', 'woow-code-server': 'PASS  GET /healthz -> 200'}}
+    edit('device/boot1/device.json', device1)
+    edit('device/boot2/device.json', lambda d: d['facts'].update(containers=running(STAGE2_CONTAINERS)))
+    dynamic = [check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
+               check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'),
+               check('podman-secrets-created', 'pass', '2 secrets'),
+               check('http-entry-points', 'fail', 'ha=URLError, nextcloud=URLError, odoo=URLError, litellm=URLError')]
+    for boot in ('boot1', 'boot2'):
+        (folder / f'device/{boot}/verify-dynamic.json').write_text(json.dumps({'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}}))
+    return folder
+
+
+class Stage2Test(unittest.TestCase):
+    def rows(self, folder):
+        checklist = evaluate.evaluate(folder, commit='c0ffee', stage=2)
+        return checklist, {r['id']: r for r in checklist.rows}
+
+    def test_complete_stage2_run_covers_the_public_packages(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            checklist, rows = self.rows(folder)
+            self.assertEqual(checklist.failing(), [])
+            for ident in ('H3', 'H4', 'H13'):
+                self.assertEqual(rows[ident]['result'], 'partial', rows[ident]['detail'])
+            self.assertIn('need a browser', rows['H4']['detail'])
+            self.assertEqual(rows['G5']['result'], 'partial')
+            self.assertEqual(rows['F7']['result'], 'partial')  # only the entry points of private-image apps fail
+            self.assertIn('outside stage 2: ha, nextcloud, odoo, litellm', rows['F7']['detail'])
+            self.assertEqual(rows['I1']['result'], 'pass')
+            for ident in ('H2', 'H9', 'H10', 'H17'):
+                self.assertEqual(rows[ident]['result'], 'not-covered')
+                self.assertRegex(rows[ident]['detail'], 'private image|internal-only')
+
+    def test_a_failing_smoke_test_or_container_fails_the_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot1/device.json'
+            data = json.loads(path.read_text())
+            data['smoke']['results']['n8n'] = {'exit_code': 1}
+            data['smoke']['checks']['n8n'] = 'ok n8n.service is active\nFAIL GET /healthz'
+            path.write_text(json.dumps(data))
+            boot2 = Path(folder) / 'device/boot2/device.json'
+            data2 = json.loads(boot2.read_text())
+            for item in data2['facts']['containers']:
+                if item['name'] == 'code-server':
+                    item['status'] = 'Up 1 minute (unhealthy)'
+            boot2.write_text(json.dumps(data2))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['H4']['result'], 'fail')
+            self.assertIn('FAIL GET /healthz', rows['H4']['detail'])
+            self.assertEqual(rows['H13']['result'], 'fail')
+            self.assertIn('code-server (boot 2)', rows['H13']['detail'])
+            self.assertEqual(rows['I1']['result'], 'fail')
+            self.assertEqual(rows['H3']['result'], 'partial')
+
+    def test_an_entry_point_of_a_stage2_package_is_not_excused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot1/verify-dynamic.json'
+            data = json.loads(path.read_text())
+            data['output']['checks'][-1]['detail'] = 'ha=URLError, n8n=URLError'
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['F7']['result'], 'fail')
+
+    def test_a_secret_copied_from_the_build_fails_g5(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot1/device.json'
+            data = json.loads(path.read_text())
+            data['facts']['podman_secret_sha256']['n8n-encryption-key'] = 'build-1'
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['G5']['result'], 'fail')
+
+    def test_coverage_claims_match_the_lock(self):
+        lock = json.loads((ROOT / 'distribution/releases/2026.12.27-rc1/lock.json').read_text())
+
+        def image(container):
+            return lock['images'][lock['containers'][container]['image_id']]
+
+        for ident, containers in evaluate.H_PRIVATE_CONTAINERS.items():
+            for container in containers:
+                self.assertTrue(image(container)['private_material'], f'{ident}: {container}')
+        for app, (_, _, containers, _) in evaluate.STAGE_PACKAGES[2].items():
+            for container in containers:
+                self.assertFalse(image(container)['private_material'], container)
+                self.assertIn('@sha256:', image(container)['reference'], container)
+
+    def test_scoped_apps_reads_the_first_boot_plan(self):
+        with tempfile.TemporaryDirectory() as folder:
+            plan = Path(folder) / 'plan.json'
+            plan.write_text(json.dumps({'user_steps': [{'id': 'device-record', 'builtin': 'device-record'},
+                                                       {'id': 'apps', 'release_action': 'apps',
+                                                        'args': ['--apps', 'emqx', 'n8n']}]}))
+            self.assertEqual(facts.scoped_apps(plan), ['emqx', 'n8n'])
+            plan.write_text(json.dumps({'user_steps': [{'id': 'native', 'release_action': 'native'}]}))
+            self.assertEqual(facts.scoped_apps(plan), [])
+            self.assertEqual(facts.scoped_apps(Path(folder) / 'missing.json'), [])
 
 
 class EvaluateTest(unittest.TestCase):

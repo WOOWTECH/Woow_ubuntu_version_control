@@ -16,7 +16,6 @@ env:
   # Dated release folder; cloud-image.sh checks the signed SHA256SUMS of the folder and this pin.
   CLOUD_IMAGE_URL: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
   CLOUD_IMAGE_SHA256: ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
-  VME2E_STAGE: '1'
 jobs:
   harness-checks:
     runs-on: ubuntu-24.04
@@ -31,6 +30,15 @@ jobs:
     needs: harness-checks
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    name: vm-e2e (stage ${{ matrix.stage }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1: platform, remote access, native Pi Agent, Cockpit. 2: plus the packages whose images
+        # are all public (EMQX, n8n, code-server), pulled by digest, with their smoke tests.
+        stage: [1, 2]
+    env:
+      VME2E_STAGE: ${{ matrix.stage }}
     steps:
       - uses: actions/checkout@v4
       - name: Runner setup (disk space, KVM, QEMU, OVMF, cloud-init seed tool)
@@ -53,7 +61,7 @@ jobs:
         timeout-minutes: 60
         run: bash distribution/ci/vm-e2e/capture.sh
       - name: Flash and boot the device VM
-        timeout-minutes: 150
+        timeout-minutes: 180
         run: bash distribution/ci/vm-e2e/device.sh
       - name: Evaluate the checklist (known lock gaps are listed as failures)
         if: always()
@@ -71,7 +79,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: golden-image-vm-e2e-results
+          name: golden-image-vm-e2e-results-stage${{ matrix.stage }}
           path: ${{ env.RESULTS }}
           retention-days: 7
           if-no-files-found: ignore

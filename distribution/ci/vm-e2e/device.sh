@@ -163,7 +163,9 @@ offline_journal() {
 
 group 'Boot 1: first boot of the flashed device (results disk + throwaway-key probes)'
 boot1=ok
-run_boot 1 3600 || boot1=timeout
+boot1_budget=3600
+[ "${VME2E_STAGE:-1}" = 2 ] && boot1_budget=5400  # stage 2: package installers and smoke tests
+run_boot 1 "$boot1_budget" || boot1=timeout
 collect_results
 cat "$RESULTS/device/boot1/progress.txt" 2>/dev/null || true
 cut -f 2,3 "$RESULTS/ssh-probes-boot1.tsv" | sort | uniq -c

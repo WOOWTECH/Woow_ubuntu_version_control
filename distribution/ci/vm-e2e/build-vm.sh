@@ -18,6 +18,7 @@ BUILD_DISK_GIB="${BUILD_DISK_GIB:-180}"
 VME2E_STAGE="${VME2E_STAGE:-1}"
 case "$VME2E_STAGE" in
   1) CI_SCOPE=stage1 ;;
+  2) CI_SCOPE=stage2 ;;
   *) die "unknown VME2E_STAGE $VME2E_STAGE" ;;
 esac
 BUILD_ARGS=(--address "$BUILD_GUEST" --brand woowtech --temporary-sudo --ci-scope "$CI_SCOPE" --ci-throwaway-vm)
