@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """First boot of a device flashed from the WOOW golden image.
 
-identity     (root, before SSH and the login screen) new machine-id check, grow
-             the root partition onto a larger disk, SSH host keys, self-signed
-             certificate, hostname, a new password for the service account.
-             Refuses unless the disk carries a sealed golden image.
+identity     (root, before SSH and the login screen) first marks the seal record
+             'booted' (capture.py refuses a booted disk from then on), then new
+             machine-id check, grow the root partition onto a larger disk, SSH
+             host keys, self-signed certificate, hostname, a new password for
+             the service account. Refuses unless the disk carries a sealed
+             golden image.
 run          (root) RustDesk password, then the user phase through runuser with
              a temporary sudo grant, then opens the system first-boot gates.
 user-phase   (service account) new device record, then the release installer
              actions from first-boot-plan.json: new Podman secrets, fresh
              databases and accounts from the preinstalled images, no pulls.
+             Refuses unless the identity phase already marked the disk booted.
 login-check  (root, timer) hides the initial password after it was changed.
 status       prints the markers.
 
@@ -24,8 +27,10 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -34,8 +39,10 @@ lib = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(lib)
 
 PLAN = lib.IMAGE_DIR / 'first-boot-plan.json'
-HANDOVER = lib.SYSTEM_STATE + '/handover'
+HANDOVER = lib.HANDOVER
 SUDOERS = 'etc/sudoers.d/woow-first-boot'
+# sudo skips files whose name contains a dot, so the checked rule is copied here and renamed into place.
+SUDOERS_STAGED = 'etc/sudoers.d/.woow-first-boot.partial'
 GDM_BANNER = 'etc/dconf/db/gdm.d/01-woow-initial-login'
 GDM_PROFILE = 'etc/dconf/profile/gdm'
 ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'
@@ -49,9 +56,20 @@ class Failure(Exception):
     """A step failed; its marker is not written and the next start resumes there."""
 
 
-def unsealed_problem(root, seal):
-    """Why this disk is not a flashed golden image, or None."""
-    if seal.get('state') != 'sealed':
+FIRST_BOOT_STATES = ('sealed', 'booted')
+
+
+def unsealed_problem(root, seal, states=FIRST_BOOT_STATES):
+    """Why this disk is not a flashed golden image in one of these seal states, or None.
+
+    'sealed' is a flashed device before its first boot; 'booted' is written by the
+    identity phase as its first act, so a resumed first boot sees 'booted'.
+    """
+    state = seal.get('state')
+    if state == 'sealed' and state not in states:
+        return ("the seal record still says 'sealed': the identity phase has not started on this disk, and the "
+                'user phase runs only after it, during the first boot of a flashed device')
+    if state not in states:
         return 'no sealed golden-image record (' + lib.SEAL_RECORD + '); first boot runs only on a flashed device'
     for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
         if lib.exists(lib.under(root, marker)):
@@ -131,10 +149,25 @@ class FirstBoot:
             raise Failure('SSH host keys are still the build machine keys')
         return {'ssh_host_keys': len(hashes)}
 
-    def require_sealed(self):
-        problem = unsealed_problem(self.root, self.seal)
+    def require_sealed(self, states=FIRST_BOOT_STATES):
+        problem = unsealed_problem(self.root, self.seal, states)
         if problem:
             raise lib.Refusal(problem + '. Nothing was changed.')
+
+    def mark_booted(self):
+        """The first write of every first boot: the seal record says 'booted' from now on.
+
+        capture.py and capture.py verify refuse a disk whose record is not exactly
+        'sealed', so a sealed build disk that was started by mistake can never become
+        an image: its new identities and secrets would be on every flashed device.
+        """
+        if self.seal.get('state') == 'booted':
+            return 'done'
+        record = dict(self.seal, state='booted', booted_utc=lib.utc_now())
+        # Readable by the service account: its user phase checks the state.
+        lib.write_json(self.device(lib.SEAL_RECORD), record, mode=0o644, root=self.root)
+        self.seal = record
+        return 'ran'
 
     def grow_root(self):
         """Use a larger disk: move the backup GPT to the end, grow the root partition and ext4.
@@ -238,7 +271,8 @@ class FirstBoot:
         if self.device(lib.FIRST_BOOT_DONE).exists():
             return {'skipped': 'first boot already done'}
         self.require_sealed()
-        results = {}
+        # Before any identity exists: from here on this disk is never an image source.
+        results = {'booted': self.mark_booted()}
         identity = self.plan.get('identity', {})
         results['machine-id'] = self.step('system', 'machine-id', self.machine_id)
         if identity.get('grow_root', True):
@@ -287,13 +321,34 @@ class FirstBoot:
                 raise Failure('the service account user manager did not start')
             self.sleep(2)
 
+    def grant_temporary_sudo(self):
+        """Install the temporary rule only after visudo accepted it in a private temporary file.
+
+        No unchecked file is ever in /etc/sudoers.d: the checked bytes are copied to a
+        name sudo skips (it contains a dot), then renamed into place with mode 0440.
+        """
+        text = f'# Temporary: removed when first boot ends.\n{self.user} ALL=(ALL) NOPASSWD: ALL\n'.encode()
+        self.system_state.mkdir(parents=True, exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix='sudoers-check-', dir=self.system_state))
+        try:
+            candidate = folder / Path(SUDOERS).name
+            lib.write_new_file(candidate, text, 0o440)
+            checked = self.runner.run(['visudo', '-cf', str(candidate)], check=False)
+            if checked.returncode:
+                raise Failure(f'visudo rejected the temporary sudo rule (exit {checked.returncode}); nothing was installed')
+            staged, sudoers = self.device(SUDOERS_STAGED), self.device(SUDOERS)
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            if lib.exists(staged):
+                staged.unlink()
+            lib.write_new_file(staged, candidate.read_bytes(), 0o440)
+            os.replace(staged, sudoers)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
     def user_phase_via_runuser(self):
         sudoers = self.device(SUDOERS)
-        sudoers.parent.mkdir(parents=True, exist_ok=True)
-        sudoers.write_text(f'# Temporary: removed when first boot ends.\n{self.user} ALL=(ALL) NOPASSWD: ALL\n')
-        sudoers.chmod(0o440)
         try:
-            self.runner.run(['visudo', '-cf', str(sudoers)])
+            self.grant_temporary_sudo()
             self.wait_user_manager()
             script = Path(self.image.get('tools_dir', '/usr/local/lib/woow-image')) / 'first-boot.py'
             env = ['env', f'HOME={self.home}', f'XDG_RUNTIME_DIR=/run/user/{self.uid}',
@@ -302,8 +357,9 @@ class FirstBoot:
             if result.returncode:
                 raise Failure(f'user phase failed (exit {result.returncode}); see its logs in the service account state')
         finally:
-            if lib.exists(sudoers):
-                sudoers.unlink()
+            for path in (sudoers, self.device(SUDOERS_STAGED)):
+                if lib.exists(path):
+                    path.unlink()
 
     def open_system_gates(self):
         units = self.seal.get('first_boot_gated_system_units', [])
@@ -412,6 +468,9 @@ class FirstBoot:
         return {'new_images': sorted(actual - expected) if expected else [], 'checked': bool(expected)}
 
     def user_phase(self):
+        # Only on a flashed device whose identity phase has started: never on the build
+        # machine, an unsealed disk or a sealed disk that has not booted.
+        self.require_sealed(states=('booted',))
         if self.user_path(lib.USER_DONE).exists():
             return {'skipped': 'user phase already done'}
         running = self.user_path(lib.USER_RUNNING)
@@ -474,7 +533,7 @@ class FirstBoot:
     def status(self):
         def markers(base):
             return sorted(p.stem for p in base.glob('*.json')) if base.is_dir() else []
-        report = {'first_boot_done': self.device(lib.FIRST_BOOT_DONE).exists(),
+        report = {'first_boot_done': self.device(lib.FIRST_BOOT_DONE).exists(), 'seal_state': self.seal.get('state'),
                   'system_steps': markers(self.system_state / 'first-boot')}
         if self.home is not None:
             report['user_done'] = self.user_path(lib.USER_DONE).exists()

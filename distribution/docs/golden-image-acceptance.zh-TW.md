@@ -51,13 +51,14 @@
 
 | 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
 | --- | --- | --- | --- |
-| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明；其中包含 `netplan-reset`、`cloud-init-off`、`swap-cleared`、`no-password-hashes`、`removed:podman-database`、`canary-recorded`、`canary-not-in-kept-files` |
+| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明（出貨前必須解決的項目見 D6）；其中包含 `netplan-reset`、`cloud-init-off`、`swap-cleared`、`no-password-hashes`、`removed:podman-database`、`canary-recorded`、`canary-not-in-kept-files`、`not-booted`、`journal-empty`、`no-allow-new-images`、`removed:installer-system-backups` |
 | D2 | 硬碟使用中時會拒絕（反向測試） | `/mnt` 還掛著時執行 `capture.py capture --dry-run` | 顯示 `REFUSED ... in use` |
 | D3 | 翻模計畫 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst --dry-run` | 列出的配置：分割表和 EFI 分割區是 `raw`（原樣複製）、系統分割區是 `ext`（只複製用到的資料），其餘是 `zero`；`canary_check: true` |
-| D3b | 翻模 | 同一個指令拿掉 `--dry-run` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json`；說明檔寫著 `canary_checked: true`、`canary_found: false` |
-| D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>` | `passed: true`、`canary_absent: true` |
+| D3b | 翻模 | 同一個指令拿掉 `--dry-run` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json`；說明檔寫著 `canary_checked: true`、`canary_found: false`、`seal_state: "sealed"`、`started_since_seal_checked: true` |
+| D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>`（如果母片所在的硬碟放不下「硬碟用到的部分再加 1 GiB」的暫存副本，加上 `--work-dir <有空間的資料夾>`） | `passed: true`、`canary_absent: true`、`disk_checked: true`、`seal_state: "sealed"`、`started_since_seal: false`、`boot_traces: []`；母片資料夾和暫存資料夾裡沒有留下 `.woow-verify-*` 檔 |
 | D4b | 另外再找一次暗號 | 把說明檔裡 `canary.needle_reversed` 倒過來就是 `<暗號>`；`zstd -dc <母片檔> \| grep -c -a -F '<暗號>'` | 顯示 `0` |
 | D5 | 「只限內部」標記 | 打開說明檔（manifest） | 寫著 `internal_only: true`；檔案只放在公司內部 |
+| D6 | **出貨前必須解決：** snapd 的裝置身分、popularity-contest 的主機編號 | 看 D1 輸出裡的 `snapd-device-identity` 和 `popcon-host-id`（只列名稱，不顯示內容） | 只有在 `seal.py` 加上審核過、並在備用機上實測過的重設方法，而且兩項都顯示 `pass`，或老闆對這一版書面同意例外，才算通過。顯示 `warn` 又沒有書面例外，母片就不能出貨 |
 
 ## E. 燒到第二台 N100（`<A>` 用開機隨身碟開機）
 
@@ -73,7 +74,7 @@
 | --- | --- | --- | --- |
 | F1 | 能開機 | 接著網路，從內建硬碟開機 | 出現登入畫面；記下到第一次開機完成花了幾分鐘 |
 | F2 | 第一次開機完成 | `sudo python3 /usr/local/lib/woow-image/first-boot.py status` | `first_boot_done: true`、`user_done: true` |
-| F3 | 沒有留下臨時權限 | `ls /etc/sudoers.d/` | 沒有 `woow-first-boot`、沒有 `woow-image-build` |
+| F3 | 沒有留下臨時權限 | `ls -a /etc/sudoers.d/` | 沒有 `woow-first-boot`、`woow-image-build`、`.woow-first-boot.partial`、`.woow-image-build.partial` |
 | F4 | 顯示初始密碼並強制改密碼 | 看登入畫面上的提示，用它登入 | 系統要求設定新密碼；改完可以登入 |
 | F5 | 改完後提示消失 | 等 3 分鐘再看登入畫面 | 提示不見了；交機資料裡 `initial_password` 變成 `null` |
 | F6 | 交機資料是私密的 | `sudo ls -l /var/lib/woow-image/handover/` | 擁有者是 root，權限 `-rw-------` |
@@ -82,6 +83,9 @@
 | F9 | 沒網路時第一次開機（選做，重燒一次時做） | 開機前拔網路線；等它等待一陣子後插回；`sudo systemctl restart woow-first-boot.service` | 沒網路時清楚顯示失敗原因；重新啟動後完成；密碼沒有重複產生；記下哪些步驟需要網路 |
 | F10 | 硬碟擴大紀錄 | `sudo cat /var/lib/woow-image/first-boot/grow-root.json` | 一樣大的硬碟：`grown: false`、`unused_mib` 很小；比較大的硬碟：`grown: true`、沒有 `problems` |
 | F11 | 在做母片的機器上會拒絕（反向測試，在測試用虛擬機或清場前） | 在備用機上執行 `sudo python3 /usr/local/lib/woow-image/first-boot.py identity` | 顯示 `first boot step failed: ... build machine ...`，什麼都沒改 |
+| F12 | 帳號設定好後，需要帳號的服務可以啟動 | 設定一個帳號，例如用這台自己的 ngrok 帳號設定 `headscale-ngrok`；用服務帳號執行：`mkdir -p ~/.config/woow-image/accounts && touch ~/.config/woow-image/accounts/headscale-ngrok.ready`、`systemctl --user start headscale-ngrok.service`、`systemctl --user show -p ConditionResult -p ActiveState headscale-ngrok.service`、`ls ~/.config/systemd/user/headscale-ngrok.service.d/`（系統服務：用 sudo 建立 `/etc/woow-image/accounts/<編號>.ready`，再 `sudo systemctl start <服務>`） | `ConditionResult=yes`、`ActiveState=active`；第一次開機的閘門檔 `05-woow-first-boot-gate.conf` 已經不在；只剩帳號閘門檔 `10-woow-account-gate.conf`（條件已經滿足） |
+| F13 | 清場紀錄顯示「已開機」 | `sudo python3 /usr/local/lib/woow-image/first-boot.py status`；F7 | `seal_state: "booted"`；F7 的 `seal-state-booted` 通過 |
+| F14 | 開過機的硬碟不能翻模（反向測試，F2 之後做） | 正常關機後，`<A>` 改用開機隨身碟開機，插上放母片的硬碟；執行 `sudo python3 <隨身硬碟>/woow-image/capture.py capture --device /dev/<A 的硬碟> --output <隨身硬碟>/must-not-exist.img.zst --min-output-free-gib 0 --dry-run`，再拿掉 `--dry-run` 執行一次 | 兩次都顯示 `REFUSED: This disk has started since it was sealed (seal state 'booted'; found: ...)`，結束碼 2；`<隨身硬碟>/must-not-exist.img.zst` 和 `.partial` 都不存在 |
 
 ## G. 身分和密碼（`<A>` 對 `<B>`、對備用機）
 

@@ -453,6 +453,7 @@ class Sealer:
             record = {'schema_version': lib.SCHEMA, 'state': 'in-progress', 'started_utc': lib.utc_now(),
                       'release': image.get('release'), 'repo_commit': image.get('repo_commit'),
                       'lock_sha256': image.get('lock_sha256'), 'service_user': self.user, 'uid': self.uid,
+                      'service_home': '/' + self.home_rel,
                       'build_identity': self.identity_hashes(), 'images': self.image_ids(),
                       'quadlets': self.quadlet_digests(), 'placeholder_hostname': self.manifest['placeholder_hostname'],
                       'canary': self.canary()}
@@ -502,6 +503,13 @@ class Sealer:
         base = lib.under(self.root, 'var/log')
         if not base.is_dir():
             return
+        # journald keeps a folder per machine named after its machine-id: the build
+        # machine's machine-id must not travel as a folder name either.
+        journal = base / 'journal'
+        if journal.is_dir() and not journal.is_symlink():
+            for child in sorted(journal.iterdir()):
+                if lib.MACHINE_ID_NAME.match(child.name):
+                    self.act('logs', child, 'remove')
         for path in sorted(base.rglob('*'), reverse=True):
             if path.is_symlink() or not path.is_file():
                 continue

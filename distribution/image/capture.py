@@ -16,9 +16,16 @@ capture  copy the sealed disk into <name>.img.zst + .sha256 + .manifest.json.
          The output stream is searched for the canary that build.py planted and
          seal.py deleted; if the canary is found the output is deleted.
          Refuses a partition, a mounted, swapped or busy disk, an output on the
-         same disk, an existing output, or a disk without a seal record.
-verify   recompute both checksums of an image file against its manifest and search
-         the decompressed image for the canary again.
+         same disk, an existing output, a disk without a seal record, and a disk
+         that has started since it was sealed: seal record not exactly 'sealed'
+         (first boot writes 'booted' first), first-boot markers, a machine-id,
+         SSH host keys or a journal folder named after a machine (read with
+         debugfs, never mounted). Such a disk made its own identity and secrets;
+         an image of it would give them to every device.
+verify   recompute both checksums of an image file against its manifest, search
+         the decompressed image for the canary again, and check the disk inside
+         the same way as capture (a sparse temporary copy in --work-dir, default
+         the image folder, needs free space for the used part of the disk).
 flash    write a verified image onto an UNMOUNTED disk of a second device; the disk
          path must be repeated with --confirm-erase. The disk is opened
          exclusively, written, flushed and read back.
@@ -30,6 +37,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import struct
@@ -58,6 +66,15 @@ EXT_MAGIC = 0xEF53
 EXT_VALID_FS, EXT_ERROR_FS, EXT_ORPHAN_FS = 0x1, 0x2, 0x4
 EXT_INCOMPAT_RECOVER, EXT_INCOMPAT_64BIT = 0x4, 0x80
 EXT_RO_COMPAT_ORPHAN_PRESENT = 0x10000
+# Paths and account names handed to debugfs; anything else is refused, never quoted.
+DISK_PATH = re.compile(r'^/[A-Za-z0-9._@+/-]*$')
+ACCOUNT_NAME = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+VERIFY_RESERVE_BYTES = 1024 ** 3
+
+
+def run_tool(args, **kwargs):
+    """subprocess.run that also finds e2fsprogs in /usr/sbin and /sbin."""
+    return subprocess.run([lib.tool_path(args[0]), *args[1:]], **kwargs)
 
 
 # -- disk facts and refusals ---------------------------------------------------------
@@ -362,27 +379,149 @@ def ext_targets(device, plan):
     return [(s['partition'], f'{device}?offset={s["start"]}') for s in plan['segments'] if s['kind'] == 'ext']
 
 
-def check_filesystems(device, plan, runner=subprocess.run):
+def check_filesystems(device, plan, runner=None):
     """e2fsck -fn (read-only) on every ext partition; refuses unless each one is clean."""
     for number, target in ext_targets(device, plan):
-        result = runner(['e2fsck', '-fn', target], capture_output=True)
+        result = (runner or run_tool)(['e2fsck', '-fn', target], capture_output=True)
         if result.returncode != 0:
             raise lib.Refusal(f'partition {number}: e2fsck -fn reported problems (exit {result.returncode}). Run '
                               '"sudo e2fsck -f -p" on that partition from the live USB, then capture again.')
 
 
-def read_seal(device, plan, runner=subprocess.run):
-    """Read /etc/woow-image/seal.json from an ext partition with debugfs (read-only, never mounts)."""
+class FileSystem:
+    """One ext file system on a disk or a disk image file, read with debugfs: never mounted, never written.
+
+    debugfs exits 0 even when a path is missing, so a missing file reads as empty
+    and a missing folder lists no names.
+    """
+
+    def __init__(self, target, runner=None):
+        self.target = target
+        self.runner = runner or run_tool
+        self.listed = {}
+
+    def request(self, command, path):
+        if not DISK_PATH.match(path):
+            raise lib.Refusal(f'Unexpected path {path!r} on the disk; not reading it.')
+        try:
+            return self.runner(['debugfs', '-R', f'{command} {path}', self.target], capture_output=True)
+        except FileNotFoundError:
+            raise lib.Refusal('debugfs (e2fsprogs) is not installed, so the disk cannot be checked. Nothing was written.')
+
+    def read(self, path):
+        result = self.request('cat', path)
+        return result.stdout if result.returncode == 0 else b''
+
+    def names(self, directory):
+        """Entry names of a folder, parsed from 'ls -p' lines: /inode/mode/uid/gid/name/size/."""
+        if directory not in self.listed:
+            result = self.request('ls -p', directory)
+            found = set()
+            for line in result.stdout.splitlines() if result.returncode == 0 else []:
+                fields = line.split(b'/')
+                if line.startswith(b'/') and len(fields) >= 7 and fields[5] not in (b'.', b'..'):
+                    found.add(fields[5].decode(errors='replace'))
+            self.listed[directory] = found
+        return self.listed[directory]
+
+    def exists(self, path):
+        parent, _sep, name = ('/' + path.strip('/')).rpartition('/')
+        return name in self.names(parent or '/')
+
+
+def find_root(device, plan, runner=None):
+    """(FileSystem, raw seal record, parsed record) of the ext partition that carries the seal record, or None."""
     for _number, target in ext_targets(device, plan):
-        result = runner(['debugfs', '-R', 'cat /' + lib.SEAL_RECORD, target], capture_output=True)
-        if result.returncode == 0 and result.stdout.strip().startswith(b'{'):
+        fs = FileSystem(target, runner)
+        data = fs.read('/' + lib.SEAL_RECORD)
+        if data.strip().startswith(b'{'):
             try:
-                data = json.loads(result.stdout)
+                record = json.loads(data)
             except ValueError:
                 continue
-            if data.get('state') == 'sealed':
-                return result.stdout, data
-    return None, None
+            if isinstance(record, dict):
+                return fs, data, record
+    return None
+
+
+def read_seal(device, plan, runner=None):
+    """Read /etc/woow-image/seal.json from an ext partition with debugfs (read-only, never mounts).
+
+    Returns (raw bytes, record) of the first record found, whatever its state, or
+    (None, None). Whether that disk may become an image is decided by capturable().
+    """
+    found = find_root(device, plan, runner)
+    return (found[1], found[2]) if found else (None, None)
+
+
+def service_home(fs, user, seal):
+    """The service account's home on the disk: /etc/passwd there, else the seal record, else /home/<user>."""
+    for line in fs.read('/etc/passwd').decode(errors='replace').splitlines():
+        fields = line.split(':')
+        if len(fields) >= 7 and fields[0] == user and fields[5].startswith('/'):
+            return fields[5].rstrip('/')
+    recorded = seal.get('service_home')
+    return recorded.rstrip('/') if isinstance(recorded, str) and recorded.startswith('/') else '/home/' + user
+
+
+def boot_traces(fs, user, seal):
+    """What shows that this disk has started since it was sealed (names only, never contents)."""
+    found = ['/' + path for path in lib.BOOT_TRACES if fs.exists('/' + path)]
+    if fs.read('/etc/machine-id').strip():
+        found.append('a machine-id in /etc/machine-id')
+    keys = [name for name in fs.names('/etc/ssh') if name.startswith('ssh_host_')]
+    if keys:
+        found.append(f'{len(keys)} SSH host key files in /etc/ssh')
+    journals = [name for name in fs.names('/var/log/journal') if lib.MACHINE_ID_NAME.match(name)]
+    if journals:
+        found.append(f'{len(journals)} journal folders named after a machine-id in /var/log/journal')
+    home = service_home(fs, user, seal)
+    found += ['~/' + rel for rel in lib.USER_BOOT_TRACES if fs.exists(home + '/' + rel)]
+    return found
+
+
+def inspect_disk(device, plan, runner=None):
+    """Read-only facts about the root file system: its seal record and anything a start leaves behind.
+
+    'problem' says why the disk must not become an image, or is None.
+    """
+    found = find_root(device, plan, runner)
+    if found is None:
+        return {'seal': None, 'seal_bytes': None, 'state': None, 'traces': [], 'leftovers': [],
+                'problem': 'No golden-image seal record on this disk; run seal.py before capturing.'}
+    fs, data, seal = found
+    facts = {'seal': seal, 'seal_bytes': data, 'state': seal.get('state'), 'traces': [], 'leftovers': [], 'problem': None}
+    user = seal.get('service_user')
+    if not isinstance(user, str) or not ACCOUNT_NAME.match(user):
+        facts['problem'] = 'The seal record names no valid service account; it was not written by seal.py.'
+        return facts
+    if Path(lib.SEAL_RECORD).name not in fs.names('/' + str(Path(lib.SEAL_RECORD).parent)):
+        # The seal record was read, so its folder must list it; otherwise traces would go unseen.
+        facts['problem'] = 'debugfs could not list the folders of this file system, so it cannot be checked for traces of a start.'
+        return facts
+    facts['traces'] = boot_traces(fs, user, seal)
+    facts['leftovers'] = ['/' + path for path in lib.NOT_IN_IMAGE if fs.exists('/' + path)]
+    if facts['state'] == 'booted' or facts['traces']:
+        facts['problem'] = (f"This disk has started since it was sealed (seal state {facts['state']!r}; found: "
+                            + (', '.join(facts['traces']) or 'only the state') + '). Its first boot has started to give it '
+                            'its own machine-id, SSH keys, passwords and app secrets, which an image would hand to every '
+                            'device, and seal.py cannot run on it again (the build marker is gone). Never capture it: '
+                            'rebuild and seal the build machine, then capture from the live USB without starting the '
+                            'build machine from its own disk.')
+    elif facts['state'] != 'sealed':
+        facts['problem'] = f"The seal record says {facts['state']!r}, not 'sealed': seal.py did not finish. Run it again."
+    elif facts['leftovers']:
+        facts['problem'] = ('Build-time files are still on the disk (' + ', '.join(facts['leftovers']) + '): '
+                            'seal.py did not finish, or the lab switch for pulled images is on. Seal again.')
+    return facts
+
+
+def capturable(device, plan, runner=None):
+    """Refuse unless the disk is sealed and has not started since; returns (raw seal record, record)."""
+    facts = inspect_disk(device, plan, runner)
+    if facts['problem']:
+        raise lib.Refusal(facts['problem'] + ' Nothing was written.')
+    return facts['seal_bytes'], facts['seal']
 
 
 # -- the capture stream ------------------------------------------------------------------
@@ -435,7 +574,7 @@ class Sink:
             self.tail = bytes(self.keep)
 
 
-def produce(device, plan, sink, e2image='e2image'):
+def produce(device, plan, sink, e2image=None):
     """Feed every segment of the plan, in order, into the sink."""
     with open(device, 'rb', buffering=0) as source:
         for segment in plan['segments']:
@@ -454,10 +593,10 @@ def produce(device, plan, sink, e2image='e2image'):
                 stream_ext(device, segment, sink, e2image)
 
 
-def stream_ext(device, segment, sink, e2image='e2image'):
+def stream_ext(device, segment, sink, e2image=None):
     """e2image -ra: used blocks as they are, free blocks as zeros; then pad to the partition size."""
     with tempfile.TemporaryFile() as errors:
-        proc = subprocess.Popen([e2image, '-ra', '-o', str(segment['start']), str(device), '-'],
+        proc = subprocess.Popen([e2image or lib.tool_path('e2image'), '-ra', '-o', str(segment['start']), str(device), '-'],
                                 stdout=subprocess.PIPE, stderr=errors)
         left = segment['fs_bytes']
         try:
@@ -492,11 +631,16 @@ def stop(proc):
     proc.wait()
 
 
-def capture(device, plan, output, level=3, needle=None, e2image='e2image'):
+def capture(device, plan, output, level=3, needle=None, e2image=None, check_seal=True, runner=None):
     """Write the compressed capture stream to output. Returns (raw_sha256, raw_bytes).
 
-    On any failure (including a canary found in the stream) the partial file is deleted.
+    First refuses, before anything is written, a disk that is not sealed or has
+    started since (capturable()); check_seal=False is only for stream tests on a
+    disk without ext4. On any failure (including a canary found in the stream)
+    the partial file is deleted.
     """
+    if check_seal:
+        capturable(device, plan, runner)
     output = Path(output)
     partial = output.with_name(output.name + '.partial')
     if lib.exists(partial):
@@ -528,7 +672,8 @@ def capture(device, plan, output, level=3, needle=None, e2image='e2image'):
     return sink.sha.hexdigest(), sink.count
 
 
-def write_sidecars(output, raw_sha256, raw_bytes, seal_bytes=None, seal=None, level=3, plan=None, canary_checked=False):
+def write_sidecars(output, raw_sha256, raw_bytes, seal_bytes=None, seal=None, level=3, plan=None, canary_checked=False,
+                   start_checked=False):
     output = Path(output)
     compressed = lib.sha256_file(output)
     output.with_name(output.name + '.sha256').write_text(f'{compressed}  {output.name}\n')
@@ -537,6 +682,7 @@ def write_sidecars(output, raw_sha256, raw_bytes, seal_bytes=None, seal=None, le
                 'compressed_sha256': compressed, 'compressed_bytes': output.stat().st_size,
                 'raw_sha256': raw_sha256, 'raw_bytes': raw_bytes, 'compression': f'zstd -{level}',
                 'capture_method': CAPTURE_METHOD, 'layout': plan_summary(plan) if plan else None,
+                'seal_state': (seal or {}).get('state'), 'started_since_seal_checked': bool(start_checked),
                 'canary_checked': bool(canary_checked), 'canary_found': False if canary_checked else None,
                 'canary': {'needle_reversed': canary['needle_reversed']} if canary else None,
                 'created_utc': lib.utc_now(), 'internal_only': True, 'internal_only_reason': INTERNAL_ONLY,
@@ -560,7 +706,47 @@ class Collector:
         return len(chunk)
 
 
-def verify_image(image, manifest=None):
+class SparseCopy:
+    """A sink target that writes the decompressed disk into a sparse file for debugfs.
+
+    All-zero blocks (free space, which capture made zeros) stay holes, so the copy
+    needs only about as much space as the used data. Stops before the folder's
+    free space falls below reserve.
+    """
+
+    BLOCK = 64 * 1024
+
+    def __init__(self, fd, reserve):
+        self.fd = fd
+        self.reserve = reserve
+        self.offset = 0
+        self.zero_chunk = bytes(CHUNK)
+        self.zero_block = bytes(self.BLOCK)
+
+    def write(self, chunk):
+        length = len(chunk)
+        if not (length == CHUNK and chunk == self.zero_chunk):
+            for start in range(0, length, self.BLOCK):
+                block = chunk[start:start + self.BLOCK]
+                if block != (self.zero_block if len(block) == self.BLOCK else bytes(len(block))):
+                    os.pwrite(self.fd, block, self.offset + start)
+            stats = os.fstatvfs(self.fd)
+            if stats.f_bavail * stats.f_frsize < self.reserve:
+                raise lib.Refusal('not enough free space for the temporary copy that the disk check needs; '
+                                  'give --work-dir on a disk with more free space')
+        self.offset += length
+        return length
+
+    def finish(self):
+        os.ftruncate(self.fd, self.offset)
+
+
+def verify_image(image, manifest=None, work_dir=None, runner=None, reserve=VERIFY_RESERVE_BYTES):
+    """Checksums, the canary, and the disk inside: sealed and never started (the same check as capture).
+
+    The disk check reads a sparse temporary copy in work_dir (default: the image
+    folder) with debugfs; the copy is always deleted.
+    """
     image = Path(image)
     manifest = lib.load_json(manifest or manifest_path(image))
     problems = []
@@ -571,26 +757,65 @@ def verify_image(image, manifest=None):
     if sidecar.is_file() and sidecar.read_text().split()[0] != compressed:
         problems.append('compressed sha256 differs from the .sha256 file')
     needle = lib.canary_needle(manifest.get('canary'))
-    sink = Sink(Collector(), needle)
-    canary_absent = None
-    zstd = subprocess.Popen(['zstd', '-dc', '-q', str(image)], stdout=subprocess.PIPE)
+    work = Path(work_dir) if work_dir else image.parent
+    canary_absent, disk = None, {'state': None, 'traces': None, 'checked': False}
+    fd = copy_path = None
+    if shutil.disk_usage(work).free < reserve:
+        problems.append(f'not enough free space in {work} for the temporary copy that the disk check needs')
+    else:
+        fd, name = tempfile.mkstemp(prefix='.woow-verify-', suffix='.raw', dir=work)
+        copy_path = Path(name)
     try:
-        with zstd.stdout:
-            for chunk in iter(lambda: zstd.stdout.read(CHUNK), b''):
-                sink.write(chunk)
-        canary_absent = True if needle else None
-    except CanaryFound as found:
-        zstd.kill()
-        canary_absent = False
-        problems.append(f'the build canary is inside the image (byte {found.offset})')
-    if zstd.wait() and canary_absent is not False:
-        problems.append('zstd could not decompress the image')
-    if canary_absent is not False and (sink.sha.hexdigest() != manifest['raw_sha256'] or sink.count != manifest['raw_bytes']):
-        problems.append('decompressed content differs from the manifest')
+        sink = Sink(SparseCopy(fd, reserve) if fd is not None else Collector(), needle)
+        stream_ok = False
+        zstd = subprocess.Popen(['zstd', '-dc', '-q', str(image)], stdout=subprocess.PIPE)
+        try:
+            with zstd.stdout:
+                for chunk in iter(lambda: zstd.stdout.read(CHUNK), b''):
+                    sink.write(chunk)
+            canary_absent = True if needle else None
+            stream_ok = True
+        except CanaryFound as found:
+            zstd.kill()
+            canary_absent = False
+            problems.append(f'the build canary is inside the image (byte {found.offset})')
+        except lib.Refusal as error:
+            zstd.kill()
+            problems.append(str(error))
+        except BaseException:
+            zstd.kill()
+            zstd.wait()
+            raise
+        if zstd.wait() and stream_ok:
+            problems.append('zstd could not decompress the image')
+            stream_ok = False
+        if stream_ok and (sink.sha.hexdigest() != manifest['raw_sha256'] or sink.count != manifest['raw_bytes']):
+            problems.append('decompressed content differs from the manifest')
+            stream_ok = False
+        if stream_ok and fd is not None:
+            sink.out.finish()
+            try:
+                with open(copy_path, 'rb') as stream:
+                    plan = capture_plan(stream, device_size(stream))
+                facts = inspect_disk(str(copy_path), plan, runner)
+                disk = {'state': facts['state'], 'traces': facts['traces'], 'checked': True}
+                if facts['problem']:
+                    problems.append('the disk inside the image must not be used: ' + facts['problem'])
+            except lib.Refusal as error:
+                problems.append('the disk inside the image could not be checked: ' + str(error))
+    finally:
+        if fd is not None:
+            os.close(fd)
+            if lib.exists(copy_path):
+                copy_path.unlink()
     if not manifest.get('canary_checked'):
         problems.append('the image was captured without a canary check')
+    if not disk['checked'] and not problems:
+        problems.append('the disk inside the image was not checked')
+    started = (bool(disk['traces']) or disk['state'] != 'sealed') if disk['checked'] else None
     return {'image': image.name, 'passed': not problems, 'problems': problems, 'canary_absent': canary_absent,
-            'capture_method': manifest.get('capture_method'),
+            'disk_checked': disk['checked'], 'seal_state': disk['state'], 'started_since_seal': started,
+            'boot_traces': disk['traces'], 'capture_method': manifest.get('capture_method'),
             'internal_only': manifest.get('internal_only', True), 'release': manifest.get('release')}
 
 
@@ -637,10 +862,14 @@ def main(argv=None):
     cap.add_argument('--allow-no-canary', action='store_true',
                      help='Lab only: capture a seal record without a build canary (the manifest says so)')
     cap.add_argument('--dry-run', action='store_true',
-                     help='Run every refusal check, plan the copy, check the file systems and read the seal record; write nothing')
+                     help='Run every refusal check, plan the copy, check the file systems, the seal record and the '
+                          'traces of a start; write nothing')
     ver = sub.add_parser('verify')
     ver.add_argument('--image', required=True, type=Path)
     ver.add_argument('--manifest', type=Path)
+    ver.add_argument('--work-dir', type=Path,
+                     help='Folder for the temporary sparse copy that the disk check reads (default: the image folder); '
+                          'needs free space for the used part of the disk; the copy is always deleted')
     fl = sub.add_parser('flash')
     fl.add_argument('--image', required=True, type=Path)
     fl.add_argument('--device', required=True)
@@ -649,7 +878,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == 'verify':
-            report = verify_image(args.image, args.manifest)
+            report = verify_image(args.image, args.manifest, args.work_dir)
             print(json.dumps(report, indent=2))
             return 0 if report['passed'] else 1
         facts = gather(args.device)
@@ -663,9 +892,8 @@ def main(argv=None):
                 with open(args.device, 'rb', buffering=0) as stream:
                     plan = capture_plan(stream, device_size(stream), facts.get('logical_block_size'))
                 check_filesystems(args.device, plan)
-                seal_bytes, seal = read_seal(args.device, plan)
-                if seal is None:
-                    raise lib.Refusal('No sealed golden-image record on this disk; run seal.py before capturing. Nothing was written.')
+                # Refuses a disk without a seal record and a disk that has started since it was sealed.
+                seal_bytes, seal = capturable(args.device, plan)
                 needle = lib.canary_needle(seal.get('canary'))
                 if needle is None and not args.allow_no_canary:
                     raise lib.Refusal('The seal record has no build canary, so the copy cannot be proven free of deleted '
@@ -673,13 +901,14 @@ def main(argv=None):
                 if args.dry_run:
                     print(json.dumps({'would_capture': facts['device'], 'size_bytes': plan['size'],
                                       'release': seal.get('release'), 'output': str(args.output),
+                                      'seal_state': seal.get('state'), 'started_since_seal': False,
                                       'canary_check': needle is not None, 'layout': plan_summary(plan)}, indent=2))
                     return 0
                 raw_sha, raw_bytes = capture(args.device, plan, args.output, args.level, needle)
             finally:
                 os.close(claim)
             print(json.dumps(write_sidecars(args.output, raw_sha, raw_bytes, seal_bytes, seal, args.level, plan,
-                                            canary_checked=needle is not None), indent=2))
+                                            canary_checked=needle is not None, start_checked=True), indent=2))
             return 0
         if args.confirm_erase != args.device:
             raise lib.Refusal('--confirm-erase must repeat the exact --device path.')

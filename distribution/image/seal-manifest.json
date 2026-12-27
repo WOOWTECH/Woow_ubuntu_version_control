@@ -115,10 +115,11 @@
       "category": "identity",
       "paths": [
         "/var/lib/tailscale",
-        "~/.config/tailscale"
+        "~/.config/tailscale",
+        "~/.local/share/tailscale"
       ],
       "action": "remove-contents",
-      "reason": "Tailscale node key and login state; each device logs in itself."
+      "reason": "Tailscale node key, login state and log identity (the client keeps a logtail configuration under ~/.local/share/tailscale); every device stays logged out until its owner joins it."
     },
     {
       "id": "tunnels",
@@ -242,10 +243,12 @@
       "category": "login",
       "paths": [
         "/etc/sudoers.d/woow-image-build",
-        "/etc/sudoers.d/woow-first-boot"
+        "/etc/sudoers.d/woow-first-boot",
+        "/etc/sudoers.d/.woow-image-build.partial",
+        "/etc/sudoers.d/.woow-first-boot.partial"
       ],
       "action": "remove",
-      "reason": "Temporary passwordless sudo used during the build."
+      "reason": "Temporary passwordless sudo used during the build (and a staged copy left by an interrupted install; sudo never reads names with a dot)."
     },
     {
       "id": "build-canary",
@@ -328,6 +331,15 @@
       "reason": "Backup job history of the build machine."
     },
     {
+      "id": "installer-system-backups",
+      "category": "service-secret",
+      "paths": [
+        "/var/backups/woowtech-*"
+      ],
+      "action": "remove",
+      "reason": "Root-only copies of Cockpit UI, catalog and configuration files that the Cockpit installer saved during the build (/var/backups/woowtech-cockpit*)."
+    },
+    {
       "id": "cockpit-device-tls-and-ingress",
       "category": "identity",
       "action": "remove",
@@ -350,12 +362,13 @@
         "/var/lib/woow-image/first-boot-running",
         "/var/lib/woow-image/handover",
         "/etc/dconf/db/gdm.d/01-woow-initial-login",
+        "/etc/woow-image/allow-new-images",
         "~/.local/state/woow-image/steps",
         "~/.local/state/woow-image/logs",
         "~/.local/state/woow-image/first-boot-user.done",
         "~/.local/state/woow-image/first-boot-running"
       ],
-      "reason": "A test boot of the build machine must not make flashed devices skip their own first boot."
+      "reason": "A test boot of the build machine must not make flashed devices skip their own first boot, and the lab switch that lets first boot accept pulled images must never ship."
     },
     {
       "id": "account-ready-markers",
@@ -564,6 +577,23 @@
       "cockpit-apporo-pi-public.service"
     ]
   },
+  "open_release_blockers": [
+    {
+      "id": "snapd-device-identity",
+      "paths": [
+        "/var/lib/snapd/device/private-keys-v1",
+        "/var/lib/snapd/state.json"
+      ],
+      "reason": "snapd's device key and the serial the Snap Store issued for it. Every flashed device would share one Snap Store device identity. No tested reset method yet, so seal does not touch it; verify.py static reports it as a warning and the image must not ship until it is resolved (checklist D6)."
+    },
+    {
+      "id": "popcon-host-id",
+      "paths": [
+        "/etc/popularity-contest.conf"
+      ],
+      "reason": "The popularity-contest host ID (MY_HOSTID), when the package is installed. Every flashed device would report as one host. No tested reset method yet; verify.py static reports it as a warning (checklist D6)."
+    }
+  ],
   "secret_scan": {
     "paths": [
       "/etc",
@@ -573,7 +603,9 @@
       "~/.ssh",
       "/var/lib/woow-image",
       "/var/lib/woowtech-backup",
-      "/var/lib/tailscale"
+      "/var/lib/tailscale",
+      "~/.local/share",
+      "/var/backups"
     ],
     "exclude": [
       "~/.local/state/woow-release/*/sources",
@@ -582,6 +614,10 @@
       "/etc/ssl/certs",
       "/etc/ca-certificates"
     ],
+    "exclude_under_paths": [
+      "~/.local/share/containers"
+    ],
+    "exclude_under_paths_reason": "Skipped only while walking 'paths': Podman's image storage is large and holds image layers. The Podman files that can hold build data are still searched for the canary through canary_extra_paths.",
     "max_bytes": 1048576,
     "canary_extra_paths": [
       "/var/log",

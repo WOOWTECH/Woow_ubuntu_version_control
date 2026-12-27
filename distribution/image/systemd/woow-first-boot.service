@@ -11,7 +11,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/python3 -I /usr/local/lib/woow-image/first-boot.py run
 # The script removes its temporary sudo grant itself; this also covers a crash.
-ExecStopPost=/bin/rm -f /etc/sudoers.d/woow-first-boot
+ExecStopPost=/bin/rm -f /etc/sudoers.d/woow-first-boot /etc/sudoers.d/.woow-first-boot.partial
 TimeoutStartSec=6h
 
 [Install]

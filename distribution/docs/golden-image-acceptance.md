@@ -55,13 +55,14 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 
 | ID | Check | How to check | Pass when |
 | --- | --- | --- | --- |
-| D1 | Static verification | Mount the root partition read-only at `/mnt`; `sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`; every `warn` explained; includes `netplan-reset`, `cloud-init-off`, `swap-cleared`, `no-password-hashes`, `removed:podman-database`, `canary-recorded`, `canary-not-in-kept-files` |
+| D1 | Static verification | Mount the root partition read-only at `/mnt`; `sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`; every `warn` explained (D6 for the release blockers); includes `netplan-reset`, `cloud-init-off`, `swap-cleared`, `no-password-hashes`, `removed:podman-database`, `canary-recorded`, `canary-not-in-kept-files`, `not-booted`, `journal-empty`, `no-allow-new-images`, `removed:installer-system-backups` |
 | D2 | Capture refuses a mounted disk (negative test) | Run `capture.py capture --dry-run` while `/mnt` is still mounted | Prints `REFUSED ... in use`, exit code 2 |
 | D3 | Capture plan | Unmount; `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<disk> --output <usb>/woow-golden-<release>.img.zst --dry-run` | Layout lists the GPT parts and the EFI partition as `raw`, the root as `ext` (e2image), everything else `zero`; `canary_check: true` |
-| D3b | Capture | The same command without `--dry-run` | Three files written: `.img.zst`, `.img.zst.sha256`, `.manifest.json`; manifest has `canary_checked: true`, `canary_found: false` and the e2image `capture_method` |
-| D4 | Image verification | `python3 /tmp/woow-image/capture.py verify --image <usb>/woow-golden-<release>.img.zst` | `passed: true`, `canary_absent: true` |
+| D3b | Capture | The same command without `--dry-run` | Three files written: `.img.zst`, `.img.zst.sha256`, `.manifest.json`; manifest has `canary_checked: true`, `canary_found: false`, `seal_state: "sealed"`, `started_since_seal_checked: true` and the e2image `capture_method` |
+| D4 | Image verification | `python3 /tmp/woow-image/capture.py verify --image <usb>/woow-golden-<release>.img.zst` (add `--work-dir <folder>` if the image disk lacks room for a temporary copy of the used part of the disk plus 1 GiB) | `passed: true`, `canary_absent: true`, `disk_checked: true`, `seal_state: "sealed"`, `started_since_seal: false`, `boot_traces: []`; no `.woow-verify-*` file left in the image folder or work folder |
 | D4b | Independent canary search | Reverse the manifest's `canary.needle_reversed` to get `<canary>`; `zstd -dc <image> \| grep -c -a -F '<canary>'` | Prints `0` |
 | D5 | Internal-only marking | Read the manifest | `internal_only: true`; file stored only on internal storage |
+| D6 | **Open release blocker:** snapd device identity and popularity-contest host ID | In the D1 output read `snapd-device-identity` and `popcon-host-id` (they print names only, never values) | Pass only when `seal.py` has a reviewed reset method that was tested on a build machine and both checks show `pass`, or the owner accepted a written exception for this release. A `warn` without that exception means the image must not ship |
 
 ## E. Flash a second N100 (live USB on `<A>`)
 
@@ -77,7 +78,7 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 | --- | --- | --- | --- |
 | F1 | Boots | Start from the internal disk with network connected | Login screen appears; note the minutes until `first-boot.py status` shows done |
 | F2 | First boot finished | `sudo python3 /usr/local/lib/woow-image/first-boot.py status` | `first_boot_done: true`, `user_done: true` |
-| F3 | No temporary sudo left | `ls /etc/sudoers.d/` | No `woow-first-boot`, no `woow-image-build` |
+| F3 | No temporary sudo left | `ls -a /etc/sudoers.d/` | No `woow-first-boot`, no `woow-image-build`, no `.woow-first-boot.partial`, no `.woow-image-build.partial` |
 | F4 | Initial password shown and forced change | Login screen banner; log in with it | Ubuntu asks for a new password; login works after the change |
 | F5 | Banner removed after change | Wait 3 minutes, look at the login screen | Banner gone; hand-over file has `initial_password: null` |
 | F6 | Hand-over file private | `sudo ls -l /var/lib/woow-image/handover/` | Owner root, mode `-rw-------` |
@@ -86,6 +87,9 @@ Guide: [golden-image.md](golden-image.md). Traditional Chinese: [golden-image-ac
 | F9 | Offline first boot (optional, on a re-flash) | Unplug network before first boot; plug in after it waited; `sudo systemctl restart woow-first-boot.service` | Clear failure message while offline; completes after the restart; no duplicate passwords. Record which steps needed Internet (see the guide's network table) |
 | F10 | Disk growth record | `sudo cat /var/lib/woow-image/first-boot/grow-root.json` | Same-size disk: `grown: false` with a small `unused_mib`; larger disk: `grown: true`, no `problems` |
 | F11 | First boot refuses the build machine (negative test, on a scratch VM or before sealing) | `sudo python3 /usr/local/lib/woow-image/first-boot.py identity` on the build machine | `first boot step failed: ... build machine ...`, nothing changed |
+| F12 | An account service starts once its account is set up | Configure one account, for example `headscale-ngrok` with this device's own ngrok account; as the service account: `mkdir -p ~/.config/woow-image/accounts && touch ~/.config/woow-image/accounts/headscale-ngrok.ready`, `systemctl --user start headscale-ngrok.service`, `systemctl --user show -p ConditionResult -p ActiveState headscale-ngrok.service`, `ls ~/.config/systemd/user/headscale-ngrok.service.d/` (system units: `/etc/woow-image/accounts/<id>.ready` with sudo, then `sudo systemctl start <unit>`) | `ConditionResult=yes`, `ActiveState=active`; the first-boot gate `05-woow-first-boot-gate.conf` is gone; only the account gate `10-woow-account-gate.conf` stays (its condition is now met) |
+| F13 | The seal record says the disk has started | `sudo python3 /usr/local/lib/woow-image/first-boot.py status`; F7 | `seal_state: "booted"`; F7 shows `seal-state-booted` pass |
+| F14 | A started disk is never captured (negative test, after F2) | Shut `<A>` down cleanly, boot it from the live USB, plug in the image disk; `sudo python3 <usb>/woow-image/capture.py capture --device /dev/<A-disk> --output <usb>/must-not-exist.img.zst --min-output-free-gib 0 --dry-run`, then the same without `--dry-run` | Both print `REFUSED: This disk has started since it was sealed (seal state 'booted'; found: ...)`, exit code 2; `<usb>/must-not-exist.img.zst` and `.partial` do not exist |
 
 ## G. Identities and secrets (`<A>` versus `<B>` and `<build>`)
 

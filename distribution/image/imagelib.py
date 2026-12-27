@@ -33,16 +33,29 @@ CANARY_RECORD = 'etc/woow-image/canary.json'
 CANARY_PREFIX = 'WOOW-SEAL-CANARY-'
 CANARY_PATTERN = re.compile(r'^' + CANARY_PREFIX + r'[0-9a-f]{32}$')
 # A root-created file that lets first boot continue after it found images that
-# were not in the golden image (lab use; see golden-image.md).
+# were not in the golden image (lab use; see golden-image.md). Seal removes it.
 ALLOW_NEW_IMAGES = 'etc/woow-image/allow-new-images'
 SYSTEM_STATE = 'var/lib/woow-image'
 FIRST_BOOT_RUNNING = SYSTEM_STATE + '/first-boot-running'
 FIRST_BOOT_DONE = SYSTEM_STATE + '/first-boot.done'
+FIRST_BOOT_STEPS = SYSTEM_STATE + '/first-boot'
+HANDOVER = SYSTEM_STATE + '/handover'
 # User-level markers, relative to the service account's home.
 USER_STATE = '.local/state/woow-image'
 USER_RUNNING = USER_STATE + '/first-boot-running'
 USER_DONE = USER_STATE + '/first-boot-user.done'
+USER_STEPS = USER_STATE + '/steps'
 ACCOUNT_MARKERS = '.config/woow-image/accounts'
+# What a start of the disk leaves behind (besides a machine-id, SSH host keys and a
+# journal folder named after the machine). seal.py removes all of it, so a sealed
+# disk carries none; capture.py refuses a disk that does: its first boot made its
+# own identity and secrets, which an image would hand to every device.
+BOOT_TRACES = (FIRST_BOOT_DONE, FIRST_BOOT_RUNNING, FIRST_BOOT_STEPS, HANDOVER)
+USER_BOOT_TRACES = (USER_DONE, USER_RUNNING, USER_STEPS)
+# Build-time files that must never be inside a finished image.
+NOT_IN_IMAGE = (BUILD_MARKER, SEAL_IN_PROGRESS, CANARY_RECORD, ALLOW_NEW_IMAGES)
+# journald keeps one folder per machine, named after its machine-id.
+MACHINE_ID_NAME = re.compile(r'^[0-9a-fA-F]{32}$')
 # A fake tree used by tests must carry this file at its top.
 TEST_ROOT_MARKER = '.woow-image-test-root'
 FORBIDDEN_TEST_ROOTS = {'/', '/home', '/etc', '/var', '/usr', '/root', '/boot', '/opt', '/srv', '/tmp'}
@@ -174,6 +187,24 @@ def expand(root, pattern, home):
 
 def exists(path):
     return os.path.lexists(path)
+
+
+def tool_path(name):
+    """A system program; also found in /usr/sbin and /sbin, which a normal user's PATH may lack."""
+    return shutil.which(name) or shutil.which(name, path='/usr/sbin:/sbin') or name
+
+
+def write_new_file(path, data, mode):
+    """Create path with exactly these bytes and mode; refuses an existing file or symlink."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)  # the umask must not change it
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def remove(path):

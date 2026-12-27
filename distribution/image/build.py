@@ -14,6 +14,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import tempfile
 
 _here = Path(__file__).resolve().parent
 
@@ -33,6 +34,8 @@ RELEASE_INSTALLER = lib.DISTRIBUTION / 'installer/woow-release.py'
 TOOLS_DIR = '/usr/local/lib/woow-image'
 USER_REPO = '.local/share/woow-image/repo'
 SUDOERS_BUILD = '/etc/sudoers.d/woow-image-build'
+# sudo skips files whose name contains a dot: the checked rule is installed here, then renamed into place.
+SUDOERS_BUILD_STAGED = '/etc/sudoers.d/.woow-image-build.partial'
 UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service',
          'woow-first-login-check.service', 'woow-first-login-check.timer')
 # Steps that may run before this machine carries the build marker.
@@ -167,9 +170,7 @@ class Build:
             self.sudo_write('/' + lib.BUILD_MARKER, json.dumps(record, indent=2) + '\n')
             if self.args.temporary_sudo:
                 # Lets long unattended steps call sudo; seal always removes it.
-                self.runner.run(['sudo', 'tee', SUDOERS_BUILD], input=f'{self.user} ALL=(ALL) NOPASSWD: ALL\n', capture=True)
-                self.runner.run(['sudo', 'chmod', '0440', SUDOERS_BUILD])
-                self.runner.run(['sudo', 'visudo', '-cf', SUDOERS_BUILD])
+                self.install_temporary_sudo()
         elif step['id'] == 'plant-canary':
             self.plant_canary()
         elif step['id'] == 'install-first-boot':
@@ -184,6 +185,20 @@ class Build:
             self.sudo_write('/' + lib.SYSTEM_STATE + '/build-record.json', json.dumps(record, indent=2) + '\n')
         else:
             raise lib.Refusal('Unknown builtin step: ' + step['id'])
+
+    def install_temporary_sudo(self):
+        """visudo checks the rule in a private temporary file first; only then is it installed with mode 0440.
+
+        No unchecked file is ever in /etc/sudoers.d: the checked file is installed
+        under a name sudo skips and renamed into place (one atomic step).
+        """
+        with tempfile.TemporaryDirectory(prefix='woow-image-sudoers-') as folder:
+            candidate = Path(folder) / Path(SUDOERS_BUILD).name
+            candidate.write_text(f'{self.user} ALL=(ALL) NOPASSWD: ALL\n')
+            candidate.chmod(0o600)
+            self.runner.run(['sudo', 'visudo', '-cf', candidate])
+            self.runner.run(['sudo', 'install', '-m', '0440', '-o', 'root', '-g', 'root', candidate, SUDOERS_BUILD_STAGED])
+            self.runner.run(['sudo', 'mv', '-f', SUDOERS_BUILD_STAGED, SUDOERS_BUILD])
 
     def plant_canary(self):
         """Put one random marker where build secrets live; seal.py must remove every copy.

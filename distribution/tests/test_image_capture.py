@@ -330,7 +330,8 @@ class CaptureStreamTests(unittest.TestCase):
     def test_capture_zeros_unused_space_and_verifies(self):
         plan = plan_of(self.disk)
         image = self.dir / 'woow-test.img.zst'
-        raw_sha, size = cap.capture(self.disk, plan, image, level=1, needle=NEEDLE)
+        # no ext4, so no seal record: this test is about the stream only
+        raw_sha, size = cap.capture(self.disk, plan, image, level=1, needle=NEEDLE, check_seal=False)
         self.assertEqual(size, 8 * MIB)
         manifest = cap.write_sidecars(image, raw_sha, size, b'{"state": "sealed"}', {'release': 'r1', 'canary': CANARY},
                                       level=1, plan=plan, canary_checked=True)
@@ -342,8 +343,13 @@ class CaptureStreamTests(unittest.TestCase):
         self.assertIn(b'EFI-KEEP', raw)
         self.assertEqual(raw[:SECTOR * 2], self.disk.read_bytes()[:SECTOR * 2])
         report = cap.verify_image(image)
-        self.assertTrue(report['passed'], report)
         self.assertTrue(report['canary_absent'])
+        # checksums and canary are fine, but a disk without a seal record is never a golden image
+        self.assertFalse(report['passed'])
+        self.assertEqual(len(report['problems']), 1, report)
+        self.assertIn('No golden-image seal record', report['problems'][0])
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ['disk.img', 'woow-test.img.zst', 'woow-test.img.zst.sha256', 'woow-test.manifest.json'])
         # flash onto a second "disk" (a regular file) and read it back
         target = self.dir / 'target.img'
         target.write_bytes(b'\xff' * (8 * MIB))
@@ -358,23 +364,163 @@ class CaptureStreamTests(unittest.TestCase):
         put(self.disk, 2048 * SECTOR + 9000, NEEDLE)
         image = self.dir / 'woow-test.img.zst'
         with self.assertRaises(lib.Refusal) as refused:
-            cap.capture(self.disk, plan_of(self.disk), image, level=1, needle=NEEDLE)
+            cap.capture(self.disk, plan_of(self.disk), image, level=1, needle=NEEDLE, check_seal=False)
         self.assertIn('EFI system partition', str(refused.exception))
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ['disk.img'])
+
+    def test_capture_refuses_a_disk_without_a_seal_record(self):
+        image = self.dir / 'woow-test.img.zst'
+        with self.assertRaises(lib.Refusal) as refused:
+            cap.capture(self.disk, plan_of(self.disk), image, level=1, needle=NEEDLE)
+        self.assertIn('No golden-image seal record', str(refused.exception))
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ['disk.img'])
 
     def test_verify_flags_an_image_without_a_canary_check(self):
         plan = plan_of(self.disk)
         image = self.dir / 'woow-test.img.zst'
-        raw_sha, size = cap.capture(self.disk, plan, image, level=1, needle=None)
+        raw_sha, size = cap.capture(self.disk, plan, image, level=1, needle=None, check_seal=False)
         cap.write_sidecars(image, raw_sha, size, None, {}, level=1, plan=plan, canary_checked=False)
         report = cap.verify_image(image)
         self.assertFalse(report['passed'])
         self.assertIsNone(report['canary_absent'])
 
 
+SEALED = {'state': 'sealed', 'release': 'r1', 'service_user': 'woow', 'uid': 1000, 'canary': CANARY}
+# A freshly sealed root file system, as far as the capture checks look.
+SEALED_FILES = {
+    'etc/woow-image/seal.json': json.dumps(SEALED),
+    'etc/machine-id': '',
+    'etc/ssh/sshd_config': 'PasswordAuthentication no\n',
+    'etc/passwd': 'root:x:0:0:root:/root:/bin/bash\nwoow:x:1000:1000:,,,:/home/woow:/bin/bash\n',
+    'var/lib/woow-image/build-record.json': '{}',
+    'var/log/journal/.keep': '',
+    'home/woow/.local/state/woow-image/build/record.json': '{}',
+    'keep.txt': 'KEEP-MARKER-1234567890\n',
+}
+# What one start of a sealed disk leaves behind (an older first boot that did not
+# mark the seal record): the reviewer's "forgot the live USB" case.
+STARTED = {
+    'etc/machine-id': '0123456789abcdef0123456789abcdef\n',
+    'etc/ssh/ssh_host_ed25519_key': 'DUMMY-HOST-KEY-OF-THE-STARTED-DISK\n',
+    'etc/ssh/ssh_host_ed25519_key.pub': 'ssh-ed25519 AAAADUMMY root@woow-012345\n',
+    'var/lib/woow-image/first-boot.done': '{}',
+    'var/lib/woow-image/first-boot/machine-id.json': '{}',
+    'var/lib/woow-image/handover/device-handover.json': '{"initial_password": "dummy-not-a-real-pass"}',
+    'var/log/journal/0123456789abcdef0123456789abcdef/system.journal': 'J',
+    'home/woow/.local/state/woow-image/first-boot-user.done': '{}',
+}
+STARTED_WORDS = ('/var/lib/woow-image/first-boot.done', '/var/lib/woow-image/first-boot,', '/var/lib/woow-image/handover',
+                 'a machine-id', 'SSH host key', 'journal folders', '~/.local/state/woow-image/first-boot-user.done')
+
+
+class FakeDebugfs:
+    """Answers 'debugfs -R "cat|ls -p <path>" <target>' from a dict of files (path -> text)."""
+
+    def __init__(self, files, list_works=True):
+        self.files = {'/' + rel.strip('/'): text.encode() for rel, text in files.items()}
+        self.list_works = list_works
+        self.calls = []
+
+    def __call__(self, args, capture_output=True):
+        self.calls.append(args)
+        assert args[:2] == ['debugfs', '-R'], args
+        command, path = args[2].rsplit(' ', 1)
+        if command == 'cat':
+            out = self.files.get(path, b'')
+        else:
+            assert command == 'ls -p', command
+            prefix = path.rstrip('/') + '/'
+            entries = {}
+            for key in self.files:
+                if key.startswith(prefix):
+                    rest = key[len(prefix):]
+                    entries[rest.split('/')[0]] = '/' in rest
+            lines = ['/2/040755/0/0/.//', '/2/040755/0/0/..//']
+            lines += [f'/9/{"040755" if folder else "100644"}/0/0/{name}/{"" if folder else "1"}/'
+                      for name, folder in sorted(entries.items())]
+            out = ('\n'.join(lines) + '\n\n').encode() if entries and self.list_works else b'\n'
+        return subprocess.CompletedProcess(args, 0, out, b'')
+
+
+FAKE_PLAN = {'segments': [{'kind': 'ext', 'start': 1048576, 'length': 8 * MIB, 'partition': 2, 'fs_bytes': 8 * MIB}]}
+
+
+class DiskInspectionTests(unittest.TestCase):
+    """The seal-state and boot-trace checks on a fake debugfs (no e2fsprogs needed)."""
+
+    def facts(self, changes=None, remove=(), **kw):
+        files = dict(SEALED_FILES, **(changes or {}))
+        for rel in remove:
+            files.pop(rel)
+        return cap.inspect_disk('/dev/sdz', FAKE_PLAN, runner=FakeDebugfs(files, **kw))
+
+    def test_a_freshly_sealed_disk_may_be_captured(self):
+        facts = self.facts()
+        self.assertIsNone(facts['problem'], facts)
+        self.assertEqual((facts['state'], facts['traces'], facts['leftovers']), ('sealed', [], []))
+        data, seal = cap.capturable('/dev/sdz', FAKE_PLAN, runner=FakeDebugfs(SEALED_FILES))
+        self.assertEqual(seal, SEALED)
+        self.assertEqual(json.loads(data), SEALED)
+
+    def test_every_trace_of_a_start_alone_is_refused(self):
+        for rel, text in STARTED.items():
+            facts = self.facts({rel: text})
+            self.assertEqual(len(facts['traces']), 1, rel)
+            self.assertIn('started since it was sealed', facts['problem'], rel)
+            with self.assertRaises(lib.Refusal, msg=rel):
+                cap.capturable('/dev/sdz', FAKE_PLAN, runner=FakeDebugfs(dict(SEALED_FILES, **{rel: text})))
+        facts = self.facts(STARTED)
+        self.assertEqual(len(facts['traces']), len(STARTED) - 1)  # the two key files count as one finding
+        for word in STARTED_WORDS:
+            self.assertIn(word, facts['problem'] + ',')
+        # names only: no file contents in the message
+        for secret in ('dummy-not-a-real-pass', 'DUMMY-HOST-KEY', '0123456789abcdef0123456789abcdef'):
+            self.assertNotIn(secret, facts['problem'])
+
+    def test_seal_state_must_be_exactly_sealed(self):
+        booted = self.facts({'etc/woow-image/seal.json': json.dumps(dict(SEALED, state='booted'))})
+        self.assertEqual(booted['traces'], [])
+        self.assertIn("started since it was sealed (seal state 'booted'; found: only the state)", booted['problem'])
+        for state in ('in-progress', 'Sealed', None):
+            facts = self.facts({'etc/woow-image/seal.json': json.dumps(dict(SEALED, state=state))})
+            self.assertIn('seal.py did not finish', facts['problem'], state)
+        missing = self.facts(remove=['etc/woow-image/seal.json'])
+        self.assertIn('No golden-image seal record', missing['problem'])
+        for user in (None, '', 'Woow', 'woow; rm -rf', 7):
+            facts = self.facts({'etc/woow-image/seal.json': json.dumps(dict(SEALED, service_user=user))})
+            self.assertIn('no valid service account', facts['problem'], user)
+
+    def test_build_time_files_are_refused(self):
+        for rel in lib.NOT_IN_IMAGE:
+            facts = self.facts({rel: '{}'})
+            self.assertEqual(facts['leftovers'], ['/' + rel])
+            self.assertIn('Build-time files', facts['problem'], rel)
+
+    def test_a_listing_that_does_not_work_is_refused(self):
+        facts = self.facts(list_works=False)
+        self.assertIn('could not list', facts['problem'])
+
+    def test_the_service_home_comes_from_the_disk(self):
+        moved = {'etc/passwd': 'woow:x:1000:1000::/srv/woow:/bin/bash\n',
+                 'srv/woow/.local/state/woow-image/steps/apps.json': '{}'}
+        self.assertEqual(self.facts(moved)['traces'], ['~/.local/state/woow-image/steps'])
+        # without a passwd entry: the home named in the seal record, then /home/<user>
+        recorded = {'etc/passwd': '', 'etc/woow-image/seal.json': json.dumps(dict(SEALED, service_home='/opt/woow')),
+                    'opt/woow/.local/state/woow-image/first-boot-running': ''}
+        self.assertEqual(self.facts(recorded)['traces'], ['~/.local/state/woow-image/first-boot-running'])
+        default = {'etc/passwd': '', 'home/woow/.local/state/woow-image/first-boot-running': ''}
+        self.assertEqual(self.facts(default)['traces'], ['~/.local/state/woow-image/first-boot-running'])
+
+    def test_unexpected_paths_are_never_handed_to_debugfs(self):
+        odd = FakeDebugfs(dict(SEALED_FILES, **{'etc/passwd': 'woow:x:1000:1000::/home/wo ow:/bin/bash\n'}))
+        with self.assertRaises(lib.Refusal):
+            cap.capturable('/dev/sdz', FAKE_PLAN, runner=odd)
+        self.assertFalse(any(' ow' in call[2] for call in odd.calls))
+
+
 @unittest.skipUnless(all(shutil.which(t) for t in TOOLS), 'e2fsprogs, dosfstools, fdisk or zstd not on PATH')
 class CaptureExt4RoundTripTests(unittest.TestCase):
-    """A real GPT disk with an EFI partition and ext4, built without root."""
+    """Real GPT disks with an EFI partition and ext4, built without root."""
 
     def tool(self, name):
         return shutil.which(name)
@@ -382,24 +528,33 @@ class CaptureExt4RoundTripTests(unittest.TestCase):
     def run_tool(self, *args, **kw):
         return subprocess.run([self.tool(args[0]), *args[1:]], check=True, capture_output=True, **kw)
 
+    def make_disk(self, name, changes=None):
+        """<dir>/<name>/disk.img: GPT, FAT and ext4 holding the sealed tree plus changes (text or bytes)."""
+        base = self.dir / name
+        tree = base / 'tree'
+        for rel, content in dict(SEALED_FILES, **(changes or {})).items():
+            path = tree / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content)
+        disk = base / 'disk.img'
+        with open(disk, 'wb') as out:
+            out.truncate(64 * MIB)
+        self.run_tool('sfdisk', '--quiet', str(disk),
+                      input=b'label: gpt\nstart=2048, size=8192, type=uefi\nstart=10240, size=118784, type=linux\n')
+        self.run_tool('mkfs.vfat', '--offset=2048', str(disk), '4096')
+        self.run_tool('mkfs.ext4', '-q', '-F', '-b', '4096', '-d', str(tree), '-E', f'offset={self.ext_offset}',
+                      str(disk), '59392k')
+        return disk
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.dir = Path(self.tmp.name)
-        self.disk = self.dir / 'disk.img'
-        with open(self.disk, 'wb') as out:
-            out.truncate(64 * MIB)
-        self.run_tool('sfdisk', '--quiet', str(self.disk),
-                      input=b'label: gpt\nstart=2048, size=8192, type=uefi\nstart=10240, size=118784, type=linux\n')
-        self.run_tool('mkfs.vfat', '--offset=2048', str(self.disk), '4096')
-        tree = self.dir / 'tree'
-        (tree / 'etc/woow-image').mkdir(parents=True)
-        (tree / 'etc/woow-image/seal.json').write_text(json.dumps({'state': 'sealed', 'release': 'r1', 'canary': CANARY}))
-        (tree / 'keep.txt').write_text('KEEP-MARKER-1234567890\n')
-        (tree / 'old-secret.env').write_bytes(b'APP_PWD=' + NEEDLE + b'\n' * 4000)
         self.ext_offset = 10240 * SECTOR
-        self.run_tool('mkfs.ext4', '-q', '-F', '-b', '4096', '-d', str(tree), '-E', f'offset={self.ext_offset}',
-                      str(self.disk), '59392k')
+        self.disk = self.make_disk('main', {'old-secret.env': b'APP_PWD=' + NEEDLE + b'\n' * 4000})
         self.target = f'{self.disk}?offset={self.ext_offset}'
         self.run_tool('debugfs', '-w', '-R', 'rm /old-secret.env', self.target)
         put(self.disk, 600 * SECTOR, NEEDLE * 4)  # unused space before the first partition
@@ -409,15 +564,22 @@ class CaptureExt4RoundTripTests(unittest.TestCase):
         plan = plan_of(self.disk)
         self.assertEqual([s['kind'] for s in plan['segments'] if 'partition' in s], ['raw', 'ext'])
         cap.check_filesystems(str(self.disk), plan)
-        seal_bytes, seal = cap.read_seal(str(self.disk), plan)
+        seal_bytes, seal = cap.capturable(str(self.disk), plan)
         self.assertEqual(seal['release'], 'r1')
         needle = lib.canary_needle(seal['canary'])
         self.assertEqual(needle, NEEDLE)
         image = self.dir / 'woow-test.img.zst'
         raw_sha, size = cap.capture(str(self.disk), plan, image, level=1, needle=needle,
                                     e2image=self.tool('e2image'))
-        manifest = cap.write_sidecars(image, raw_sha, size, seal_bytes, seal, level=1, plan=plan, canary_checked=True)
-        self.assertTrue(cap.verify_image(image)['canary_absent'])
+        manifest = cap.write_sidecars(image, raw_sha, size, seal_bytes, seal, level=1, plan=plan, canary_checked=True,
+                                      start_checked=True)
+        self.assertEqual((manifest['seal_state'], manifest['started_since_seal_checked']), ('sealed', True))
+        report = cap.verify_image(image)
+        self.assertTrue(report['passed'], report)
+        self.assertTrue(report['canary_absent'])
+        self.assertEqual((report['disk_checked'], report['seal_state'], report['started_since_seal'], report['boot_traces']),
+                         (True, 'sealed', False, []))
+        self.assertFalse([p for p in self.dir.iterdir() if p.name.startswith('.woow-verify-')])
         restored = self.dir / 'restored.img'
         restored.write_bytes(subprocess.run(['zstd', '-dc', str(image)], capture_output=True, check=True).stdout)
         data = restored.read_bytes()
@@ -452,6 +614,73 @@ class CaptureExt4RoundTripTests(unittest.TestCase):
         with self.assertRaises(lib.Refusal):
             cap.check_filesystems(str(self.disk), plan, runner=failing)
         self.assertEqual(calls[0][:2], ['e2fsck', '-fn'])
+
+    def test_a_disk_that_started_after_sealing_is_never_captured(self):
+        # The sealed build disk started once (live USB forgotten), then someone captures it.
+        disk = self.make_disk('started', STARTED)
+        plan = plan_of(disk)
+        cap.check_filesystems(str(disk), plan)
+        self.assertEqual(cap.read_seal(str(disk), plan)[1]['state'], 'sealed')  # the record alone looks fine
+        image = disk.parent / 'woow-test.img.zst'
+        with self.assertRaises(lib.Refusal) as refused:
+            cap.capture(str(disk), plan, image, level=1, needle=NEEDLE, e2image=self.tool('e2image'))
+        message = str(refused.exception)
+        self.assertIn('started since it was sealed', message)
+        for word in STARTED_WORDS:
+            self.assertIn(word, message + ',')
+        self.assertNotIn('dummy-not-a-real-pass', message)
+        self.assertEqual(sorted(p.name for p in disk.parent.iterdir()), ['disk.img', 'tree'])  # nothing written
+
+    def test_a_disk_marked_booted_is_never_captured(self):
+        # First boot marks the record before anything else; nothing more is needed to refuse.
+        disk = self.make_disk('booted', {'etc/woow-image/seal.json': json.dumps(dict(SEALED, state='booted'))})
+        image = disk.parent / 'woow-test.img.zst'
+        with self.assertRaises(lib.Refusal) as refused:
+            cap.capture(str(disk), plan_of(disk), image, level=1, needle=NEEDLE, e2image=self.tool('e2image'))
+        self.assertIn("seal state 'booted'", str(refused.exception))
+        self.assertEqual(sorted(p.name for p in disk.parent.iterdir()), ['disk.img', 'tree'])
+
+    def test_lab_switch_on_the_disk_is_refused(self):
+        disk = self.make_disk('lab', {'etc/woow-image/allow-new-images': ''})
+        with self.assertRaises(lib.Refusal) as refused:
+            cap.capturable(str(disk), plan_of(disk))
+        self.assertIn('/etc/woow-image/allow-new-images', str(refused.exception))
+
+    def test_verify_refuses_an_image_of_a_started_disk_and_deletes_its_copy(self):
+        disk = self.make_disk('started', STARTED)
+        plan = plan_of(disk)
+        image = disk.parent / 'woow-test.img.zst'
+        # an image made without the check (an older capture.py, or by hand)
+        raw_sha, size = cap.capture(str(disk), plan, image, level=1, needle=NEEDLE, e2image=self.tool('e2image'),
+                                    check_seal=False)
+        cap.write_sidecars(image, raw_sha, size, None, SEALED, level=1, plan=plan, canary_checked=True)
+        work = self.dir / 'verify-work'
+        work.mkdir()
+        report = cap.verify_image(image, work_dir=work)
+        self.assertFalse(report['passed'])
+        self.assertTrue(report['canary_absent'])
+        self.assertEqual((report['disk_checked'], report['seal_state'], report['started_since_seal']), (True, 'sealed', True))
+        self.assertIn('/var/lib/woow-image/first-boot.done', report['boot_traces'])
+        self.assertTrue(any('must not be used' in p and 'started since it was sealed' in p for p in report['problems']))
+        self.assertEqual(list(work.iterdir()), [])  # the temporary copy is always deleted
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cap.main(['verify', '--image', str(image), '--work-dir', str(work)]), 1)
+        self.assertTrue(json.loads(out.getvalue())['started_since_seal'])
+        self.assertEqual(list(work.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in disk.parent.iterdir()),
+                         ['disk.img', 'tree', 'woow-test.img.zst', 'woow-test.img.zst.sha256', 'woow-test.manifest.json'])
+
+    def test_verify_without_room_for_the_disk_check_does_not_pass(self):
+        plan = plan_of(self.disk)
+        image = self.dir / 'woow-test.img.zst'
+        raw_sha, size = cap.capture(str(self.disk), plan, image, level=1, needle=NEEDLE, e2image=self.tool('e2image'))
+        cap.write_sidecars(image, raw_sha, size, None, SEALED, level=1, plan=plan, canary_checked=True)
+        report = cap.verify_image(image, reserve=1 << 62)
+        self.assertFalse(report['passed'])
+        self.assertFalse(report['disk_checked'])
+        self.assertTrue(report['canary_absent'])
+        self.assertIn('not enough free space', ' '.join(report['problems']))
+        self.assertFalse([p for p in self.dir.iterdir() if p.name.startswith('.woow-verify-')])
 
 
 if __name__ == '__main__':

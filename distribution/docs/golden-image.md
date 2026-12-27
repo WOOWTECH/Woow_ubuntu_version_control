@@ -25,24 +25,40 @@ Acceptance checklist: [golden-image-acceptance.md](golden-image-acceptance.md).
 | SSH host keys | seal `ssh-host-keys` | new keys (`ssh-keygen -A`) |
 | self-signed TLS keys (Cockpit, snakeoil, Pi Web gateway) | seal `tls-self-signed`, `cockpit-device-tls-and-ingress` | new certificates |
 | RustDesk ID and keys | seal `rustdesk` | new ID; new permanent password in the hand-over file |
-| Tailscale keys and state | seal `tailscale` | nothing: stays logged out until the customer joins |
+| Tailscale keys and state (`/var/lib/tailscale`, the service account's `~/.config/tailscale` and `~/.local/share/tailscale`) | seal `tailscale` | nothing: stays logged out until the customer joins |
 | Tunnel identities (cloudflared, ngrok, Apporo tunnel) | seal `tunnels` | nothing: account services stay off |
 | Claude, Codex, ChatGPT, Gemini/Antigravity logins | seal `agent-logins`, `native-pi-user-data` | nothing: the customer signs in |
 | Per-device service secrets (database and admin passwords, MCP tokens, Pi Web password) | seal `app-env-files`, `release-state`, `podman-secrets` | new secrets from the release installer actions |
 | Owner data, app data, Podman volumes, backups and backup keys | seal `app-bind-data`, `podman-volumes`, `backup-keys-and-archives` | fresh databases; the backup engine makes its own key |
-| Logs, shell history, caches, crash dumps, user folders | seal `logs`, `shell-history`, `caches-and-trash`, `user-folders` | nothing |
+| Logs (including the journal folder named after the build machine-id), shell history, caches, crash dumps, user folders | seal `logs`, `shell-history`, `caches-and-trash`, `user-folders` | nothing |
 | Network connections, Wi-Fi passwords, DHCP leases | seal `network-identity`, `network-profiles` (Ubuntu 24.04 keeps NetworkManager profiles in `/etc/netplan/90-NM-*.yaml`; only the standard "NetworkManager manages everything" file stays) | DHCP through NetworkManager on first boot |
 | Installer account data | seal `cloud-init` (disabled, `/var/lib/cloud` emptied) | nothing |
 | Password hashes of every account, and the `/etc/shadow-` copy | seal `password-hashes` | a new service-account password |
 | Memory pages in the swap file | seal `swap-contents` (zeros, then a new swap header) | nothing |
 | Old container settings in Podman's database | seal `podman-database` (removed; Podman makes a new one) | new containers from the Quadlets |
-| Desktop session cookies, installer backup copies | seal `desktop-session-secrets`, `installer-backups` | nothing |
-| Build-only sudo rule, build marker, build canary | seal `build-sudo`, `build-canary`, seal record | temporary rule during first boot only |
+| Desktop session cookies, installer backup copies (including the Cockpit installer's root-only copies in `/var/backups/woowtech-*`) | seal `desktop-session-secrets`, `installer-backups`, `installer-system-backups` | nothing |
+| Build-only sudo rule, build marker, build canary, the lab switch `/etc/woow-image/allow-new-images` | seal `build-sudo`, `build-canary`, `first-boot-markers`, seal record | temporary rule during first boot only |
+| snapd's device key and Snap Store serial, the popularity-contest host ID | **not handled yet: open release blocker** (no tested reset method; `verify.py static` warns `snapd-device-identity`, `popcon-host-id`; checklist D6) | |
 | **Contents of deleted files** still in free disk blocks | `capture.py` (see below) | nothing |
 
 The full list with paths is [`distribution/image/seal-manifest.json`](../image/seal-manifest.json).
 `verify.py static` re-checks every entry on the sealed disk and also scans the
-configuration directories for private keys and known token formats.
+configuration directories, `~/.local/share` (except Podman's image storage) and
+`/var/backups` for private keys and known token formats.
+
+**A disk that has started is never an image.** The first thing first boot does,
+before it creates any identity, is to change the seal record
+(`/etc/woow-image/seal.json`) from `"state": "sealed"` to `"state": "booted"`.
+`capture.py capture`, and `capture.py verify` for an existing image file, read the
+disk with `debugfs` (never mounted) and refuse unless the record says exactly
+`sealed` and nothing shows a start since sealing: `/var/lib/woow-image/first-boot.done`,
+`first-boot-running`, `first-boot/`, `handover/`, the service account's
+`~/.local/state/woow-image/first-boot-user.done`, `first-boot-running` and `steps/`,
+a non-empty `/etc/machine-id`, any `/etc/ssh/ssh_host_*` file, or a journal folder
+named after a machine-id. `verify.py static` checks the same list (`not-booted`).
+Such a disk has made its own machine-id, keys, passwords and app secrets, and an
+image of it would give them to every device. If the sealed build machine was
+started from its own disk, rebuild and seal it again.
 
 **Deleted is not erased.** Removing a file leaves its old blocks on the disk, so
 a raw copy of the disk would carry every secret the build ever wrote. The image
@@ -86,13 +102,13 @@ All tools are Python 3 standard library only and live in `distribution/image/`.
 | Tool | Runs on | Purpose |
 | --- | --- | --- |
 | `preflight.py` | build machine, as the service account | Refuses unless the machine is a fresh Ubuntu 24.04 Desktop on x86_64 with at least 150 GiB free, UEFI boot, the root file system on ext4 directly on a partition (no LVM or encryption), swap as a file (not a partition), and no WOOW services, containers, images or busy appliance ports. Read-only; prints every reason. |
-| `build.py` | build machine, as the service account | Every run first evaluates the preflight, whatever `--only` says; every step after marking needs the build marker of this machine. Runs `build-plan.json`: preflight, marks the build machine, installs desktop extras, then the `woow-release.py` actions (platform, sources, images, apps, office, native, cockpit, mcp, local-links, backup-catalog), plants the canary, runs the release verification, installs the first-boot tools. Every step is logged privately and recorded, so a rerun resumes. `--dry-run` changes nothing. |
-| `seal.py` | build machine, with sudo, last step before capture | Stops services and the service account's user manager, removes everything in `seal-manifest.json` (including network profiles, cloud-init data, password hashes and Podman's database), zeroes swap files, keeps images, unit files and the offline download cache, adds first-boot and account gates, enables the first-boot units, writes `/etc/woow-image/seal.json` with the canary. Refuses unless the machine carries the build marker with its own machine-id (an interrupted seal resumes only when its progress record names the same machine), or `--root` is a test tree without symlinked top-level folders. Never writes through a symlinked folder. |
-| `verify.py static` | live USB, sealed disk mounted read-only | Checks the sealed tree: no identities, logins, secrets, logs, history, network profiles, password hashes or swap contents; the canary is recorded and absent from kept files; images, Quadlets, gates and first-boot units present. |
-| `capture.py capture` | live USB, as root | Refuses a mounted, swapped or busy disk (it holds the disk exclusively while reading), a partition, an output on the same disk, a disk without a seal record or canary, a partition other than the EFI system partition, BIOS boot or ext4, and an ext4 file system that is not cleanly unmounted or fails `e2fsck -fn`. Writes the filesystem-aware copy into `.img.zst` plus `.sha256` and `.manifest.json`; deletes the output when the canary appears. `--dry-run` prints the copy plan. |
-| `capture.py verify` / `flash` | any / live USB on the target | `verify` checks both checksums and searches the image for the canary again. `flash` writes the image only when the disk path is repeated with `--confirm-erase`, holds the disk exclusively, flushes and reads it back. |
-| `first-boot.py` + `systemd/*.service` | every flashed device, automatically | Refuses unless the disk carries a sealed image and no build marker. `identity`: new machine-id check, grows the root partition onto a larger disk, SSH host keys, certificate, hostname `woow-xxxxxx`, a new service-account password that must be changed at the first login. `run`: new RustDesk password, then the user phase through `runuser` with a temporary sudo rule: new device record, then the release installer actions from `first-boot-plan.json` using the preinstalled images (no pulls), checks that no image was added, then opens the gates and starts the account-free services. Each step leaves a marker; an interrupted first boot resumes. |
-| `verify.py dynamic` | flashed device after first boot, with sudo | New identities, all non-account containers running and healthy, account services still off, no image pulled, no build address left, Tailscale not joined, the root partition fills the disk; `--with-release-verify` also runs `woow-release.py verify`. |
+| `build.py` | build machine, as the service account | Every run first evaluates the preflight, whatever `--only` says; every step after marking needs the build marker of this machine. Runs `build-plan.json`: preflight, marks the build machine, installs desktop extras, then the `woow-release.py` actions (platform, sources, images, apps, office, native, cockpit, mcp, local-links, backup-catalog), plants the canary, runs the release verification, installs the first-boot tools. Every step is logged privately and recorded, so a rerun resumes. `--dry-run` changes nothing. `--temporary-sudo` checks the rule with `sudo visudo -cf` in a private temporary file, then installs it with mode 0440 (under a name sudo skips, renamed into place), so no unchecked file is ever in `/etc/sudoers.d`. |
+| `seal.py` | build machine, with sudo, last step before capture | Stops services and the service account's user manager, removes everything in `seal-manifest.json` (including network profiles, cloud-init data, password hashes, Podman's database, the journal folders named after the machine-id, Tailscale state, the Cockpit installer's copies in `/var/backups` and the lab switch `allow-new-images`), zeroes swap files, keeps images, unit files and the offline download cache, adds first-boot and account gates, enables the first-boot units, writes `/etc/woow-image/seal.json` (`"state": "sealed"`, the canary, the service account and its home). Refuses unless the machine carries the build marker with its own machine-id (an interrupted seal resumes only when its progress record names the same machine), or `--root` is a test tree without symlinked top-level folders. Never writes through a symlinked folder. |
+| `verify.py static` | live USB, sealed disk mounted read-only | Checks the sealed tree: seal record `sealed` and no trace of a start since sealing (`not-booted`); no identities, logins, secrets, logs (also no journal folder named after a machine-id), history, network profiles, password hashes or swap contents; no lab switch (`no-allow-new-images`); the canary is recorded and absent from kept files; images, Quadlets, gates and first-boot units present. Warns about the open release blockers `snapd-device-identity` and `popcon-host-id` (names only, never values). |
+| `capture.py capture` | live USB, as root | Refuses a mounted, swapped or busy disk (it holds the disk exclusively while reading), a partition, an output on the same disk, a disk without a seal record or canary, a disk whose seal record is not exactly `sealed` or that shows any trace of a start since sealing (see "A disk that has started is never an image"), build-time files left on the disk, a partition other than the EFI system partition, BIOS boot or ext4, and an ext4 file system that is not cleanly unmounted or fails `e2fsck -fn`. All of this is checked before the output file is created. Writes the filesystem-aware copy into `.img.zst` plus `.sha256` and `.manifest.json` (with `seal_state` and `started_since_seal_checked`); deletes the output when the canary appears. `--dry-run` prints the copy plan. |
+| `capture.py verify` / `flash` | any / live USB on the target | `verify` checks both checksums, searches the image for the canary again, and checks the disk inside the image like capture does (seal state and traces of a start). For that it decompresses into a sparse temporary copy in `--work-dir` (default: the image folder; it needs free space for the used part of the disk plus 1 GiB) and always deletes it. `flash` writes the image only when the disk path is repeated with `--confirm-erase`, holds the disk exclusively, flushes and reads it back. |
+| `first-boot.py` + `systemd/*.service` | every flashed device, automatically | Refuses unless the disk carries a sealed image and no build marker. `identity`: first changes the seal record to `"state": "booted"` (before anything else, so this disk can never be captured again), then the new machine-id check, grows the root partition onto a larger disk, SSH host keys, certificate, hostname `woow-xxxxxx`, a new service-account password that must be changed at the first login. `run`: new RustDesk password, then the user phase through `runuser` with a temporary sudo rule (checked with `visudo -cf` in a private temporary file, then installed with mode 0440): new device record, then the release installer actions from `first-boot-plan.json` using the preinstalled images (no pulls), checks that no image was added, then opens the gates and starts the account-free services. The user phase refuses unless the seal record says `booted`. Each step leaves a marker; an interrupted first boot resumes. |
+| `verify.py dynamic` | flashed device after first boot, with sudo | Seal record `booted` (`seal-state-booted`), new identities, all non-account containers running and healthy, account services still off, no image pulled, no build address left, Tailscale not joined, the root partition fills the disk; `--with-release-verify` also runs `woow-release.py verify`. |
 | `lock-from-host.py` | reference machine, read-only | Writes a candidate lock in the rc1 lock format plus a gaps report; refuses to write a lock that would contain host details. |
 
 ## Step by step
@@ -121,7 +137,10 @@ Replace the values in angle brackets. The service account in the examples is `wo
 7. **Seal.** Log out of the desktop. From a text console (Ctrl+Alt+F3) or SSH:
    `sudo python3 distribution/image/seal.py --dry-run` (read the list), then
    `sudo python3 distribution/image/seal.py --yes-seal-this-build-machine --poweroff`.
-   Do not start the machine from its own disk again: that would start the first boot.
+   **Do not start the machine from its own disk again**: that would start the first
+   boot, which marks the disk `booted` and gives it its own identities and secrets;
+   capture and verify then refuse that disk for good, and the build must be redone.
+   Change the boot order to the live USB before powering on.
 8. **Static check and capture from a live USB.** Boot an Ubuntu 24.04 live USB
    and plug in a second USB disk for the image (at least 64 GiB free). Then:
    `sudo mount -o ro /dev/<root-partition> /mnt`,
@@ -131,13 +150,18 @@ Replace the values in angle brackets. The service account in the examples is `wo
    (prints the copy plan: EFI partition copied, ext4 through e2image, the rest zeros),
    then the same command without `--dry-run`,
    `python3 /tmp/woow-image/capture.py verify --image <usb-disk>/woow-golden-<release>.img.zst`
-   (must report `"canary_absent": true`),
+   (must report `"passed": true`, `"canary_absent": true`, `"disk_checked": true`,
+   `"seal_state": "sealed"`, `"started_since_seal": false`; it needs free space on the
+   image disk for a temporary copy of the used part of the disk, or give
+   `--work-dir <folder-with-space>`),
    and keep the tools next to the image: `cp -r /tmp/woow-image <usb-disk>/`.
    If capture reports an ext4 file system that is not clean, run
    `sudo e2fsck -f -p /dev/<root-partition>` once and capture again. If it reports
    the canary, no image was written: the message names the region that still
-   holds it. Do not start the build machine from its own disk (that would start
-   its first boot); fix the cause, rebuild and seal again.
+   holds it. If it reports that the disk "has started since it was sealed", no
+   image was written and none can be: rebuild and seal again. Do not start the
+   build machine from its own disk (that would start its first boot); fix the
+   cause, rebuild and seal again.
 9. **Flash the second N100.** Boot it from the live USB, plug in the image disk:
    `sudo python3 <usb-disk>/woow-image/capture.py flash --image <usb-disk>/woow-golden-<release>.img.zst --device /dev/<disk> --confirm-erase /dev/<disk>`.
    The target disk must be at least as large as the image; a larger disk is used
@@ -155,6 +179,9 @@ Replace the values in angle brackets. The service account in the examples is `wo
     account: `mkdir -p ~/.config/woow-image/accounts && touch ~/.config/woow-image/accounts/<id>.ready`
     then `systemctl --user start <unit>` (system units: `/etc/woow-image/accounts/<id>.ready`
     with sudo, then `sudo systemctl start <unit>`). The ids are in `first-boot-plan.json`.
+    First boot already removed the first-boot gate (`05-woow-first-boot-gate.conf`);
+    the account gate (`10-woow-account-gate.conf`) stays and is satisfied by the
+    marker (checklist F12).
 
 ## First boot and the network
 
@@ -201,10 +228,18 @@ Open question 6 asks the owner whether the first boot may rely on Internet acces
 - `capture.py` reads nothing and writes nothing when the disk or any partition is
   mounted, used as swap, held by another program, or holds the output. Free
   blocks and unused space never reach the image, and the canary proves it.
+- A disk that has started is never an image: first boot marks the seal record
+  `booted` as its very first write, and `capture.py capture` and `capture.py verify`
+  refuse unless the record says exactly `sealed` and `debugfs` finds no trace of a
+  start (first-boot markers, hand-over folder, user-phase markers, machine-id, SSH
+  host keys, journal machine-id folders). They first check that `debugfs` can list
+  the folder of the seal record, so a reading problem cannot hide a trace.
 - First boot records a marker per step, refuses an unsealed disk or the build
-  machine, refuses the build machine's machine-id, SSH keys or RustDesk ID,
-  removes its temporary sudo rule even after a crash, and stops before any
-  service starts if an image appears that was not in the seal record.
+  machine, runs its user phase only after the identity phase marked the disk
+  `booted`, refuses the build machine's machine-id, SSH keys or RustDesk ID,
+  installs its temporary sudo rule only after `visudo -cf` accepted it in a
+  private temporary file, removes the rule even after a crash, and stops before
+  any service starts if an image appears that was not in the seal record.
 - Done markers and reports never contain secrets; passwords are passed on stdin
   where the program allows it (RustDesk only accepts an argument; it runs once,
   as root, before anyone can log in).
@@ -216,8 +251,17 @@ Open question 6 asks the owner whether the first boot may rely on Internet acces
   phase 3. Network needs at first boot: see the table above.
 - Addresses: first boot uses the address the device has at first boot. A later
   DHCP change has the same effect as on rc1 devices; reserve the address.
-- Not handled yet: snapd device serial, popularity-contest id, other per-install
-  identifiers of optional Ubuntu components.
+- **Open release blocker: snapd device identity and the popularity-contest host
+  ID.** snapd keeps a device key (`/var/lib/snapd/device/private-keys-v1`) and the
+  serial the Snap Store issued for it (in `/var/lib/snapd/state.json`); when the
+  `popularity-contest` package is installed, `/etc/popularity-contest.conf` holds a
+  host ID (`MY_HOSTID`). Every device flashed from one image would share them.
+  Seal does not touch them yet because no reset method has been tested;
+  `verify.py static` reports `snapd-device-identity` and `popcon-host-id` as
+  warnings (names only, never values). An image ships only when checklist D6
+  passes (a reviewed and tested reset in `seal.py`, both checks `pass`) or the
+  owner accepts a written exception. Other per-install identifiers of optional
+  Ubuntu components are not handled yet either.
 - The EFI system partition is copied as it is (seal deletes nothing there).
 - The disk and partition GUIDs and the file-system UUIDs are the same on every
   device flashed from one image; this matters only if two such disks are ever
@@ -225,8 +269,9 @@ Open question 6 asks the owner whether the first boot may rely on Internet acces
 - The login-screen banner with the initial password is compiled into a database
   that every local program can read (the login screen must read it) until the
   password is changed; see open question 1.
-- Capture, flash, the exclusive disk hold and growing the root partition were
-  tested on disk image files, not yet on real N100 disks.
+- Capture (including the started-disk check), flash, the exclusive disk hold and
+  growing the root partition were tested on disk image files, not yet on real
+  N100 disks.
 
 ## Rollback and re-flash
 

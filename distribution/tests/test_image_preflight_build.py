@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 IMAGE = Path(__file__).resolve().parents[1] / 'image'
 
@@ -132,6 +133,42 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(build.lib.Refusal):
             builder.builtin({'id': 'mark-build-machine', 'kind': 'builtin'})
         self.assertEqual(builder.runner.calls, [])
+
+    def test_temporary_sudo_is_checked_in_a_temporary_file_before_it_is_installed(self):
+        seen = []
+
+        class Checking(RecordingRunner):
+            def run(self, args, check=True, **kw):
+                if [str(a) for a in args[:2]] == ['sudo', 'visudo']:
+                    candidate = Path(str(args[-1]))
+                    seen.append({'path': candidate, 'text': candidate.read_text(),
+                                 'mode': candidate.stat().st_mode & 0o777, 'calls_before': len(self.calls)})
+                return super().run(args, check=check, **kw)
+
+        runner = Checking()
+        builder = self.make(runner=runner, temporary_sudo=True)
+        with mock.patch.object(build.lib, 'machine_id_sha256', return_value='e' * 64):
+            builder.builtin({'id': 'mark-build-machine', 'kind': 'builtin'})
+        self.assertEqual(len(seen), 1)
+        check = seen[0]
+        # checked in a private temporary file outside /etc/sudoers.d, which is gone afterwards
+        self.assertNotIn('/etc/sudoers.d', str(check['path']))
+        self.assertEqual(check['text'], f'{builder.user} ALL=(ALL) NOPASSWD: ALL\n')
+        self.assertEqual(check['mode'], 0o600)
+        self.assertFalse(check['path'].parent.exists())
+        # nothing reached /etc/sudoers.d before visudo accepted the rule
+        self.assertFalse([c for c in runner.calls[:check['calls_before']] if '/etc/sudoers.d' in ' '.join(c)])
+        sudoers = [c for c in runner.calls if '/etc/sudoers.d' in ' '.join(c) or 'visudo' in c]
+        self.assertEqual(sudoers, [
+            ['sudo', 'visudo', '-cf', str(check['path'])],
+            ['sudo', 'install', '-m', '0440', '-o', 'root', '-g', 'root', str(check['path']), build.SUDOERS_BUILD_STAGED],
+            ['sudo', 'mv', '-f', build.SUDOERS_BUILD_STAGED, build.SUDOERS_BUILD]])
+        self.assertTrue(Path(build.SUDOERS_BUILD_STAGED).name.startswith('.'))  # sudo never reads it
+        # without the option there is no sudo rule at all
+        plain = RecordingRunner()
+        with mock.patch.object(build.lib, 'machine_id_sha256', return_value='e' * 64):
+            self.make(runner=plain).builtin({'id': 'mark-build-machine', 'kind': 'builtin'})
+        self.assertFalse([c for c in plain.calls if 'sudoers' in ' '.join(c) or 'visudo' in c])
 
     def test_steps_after_marking_need_the_marker(self):
         builder = self.make(marked=False, allow_pending=True, only=['desktop-extras'])

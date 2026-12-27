@@ -23,8 +23,9 @@ BUILD_ID = '0123456789abcdef0123456789abcdef'
 NEEDLE = 'WOOW-SEAL-CANARY-' + '0123456789abcdef' * 2
 STANDARD_NETPLAN = ('# Let NetworkManager manage all devices on this system\nnetwork:\n  version: 2\n'
                     '  renderer: NetworkManager\n')
-# Assembled at run time so secret scanners do not mistake this fake key for a real one.
-FAKE_KEY = '-----BEGIN OPENSSH ' + 'PRIVATE KEY-----\nAAAA\n-----END OPENSSH ' + 'PRIVATE KEY-----\n'
+# Assembled at run time (a join, which the compiler does not fold into one constant) so secret
+# scanners do not mistake this fake key for a real one, in the source or in a compiled .pyc.
+FAKE_KEY = ''.join(['-----BEGIN OPENSSH ', 'PRIVATE KEY-----\nAAAA\n-----END OPENSSH ', 'PRIVATE KEY-----\n'])
 
 
 def write(root, rel, text='', mode=None):
@@ -71,6 +72,11 @@ def build_tree(root):
     write(root, 'root/.config/rustdesk/RustDesk.toml', "id = '123456789'\npassword = 'x'\n")
     write(root, 'var/log/syslog', 'build log line\n' * 50)
     write(root, 'var/log/journal/abc/system.journal', 'binary')
+    write(root, 'var/log/journal/' + BUILD_ID + '/system@1.journal', 'binary')  # named after the machine-id
+    write(root, 'etc/woow-image/allow-new-images', '')  # lab switch left on
+    write(root, 'var/backups/woowtech-cockpit/index.html', 'saved ui')
+    write(root, 'var/backups/woowtech-cockpit-source/manifest.json', '{"site": "saved"}')
+    write(root, 'var/backups/dpkg.status.0', 'Package: base-files\n')
     write(root, 'var/log/apt/history.log.1.gz', 'old')
     home = 'home/woow'
     write(root, home + '/.bash_history', 'sudo something\n')
@@ -103,6 +109,7 @@ def build_tree(root):
     write(root, home + '/.local/state/woow-mcp-edge/backups/old.conf', 'old')
     write(root, home + '/.cache/woow-release/richdocuments.tar.gz', 'office archive')
     write(root, home + '/.cache/thumbnails/x.png', 'thumb')
+    write(root, home + '/.local/share/tailscale/tailscaled.state', '{"private": "node key"}')
     return home
 
 
@@ -195,6 +202,112 @@ class SealTests(unittest.TestCase):
         failed = [c for c in result['checks'] if c['status'] == 'fail']
         self.assertEqual(failed, [])
         self.assertTrue(result['passed'])
+        checks = {c['name']: c for c in result['checks']}
+        for name in ('not-booted', 'no-allow-new-images', 'journal-empty', 'snapd-device-identity', 'popcon-host-id'):
+            self.assertEqual(checks[name]['status'], 'pass', name)
+
+    def test_seal_removes_new_scope_items(self):
+        self.sealer().run()
+        r, h = self.root, self.root / self.home
+        # the journal folder named after the build machine-id, the lab switch, the installer backups
+        self.assertFalse(lib.exists(r / 'var/log/journal' / BUILD_ID))
+        self.assertFalse(lib.exists(r / lib.ALLOW_NEW_IMAGES))
+        self.assertEqual(sorted(p.name for p in (r / 'var/backups').iterdir()), ['dpkg.status.0'])
+        # Tailscale stays logged out: its per-user state is emptied too
+        self.assertEqual(list((h / '.local/share/tailscale').iterdir()), [])
+        self.assertEqual(list((r / 'var/lib/tailscale').iterdir()), [])
+        record = json.loads((r / lib.SEAL_RECORD).read_text())
+        self.assertEqual(record['service_home'], '/' + self.home)
+
+    def test_verify_static_fails_on_each_new_leftover(self):
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        leftovers = {
+            'journal-empty': 'var/log/journal/' + 'fedcba9876543210' * 2,
+            'no-allow-new-images': lib.ALLOW_NEW_IMAGES,
+            'secret-scan': self.home + '/.local/share/someapp/id_ed25519',
+        }
+        for check, rel in leftovers.items():
+            path = self.root / rel
+            if check == 'journal-empty':
+                path.mkdir(parents=True)  # an empty folder is enough: its name is the machine-id
+            else:
+                write(self.root, rel, FAKE_KEY if check == 'secret-scan' else '')
+            result = verify.static_checks(context())
+            self.assertIn(check, result['failed'], rel)
+            self.assertFalse(result['passed'])
+            path.rmdir() if path.is_dir() else path.unlink()
+            self.assertTrue(verify.static_checks(context())['passed'], rel)
+
+    def test_secret_scan_covers_local_share_and_backups_but_not_image_layers(self):
+        self.sealer().run()
+        layer = self.root / self.home / '.local/share/containers/storage/overlay/l/x-key'
+        write(layer.parent, layer.name, FAKE_KEY)  # upstream image content: not a build secret
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertTrue(result['passed'], result['failed'])
+        write(self.root, 'var/backups/woowtech-other/key.pem', FAKE_KEY)
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertIn('secret-scan', result['failed'])
+        self.assertIn('var/backups/woowtech-other/key.pem', next(c for c in result['checks'] if c['name'] == 'secret-scan')['detail'])
+
+    def test_verify_static_refuses_a_tree_that_started_after_sealing(self):
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        traces = {
+            lib.FIRST_BOOT_DONE: '{}',
+            lib.FIRST_BOOT_RUNNING: '',
+            lib.FIRST_BOOT_STEPS + '/machine-id.json': '{}',
+            lib.HANDOVER + '/device-handover.json': '{}',
+            self.home + '/' + lib.USER_DONE: '{}',
+            self.home + '/' + lib.USER_RUNNING: '',
+            self.home + '/' + lib.USER_STEPS + '/apps.json': '{}',
+            'etc/ssh/ssh_host_ed25519_key.pub': 'ssh-ed25519 AAAANEW device\n',
+        }
+        for rel, text in traces.items():
+            existed = {p for p in (self.root / rel).parents if p.exists()}
+            path = write(self.root, rel, text)
+            result = verify.static_checks(context())
+            self.assertIn('not-booted', result['failed'], rel)
+            path.unlink()
+            for folder in path.parents:
+                if folder in existed:
+                    break
+                folder.rmdir()  # an empty first-boot folder is a trace too: remove what this case made
+        (self.root / 'etc/machine-id').write_text('fedcba9876543210' * 2 + '\n')
+        self.assertIn('not-booted', verify.static_checks(context())['failed'])
+        (self.root / 'etc/machine-id').write_text('')
+        record = self.root / lib.SEAL_RECORD
+        sealed = record.read_text()
+        record.write_text(json.dumps(dict(json.loads(sealed), state='booted')))
+        result = verify.static_checks(context())
+        self.assertIn('not-booted', result['failed'])
+        self.assertIn('seal-record', result['failed'])
+        record.write_text(sealed)
+        self.assertTrue(verify.static_checks(context())['passed'])
+
+    def test_open_release_blockers_are_warnings(self):
+        self.sealer().run()
+        write(self.root, 'var/lib/snapd/device/private-keys-v1/abc', 'fake device key')
+        write(self.root, 'var/lib/snapd/state.json', '{"data": {"auth": {"device": {"serial": "fake-serial"}}}}')
+        write(self.root, 'etc/popularity-contest.conf', 'MY_HOSTID="0123456789abcdef0123456789abcdef"\nPARTICIPATE="no"\n')
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertTrue(result['passed'], result['failed'])
+        checks = {c['name']: c for c in result['checks']}
+        self.assertEqual(checks['snapd-device-identity']['status'], 'warn')
+        self.assertIn('private-keys-v1 (not empty)', checks['snapd-device-identity']['detail'])
+        self.assertIn('/var/lib/snapd/state.json', checks['snapd-device-identity']['detail'])
+        self.assertEqual(checks['popcon-host-id']['status'], 'warn')
+        self.assertIn('open release blocker', checks['popcon-host-id']['detail'])
+        # names only: never a value
+        text = json.dumps(result)
+        for value in ('fake-serial', 'fake device key', '0123456789abcdef0123456789abcdef'):
+            self.assertNotIn(value, text)
+        # a state.json without a serial and a popcon file without a host ID are no finding
+        write(self.root, 'var/lib/snapd/state.json', '{"data": {}}')
+        (self.root / 'var/lib/snapd/device/private-keys-v1/abc').unlink()
+        write(self.root, 'etc/popularity-contest.conf', 'PARTICIPATE="no"\n')
+        checks = {c['name']: c for c in verify.static_checks(verify.Context(self.root, user='woow', home=self.home))['checks']}
+        self.assertEqual((checks['snapd-device-identity']['status'], checks['popcon-host-id']['status']), ('pass', 'pass'))
 
     def test_unsealed_tree_fails_static_verification(self):
         result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))

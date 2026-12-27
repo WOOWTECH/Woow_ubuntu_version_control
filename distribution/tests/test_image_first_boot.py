@@ -33,14 +33,31 @@ class FakeRunner:
         self.keygen = 0
         self.root_source = ''
         self.growpart_rc = 0
+        self.visudo_rc = 0
+        self.seen = []  # (command, what the disk looked like when it ran)
+
+    def sudoers_state(self):
+        files = {}
+        folder = self.root / 'etc/sudoers.d'
+        for path in sorted(folder.iterdir()) if folder.is_dir() else []:
+            files[path.name] = oct(path.stat().st_mode & 0o777)
+        return files
 
     def run(self, args, check=True, input=None, env=None, capture=False, timeout=None, cwd=None):
         args = [str(a) for a in args]
         self.calls.append(args)
+        seal = self.root / lib.SEAL_RECORD
+        self.seen.append((args[0], {'seal_state': json.loads(seal.read_text()).get('state') if seal.is_file() else None,
+                                    'sudoers.d': self.sudoers_state()}))
         if input is not None:
             self.inputs.append((args[0], input))
         out, rc = '', 0
-        if args[0] == 'systemd-machine-id-setup':
+        if args[0] == 'visudo':
+            candidate = Path(args[-1])
+            self.seen[-1][1].update(candidate=candidate, candidate_text=candidate.read_text(),
+                                    candidate_mode=oct(candidate.stat().st_mode & 0o777))
+            rc = self.visudo_rc
+        elif args[0] == 'systemd-machine-id-setup':
             (self.root / 'etc/machine-id').write_text(self.new_machine_id + '\n')
         elif args[:2] == ['ssh-keygen', '-A']:
             self.keygen += 1
@@ -132,6 +149,58 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(self.runner.count('runuser', '-u', 'woow'), 1)
         self.assertEqual(self.runner.count('systemctl', 'start', '--no-block', 'woowtech-piweb-gateway.service'), 1)
         self.assertTrue(self.runner.count('systemctl', 'disable'))
+
+    def test_identity_marks_the_seal_record_booted_before_anything_else(self):
+        self.boot().identity()
+        record = json.loads((self.root / lib.SEAL_RECORD).read_text())
+        self.assertEqual(record['state'], 'booted')
+        self.assertTrue(record['booted_utc'])
+        self.assertEqual(record['service_user'], 'woow')  # the rest of the record is kept
+        # readable by the service account (its user phase checks the state)
+        self.assertEqual((self.root / lib.SEAL_RECORD).stat().st_mode & 0o777, 0o644)
+        # every command, the first one included, ran after the record said 'booted'
+        self.assertTrue(self.runner.seen)
+        self.assertEqual({seen['seal_state'] for _, seen in self.runner.seen}, {'booted'})
+        self.assertEqual(self.runner.seen[0][0], 'systemd-machine-id-setup')
+        self.assertEqual(self.boot().status()['seal_state'], 'booted')
+
+    def test_a_resumed_first_boot_accepts_the_booted_record(self):
+        self.runner.runuser_rc = 1
+        with self.assertRaises(fb.Failure):
+            self.boot().run()
+        self.assertEqual(json.loads((self.root / lib.SEAL_RECORD).read_text())['state'], 'booted')
+        self.runner.runuser_rc = 0
+        results = self.boot().run()
+        self.assertEqual(results['booted'], 'done')
+        self.assertTrue((self.root / lib.FIRST_BOOT_DONE).is_file())
+
+    def test_temporary_sudo_is_checked_before_it_is_installed(self):
+        self.boot().run()
+        visudo = [seen for command, seen in self.runner.seen if command == 'visudo']
+        self.assertEqual(len(visudo), 1)
+        seen = visudo[0]
+        # checked in a private temporary file outside /etc/sudoers.d, while nothing was installed
+        self.assertNotIn(self.root / 'etc/sudoers.d', seen['candidate'].parents)
+        self.assertEqual(seen['sudoers.d'], {})
+        self.assertIn('woow ALL=(ALL) NOPASSWD: ALL', seen['candidate_text'])
+        self.assertEqual(seen['candidate_mode'], '0o440')
+        self.assertFalse(lib.exists(seen['candidate']))  # the temporary copy is gone
+        self.assertFalse(lib.exists(seen['candidate'].parent))
+        # while the user phase ran, only the checked rule was there, with mode 0440
+        runuser = [seen for command, seen in self.runner.seen if command == 'runuser']
+        self.assertEqual(runuser[0]['sudoers.d'], {'woow-first-boot': '0o440'})
+        self.assertFalse((self.root / fb.SUDOERS).exists())
+        self.assertFalse((self.root / fb.SUDOERS_STAGED).exists())
+
+    def test_a_rule_visudo_rejects_is_never_installed(self):
+        self.runner.visudo_rc = 1
+        with self.assertRaises(fb.Failure):
+            self.boot().run()
+        self.assertEqual(self.runner.count('runuser'), 0)
+        self.assertFalse((self.root / fb.SUDOERS).exists())
+        self.assertFalse((self.root / fb.SUDOERS_STAGED).exists())
+        self.assertEqual(self.runner.sudoers_state(), {})
+        self.assertEqual([p.name for p in (self.root / lib.SYSTEM_STATE).iterdir() if p.name.startswith('sudoers-check-')], [])
 
     def test_second_run_is_a_no_op(self):
         self.boot().run()
@@ -251,7 +320,12 @@ class FirstBootTests(unittest.TestCase):
     def user_boot(self, release):
         home = self.root / 'srv/woow'
         write(home, '.config/systemd/user/app.service.d/' + lib.GATE_DROPIN, '[Unit]\n')
+        self.set_seal_state('booted')  # the identity phase ran first
         return self.boot(release_loader=lambda repo: release)
+
+    def set_seal_state(self, state):
+        path = self.root / lib.SEAL_RECORD
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), state=state)))
 
     def test_user_phase_regenerates_secrets_with_release_actions_and_opens_gates(self):
         release = self.release()
@@ -288,6 +362,30 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(ran.count('apps'), 1)
         self.assertEqual(ran.count('office'), 2)
         self.assertTrue((home / lib.USER_DONE).is_file())
+
+    def test_user_phase_refuses_unless_the_identity_phase_marked_the_disk_booted(self):
+        release = self.release()
+        loaded = []
+        home = self.root / 'srv/woow'
+        sealed = (self.root / lib.SEAL_RECORD).read_text()
+        cases = {'sealed (identity phase not started)': lambda: self.set_seal_state('sealed'),
+                 'in-progress': lambda: self.set_seal_state('in-progress'),
+                 'no seal record': lambda: (self.root / lib.SEAL_RECORD).unlink(),
+                 'build machine': lambda: (self.set_seal_state('booted'), write(self.root, lib.BUILD_MARKER, '{}')),
+                 'seal running': lambda: (self.set_seal_state('booted'), write(self.root, lib.SEAL_IN_PROGRESS, '{}'))}
+        for name, change in cases.items():
+            (self.root / lib.SEAL_RECORD).write_text(sealed)
+            for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
+                if lib.exists(self.root / marker):
+                    (self.root / marker).unlink()
+            change()
+            boot = self.boot(release_loader=lambda repo: loaded.append(repo) or release)
+            with self.assertRaises(lib.Refusal, msg=name):
+                boot.user_phase()
+        self.assertEqual(loaded, [])
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(lib.exists(home))  # nothing written for the service account
+        self.assertFalse(lib.exists(release.STATE))
 
     def test_pulled_image_stops_before_any_service_starts_and_can_be_accepted(self):
         self.runner.images = ['a' * 64, 'b' * 64]

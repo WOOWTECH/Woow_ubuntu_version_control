@@ -79,7 +79,9 @@ class Context:
         self.seal = lib.load_json(seal_path) if seal_path.is_file() else {}
         self.user = user or self.seal.get('service_user')
         if home is None and self.user:
-            home = pwd.getpwnam(self.user).pw_dir if lib.is_system_root(root) else 'home/' + self.user
+            recorded = self.seal.get('service_home')
+            home = (pwd.getpwnam(self.user).pw_dir if lib.is_system_root(root) else
+                    recorded if isinstance(recorded, str) and recorded.startswith('/') else 'home/' + self.user)
         self.home_rel = str(home or '').strip('/')
         self.home = self.root / self.home_rel
         self.uid = self.seal.get('uid')
@@ -122,25 +124,88 @@ def shadow_hashes(path):
             if len(f) > 1 and lib.has_password_hash(f[1])]
 
 
-def files_under(base, max_bytes):
-    """Small regular files under base (or base itself), never following symlinks."""
+def skipped(ctx, path, skip):
+    rel = ctx.rel(path)
+    return any(rel == entry or rel.startswith(entry + '/') for entry in skip)
+
+
+def walk_files(ctx, base, skip=()):
+    """Regular files under base (or base itself), never following symlinks; skipped folders are not entered."""
     base = Path(base)
-    if base.is_symlink():
+    if base.is_symlink() or skipped(ctx, base, skip):
         return []
     if base.is_file():
-        candidates = [base]
-    elif base.is_dir():
-        candidates = sorted(p for p in base.rglob('*') if p.is_file() and not p.is_symlink())
-    else:
-        return []
+        return [base]
     found = []
-    for path in candidates:
+    for top, dirs, files in os.walk(base) if base.is_dir() else []:
+        dirs[:] = sorted(d for d in dirs if not skipped(ctx, Path(top) / d, skip))
+        for name in sorted(files):
+            path = Path(top) / name
+            if not path.is_symlink() and path.is_file() and not skipped(ctx, path, skip):
+                found.append(path)
+    return found
+
+
+def files_under(ctx, base, max_bytes, skip=()):
+    """Regular files up to max_bytes under base (or base itself), never following symlinks."""
+    found = []
+    for path in walk_files(ctx, base, skip):
         try:
             if path.stat().st_size <= max_bytes:
                 found.append(path)
         except OSError:
             continue
     return found
+
+
+def blocker_findings(ctx, blocker):
+    """Which paths of an open release blocker carry an identity (names only, never values)."""
+    found = []
+    for pattern in blocker['paths']:
+        for path in ctx.paths(pattern):
+            if path.is_symlink() or not lib.exists(path):
+                continue
+            if path.is_dir():
+                if any(path.iterdir()):
+                    found.append(ctx.rel(path) + ' (not empty)')
+                continue
+            try:
+                data = path.read_bytes() if path.stat().st_size <= 64 * 1024 * 1024 else b''
+            except OSError:
+                found.append(ctx.rel(path) + ' (unreadable)')
+                continue
+            if path.name == 'state.json':
+                hit = b'"serial"' in data or b'"key-id"' in data
+            elif path.name == 'popularity-contest.conf':
+                hit = re.search(rb'^\s*MY_HOSTID\s*=\s*"?[0-9A-Fa-f]{8,}', data, re.M) is not None
+            else:
+                hit = bool(data.strip())
+            if hit:
+                found.append(ctx.rel(path))
+    return found
+
+
+def start_traces(ctx):
+    """What shows that this sealed tree has started (the list capture.py refuses)."""
+    found = ["seal state 'booted'"] if ctx.seal.get('state') == 'booted' else []
+    found += ['/' + path for path in lib.BOOT_TRACES if lib.exists(lib.under(ctx.root, path))]
+    found += ['~/' + path for path in lib.USER_BOOT_TRACES if lib.exists(ctx.home / path)]
+    machine_id = lib.under(ctx.root, 'etc/machine-id')
+    if machine_id.is_file() and not machine_id.is_symlink() and machine_id.read_text(errors='replace').strip():
+        found.append('a machine-id')
+    etc_ssh = lib.under(ctx.root, 'etc/ssh')
+    if etc_ssh.is_dir() and any(etc_ssh.glob('ssh_host_*')):
+        found.append('SSH host keys')
+    if journal_machine_folders(ctx):
+        found.append('journal folders named after a machine-id')
+    return found
+
+
+def journal_machine_folders(ctx):
+    journal = lib.under(ctx.root, 'var/log/journal')
+    if journal.is_symlink() or not journal.is_dir():
+        return []
+    return sorted(p.name for p in journal.iterdir() if lib.MACHINE_ID_NAME.match(p.name))
 
 
 def contains(path, needle):
@@ -169,7 +234,7 @@ def podman_secret_count(ctx):
 def static_checks(ctx):
     report = Report('static')
     seal = ctx.seal
-    report.ok('seal-record', seal.get('state') == 'sealed', lib.SEAL_RECORD)
+    report.ok('seal-record', seal.get('state') == 'sealed', f"{lib.SEAL_RECORD} state {seal.get('state')!r}")
     for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS, lib.CANARY_RECORD):
         report.ok('no-build-marker:' + Path(marker).name, not lib.exists(lib.under(ctx.root, marker)), marker)
     if not ctx.user:
@@ -183,6 +248,11 @@ def static_checks(ctx):
         report.ok('machine-id-empty', machine_id.stat().st_size == 0, 'must be an empty file so every device creates its own')
     keys = sorted(p.name for p in lib.under(ctx.root, 'etc/ssh').glob('ssh_host_*')) if lib.under(ctx.root, 'etc/ssh').is_dir() else []
     report.ok('ssh-host-keys-absent', not keys, f'{len(keys)} host key files')
+    traces = start_traces(ctx)
+    report.ok('not-booted', not traces, ('started since sealing: ' + ', '.join(traces)) if traces else
+              'no trace of a start since sealing (the same list capture.py refuses)')
+    report.ok('no-allow-new-images', not lib.exists(lib.under(ctx.root, lib.ALLOW_NEW_IMAGES)),
+              '/' + lib.ALLOW_NEW_IMAGES + ' (lab switch that accepts pulled images) must not ship')
 
     for entry in ctx.manifest['remove']:
         if 'special' in entry or entry.get('podman'):
@@ -223,8 +293,11 @@ def static_checks(ctx):
                  if (ctx.home / rel) != ctx.home and leftover(ctx.home / rel, 'remove-contents')]
     report.ok('app-data-empty', not bind_left, ', '.join(bind_left[:5]))
 
-    journal = sorted(lib.under(ctx.root, 'var/log/journal').rglob('*.journal')) if lib.under(ctx.root, 'var/log/journal').is_dir() else []
-    report.ok('journal-empty', not journal, f'{len(journal)} journal files')
+    journal_dir = lib.under(ctx.root, 'var/log/journal')
+    journal = walk_files(ctx, journal_dir) if journal_dir.is_dir() else []
+    named = journal_machine_folders(ctx)
+    report.ok('journal-empty', not journal and not named,
+              f'{len(journal)} files and {len(named)} folders named after a machine-id under /var/log/journal')
     log_bytes = sum(p.stat().st_size for p in lib.under(ctx.root, 'var/log').rglob('*')
                     if p.is_file() and not p.is_symlink()) if lib.under(ctx.root, 'var/log').is_dir() else 0
     report.add('logs-small', 'pass' if log_bytes <= LOG_WARN_BYTES else ('warn' if log_bytes <= LOG_FAIL_BYTES else 'fail'),
@@ -274,13 +347,12 @@ def static_checks(ctx):
 
     scan = ctx.manifest['secret_scan']
     excluded = {ctx.rel(p) for pattern in scan.get('exclude', []) for p in ctx.paths(pattern)}
+    # Folders skipped only while walking 'paths' (never for canary_extra_paths).
+    walk_excluded = excluded | {ctx.rel(p) for pattern in scan.get('exclude_under_paths', []) for p in ctx.paths(pattern)}
     hits = []
     for pattern in scan['paths']:
         for base in ctx.paths(pattern):
-            files = [base] if base.is_file() else (sorted(p for p in base.rglob('*') if p.is_file()) if base.is_dir() and not base.is_symlink() else [])
-            for path in files:
-                if any(ctx.rel(path) == e or ctx.rel(path).startswith(e + '/') for e in excluded):
-                    continue
+            for path in walk_files(ctx, base, walk_excluded):
                 names = lib.scan_secret_patterns(path, scan.get('max_bytes', 1024 * 1024))
                 if names:
                     hits.append(f'{ctx.rel(path)} [{",".join(names)}]')
@@ -292,13 +364,13 @@ def static_checks(ctx):
     report.ok('canary-recorded', needle is not None,
               'seal record carries the build canary' if needle else 'no canary: rebuild with the plant-canary step')
     if needle is not None:
-        bases = list(scan['paths']) + list(scan.get('canary_extra_paths', []))
+        bases = [(p, walk_excluded) for p in scan['paths']] + [(p, excluded) for p in scan.get('canary_extra_paths', [])]
         limit = scan.get('canary_max_bytes', 256 * 1024 * 1024)
         seen, found = set(), []
-        for pattern in bases:
+        for pattern, skip in bases:
             for base in ctx.paths(pattern):
-                for path in files_under(base, limit):
-                    if path in seen or any(ctx.rel(path) == e or ctx.rel(path).startswith(e + '/') for e in excluded):
+                for path in files_under(ctx, base, limit, skip):
+                    if path in seen:
                         continue
                     seen.add(path)
                     if contains(path, needle):
@@ -313,6 +385,12 @@ def static_checks(ctx):
         report.ok('no-build-address', not found, ', '.join(found[:10]), warn_only=True)
     else:
         report.add('no-build-address', 'warn', 'the seal record has no build addresses to compare')
+    # Known identities without a tested reset method: warnings, and open release blockers (checklist D6).
+    for blocker in ctx.manifest.get('open_release_blockers', []):
+        present = blocker_findings(ctx, blocker)
+        report.add(blocker['id'], 'warn' if present else 'pass',
+                   ('present: ' + ', '.join(present) + '; open release blocker, no tested reset method yet (checklist D6)')
+                   if present else 'not present')
     return report.result()
 
 
@@ -331,9 +409,11 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
     seal = ctx.seal
     build = seal.get('build_identity') or {}
     report.ok('seal-record-present', bool(seal), 'travels with the image')
+    report.ok('seal-state-booted', seal.get('state') == 'booted', 'first boot marked the disk booted, so capture.py refuses it')
     report.ok('first-boot-done', lib.under(ctx.root, lib.FIRST_BOOT_DONE).is_file())
     report.ok('first-boot-user-done', (ctx.home / lib.USER_DONE).is_file())
-    report.ok('temporary-sudo-removed', not lib.exists(lib.under(ctx.root, 'etc/sudoers.d/woow-first-boot')))
+    report.ok('temporary-sudo-removed', not any(lib.exists(lib.under(ctx.root, 'etc/sudoers.d/' + name))
+                                                for name in ('woow-first-boot', '.woow-first-boot.partial')))
     current = lib.machine_id_sha256(ctx.root)
     report.ok('machine-id-new', bool(current) and current != build.get('machine_id_sha256'))
     etc_ssh = lib.under(ctx.root, 'etc/ssh')
