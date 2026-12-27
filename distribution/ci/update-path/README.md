@@ -1,0 +1,50 @@
+# Update path run on GitHub-hosted runners
+
+`.github/workflows/update-path-e2e.yml` runs the reference machine's next maintenance step for real on a
+throwaway GitHub-hosted Ubuntu 24.04 runner, starting from the versions the reference machine runs (release lock
+`distribution/releases/2026.12.27-rc1`, with its provenance), one step at a time:
+
+1. **Owner sudo block** (`owner-sudo-step.sh`): pasted as one heredoc block into an interactive shell of a
+   second sudo account, through a terminal. Cockpit refuses the main account, so on the reference machine the
+   owner's Cockpit terminal is such an account and cannot read the main account's home; the block reads nothing
+   from any home. As root, in a new root-owned 0700 temporary directory, it clones `WOOWTECH/Woow_cockpit`,
+   checks out release 2026.12.27.1 by its full commit, checks `git rev-parse HEAD` (and the tree and VERSION),
+   installs only when the installer's plan is the rehearsed one (6 files, no directories, no removals, no
+   packages, brand woowtech, the backup timer stop and start), verifies, installs the Apporo parallel entrance
+   again from the same checkout with its own Pi Web mode and configuration, and puts the 9 platform packages on
+   hold.
+2. **EMQX**: `upgrade.sh` from a checkout of `WOOWTECH/Woow_podman_emqx` main at run time (the SHA is recorded).
+3. **Nextcloud**: `install.sh` from `maint/image-v1` at 284266aa.
+
+Before state: the platform packages at the lock versions (apt still offers all nine; a missing one would be
+recorded), Cockpit add-ons 2026.12.12.2 with the two apps page files the reference machine got by hand, an Apporo
+parallel entrance installed from the commit its record names (placeholder public origin), EMQX 937ab4b1 plus the
+same hand-made `ExecStartPre` line, Nextcloud 19a76095, each through its documented install path.
+
+Test data: an MQTT retained message and a persistent session, a Nextcloud user with a file, an EMQX setting saved
+through the Cockpit settings backend (after step 2: EMQX 937ab4b1 has no settings contract).
+
+After each step: measured downtime (MQTT connect loop and a steady client, EMQX dashboard, Nextcloud status.php,
+Collabora discovery, the Apporo entrance, the main Cockpit), test data intact, which units restarted against the
+rehearsal's prediction, the EMQX settings replay bound by Cockpit 2026.12.27.1 (engine 2.0.8), the 9 holds.
+
+Files:
+
+| File | What it does |
+|---|---|
+| `run.sh <phase>` | the phases of the workflow, one per step |
+| `owner-sudo-step.sh`, `.sha256` | the owner block (byte-identical to the one in the owner's instructions) |
+| `dryrun_gate.py` | the procedure's "the dry run must print exactly this" rule for EMQX and Nextcloud |
+| `snapshot.py` | unit and container snapshots; what restarted between two of them |
+| `results.py` | check records, downtime windows, the summary |
+| `mqttlite.py`, `httpprobe.py` | the downtime probes and MQTT test data (stdlib only) |
+| `nctest.py`, `cockpit_checks.py` | Nextcloud WebDAV data; Cockpit helper calls, logins and pages |
+| `scrub.py` | `::add-mask::` for every generated credential; scrubs the results before upload |
+| `emqx-hand-edit.txt` | the reference machine's hand-made EMQX unit lines (resolved upstream by PR #18) |
+| `expected-cockpit-after.sha256` | the 5 installed files of release 2026.12.27.1 (public file hashes) |
+| `requirements-playwright.txt` | hash-pinned test tooling for the Nextcloud package's own Office browser test |
+
+CI only: the scripts change the machine they run on (apt, sudo, users, systemd --user, podman). Nothing from a
+real device goes into this run: public repositories at pinned commits, public images by digest, Node.js by its
+published checksum, throwaway credentials generated in the job and masked. The artifact holds logs and JSON only
+(retention 7 days).

@@ -1,0 +1,84 @@
+name: Update path run (Cockpit, EMQX, Nextcloud)
+# The reference machine's next maintenance step, really run on a throwaway GitHub-hosted Ubuntu 24.04 runner:
+# rootless Podman + Quadlet under systemd --user with linger, the before state the release lock 2026.12.27-rc1
+# records (Cockpit add-ons 2026.12.12.2 with an Apporo parallel entrance, EMQX 937ab4b1 plus its hand-made unit
+# line, Nextcloud 19a76095), then the written procedure one step at a time: the owner sudo block pasted from a second
+# sudo account (Cockpit 2026.12.27.1, the Apporo entrance installed again, the 9 package holds), EMQX at main HEAD,
+# Nextcloud maint/image-v1 284266aa. Downtime probes run the whole time. Public sources only (repos at pinned
+# commits, images by digest, Node.js by checksum); generated throwaway credentials are masked; the artifact holds
+# logs and JSON results only. See distribution/ci/update-path/README.md.
+on:
+  push:
+    branches: [feat/update-path-e2e-20261227]
+    paths:
+      - '.github/workflows/update-path-e2e.yml'
+      - 'distribution/ci/update-path/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: update-path-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  update-path:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    env:
+      UPDATE_PATH_WORK: ${{ runner.temp }}/update-path
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the runner (second sudo account, owner home 0750, LAN-like address, disk)
+        run: bash distribution/ci/update-path/run.sh prep
+      - name: Platform packages at the lock versions, Node.js for the Pi gateways
+        run: bash distribution/ci/update-path/run.sh platform
+      - name: Rootless Podman + systemd --user with linger
+        run: bash distribution/ci/update-path/run.sh userenv
+      - name: Before state - Cockpit add-ons 2026.12.12.2 (and the hand-copied apps page files)
+        run: bash distribution/ci/update-path/run.sh cockpit-before
+      - name: Before state - Apporo parallel entrance (like the reference machine's)
+        run: bash distribution/ci/update-path/run.sh apporo-before
+      - name: Before state - EMQX 937ab4b1 plus the hand-made unit line
+        run: bash distribution/ci/update-path/run.sh emqx-before
+      - name: Before state - Nextcloud 19a76095
+        timeout-minutes: 60
+        run: bash distribution/ci/update-path/run.sh nextcloud-before
+      - name: Before state - Office baseline (the package's own browser test)
+        timeout-minutes: 30
+        run: bash distribution/ci/update-path/run.sh office-before
+      - name: Test data (MQTT retained message and persistent session, Nextcloud user and file)
+        run: bash distribution/ci/update-path/run.sh testdata
+      - name: Start the downtime probes
+        run: bash distribution/ci/update-path/run.sh probes-start
+      - name: Step 1 - the owner sudo block from the second sudo account (Cockpit, Apporo, holds)
+        timeout-minutes: 20
+        run: bash distribution/ci/update-path/run.sh step1
+      - name: Checks after step 1
+        run: bash distribution/ci/update-path/run.sh check1
+      - name: Step 2 - EMQX at main HEAD (upgrade.sh)
+        timeout-minutes: 20
+        run: bash distribution/ci/update-path/run.sh step2
+      - name: Checks after step 2
+        run: bash distribution/ci/update-path/run.sh check2
+      - name: An EMQX setting saved through the Cockpit settings backend
+        timeout-minutes: 15
+        run: bash distribution/ci/update-path/run.sh settings-save
+      - name: Step 3 - Nextcloud maint/image-v1 284266aa (install.sh)
+        timeout-minutes: 30
+        run: bash distribution/ci/update-path/run.sh step3
+      - name: Checks after step 3
+        timeout-minutes: 30
+        run: bash distribution/ci/update-path/run.sh check3
+      - name: Collect, scrub and summarize
+        if: always()
+        run: bash distribution/ci/update-path/run.sh final
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-path-results
+          path: ${{ runner.temp }}/update-path/results/
+          retention-days: 7
+          if-no-files-found: warn
