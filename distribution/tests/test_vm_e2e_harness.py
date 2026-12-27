@@ -57,6 +57,70 @@ def env_facts(machine, **extra):
     return files
 
 
+STAND_INS = {'headscale-ngrok.service': 'user', 'cockpit-apporo-pi-public.service': 'system'}
+PLAN_GATES = (('headscale-ngrok', 'user', 'headscale-ngrok.service'), ('apporo-tunnel', 'user', 'apporo-cockpit-tunnel.service'),
+              ('piweb-public', 'system', 'woowtech-piweb-gateway-public.service'),
+              ('piweb-vpn', 'user', 'woow-pi-vpn-proxy.service'), ('apporo-pi-public', 'system', 'cockpit-apporo-pi-public.service'))
+
+
+def gate_rows(boot):
+    """gate_tests output: the two CI stand-ins loaded (functional on boot 1), the other gated units not installed."""
+    rows = []
+    for ident, scope, unit in PLAN_GATES:
+        row = {'id': ident, 'scope': scope, 'unit': unit, 'dropins': ['10-woow-account-gate.conf'],
+               'gate_condition_names_marker': True, 'load_state': 'not-found', 'active_state': 'inactive',
+               'stand_in': False, 'fragment_path': None, 'drop_in_paths': [], 'marker_present': False}
+        if unit in STAND_INS:
+            folder = ('/home/woow/.config/systemd/user/' if scope == 'user' else '/etc/systemd/system/') + unit + '.d/'
+            row.update(load_state='loaded', stand_in=True,
+                       fragment_path=f'/usr/local/lib/systemd/{scope}/{unit}',
+                       drop_in_paths=[f'/usr/lib/systemd/{scope}/service.d/10-timeout-abort.conf',
+                                      folder + '10-woow-account-gate.conf'],
+                       at_boot={'condition': 'no', 'active': 'inactive', 'condition_checked': True,
+                                'unit_file_state': 'enabled'})
+            if boot == 1:
+                def start(condition, active):
+                    return {'start_exit': 0, 'condition': condition, 'condition_checked_anew': True, 'active': active,
+                            'sub': 'exited' if active == 'active' else 'dead'}
+                row.update(without_marker=dict(start('no', 'inactive'), unmet=[
+                               'Condition: start condition unmet at Mon 2026-12-28 10:00:00 UTC; 1s ago',
+                               f"ConditionPathExists=/x/{ident}.ready was not met"]),
+                           marker_made=True, with_marker=start('yes', 'active'),
+                           marker_removed_again=start('no', 'inactive'))
+        rows.append(row)
+    return {'gates': rows}
+
+
+def pam_results():
+    """boot 2: pam_scope_tests and password_change_tests of a correct device."""
+    scope = {'local_file_before': True, 'service_account': 'PAM_SUCCESS', 'service_account_last_change': '0',
+             'vendor_only_service_account': 'PAM_NEW_AUTHTOK_REQD', 'other_account_created': True,
+             'other_account_last_change': '0', 'other_account_systemd_user': 'PAM_NEW_AUTHTOK_REQD',
+             'exception_password_expired': 'PAM_SUCCESS', 'exception_account_expired': 'PAM_ACCT_EXPIRED',
+             'cleaned_up': True}
+    change = {'before': {'local_file': True, 'banner_source': True, 'banner_marker': True, 'last_change': '0',
+                         'handover_initial_password_present': True},
+              'chpasswd': {'exit_code': 0, 'stderr': '', 'last_change': '20815'},
+              'login_check': {'start_exit': 0, 'Result': 'success', 'ConditionResult': 'yes', 'ActiveState': 'inactive',
+                              'ExecMainStatus': '0', 'timer_unit_file_state': 'disabled'},
+              'after': {'local_file': False, 'vendor_file': True, 'service_account': 'PAM_SUCCESS',
+                        'banner_source': False, 'banner_marker': False, 'compiled_database_shows_old_password': False,
+                        'handover_initial_password_present': False, 'handover_must_change': False},
+              'verify_after': {'exit_code': 1, 'checks': {'service-account-manager-pam': {
+                  'status': 'pass', 'detail': 'no /etc/pam.d/systemd-user: PAM reads /usr/lib/pam.d/systemd-user'}}}}
+    return scope, change
+
+
+CAPTURE_LAYOUT = [{'kind': 'raw', 'start': 0, 'length': 1024, 'what': 'protective MBR and primary GPT header'},
+                  {'kind': 'raw', 'start': 1024, 'length': 16384, 'what': 'primary GPT entries'},
+                  {'kind': 'raw', 'start': 1048576, 'length': 4194304, 'what': 'partition 14 BIOS boot partition'},
+                  {'kind': 'raw', 'start': 5242880, 'length': 111149056, 'what': 'partition 15 EFI system partition (FAT)'},
+                  {'kind': 'zero', 'start': 116391936, 'length': 958398464, 'what': 'unused space'},
+                  {'kind': 'ext', 'start': 1074790400, 'length': 192198721024, 'what': 'partition 1 ext4'},
+                  {'kind': 'raw', 'start': 193273511424, 'length': 16384, 'what': 'backup GPT entries'},
+                  {'kind': 'raw', 'start': 193273527808, 'length': 512, 'what': 'backup GPT header'}]
+
+
 def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     """A complete, passing stage-1 result set (as the harness writes it)."""
     folder = Path(folder)
@@ -82,7 +146,9 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                                                       'build-log', '/var/tmp/woow-image-canary']},
         'B9_popularity_contest': 'no such package', 'B9_step_done': True,
         'C1_sessions': [], 'C1_desktop_session_of_service_account': False,
-        'F11_first_boot_on_build_machine': {'exit_code': 1, 'refused': True, 'unchanged': True, 'message': 'build machine'}})
+        'F11_first_boot_on_build_machine': {'exit_code': 1, 'refused': True, 'unchanged': True,
+                                            'message': 'first boot step failed: etc/woow-image/build-machine.json exists: '
+                                                       'this is the build machine, not a flashed device. Nothing was changed.'}})
     preview_build = {'lib/node_modules/@agegr/pi-web/.next/prerender-manifest.json': {'previewModeId_sha256': 'aaa'}}
     preview_device = {'lib/node_modules/@agegr/pi-web/.next/prerender-manifest.json':
                       {'previewModeId_sha256': 'aaa' if preview_shared else 'bbb'}}
@@ -98,23 +164,31 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                              'nm_system_connections': 0, 'ssh_units': {'ssh.service': '/dev/null', 'ssh.socket': '/dev/null'}})
     static_checks = [check('seal-record'), check('ssh-masked'), check('ssh-package-kept'), check('ssh-host-keys-absent'),
                      check('package-absent:popularity-contest'), check('no-password-hashes'), check('swap-cleared'),
-                     check('removed:agent-logins'),
+                     check('removed:agent-logins'), check('service-account-manager-pam'),
+                     check('ci-scoped-image', 'warn', 'built with build.py --ci-scope stage1 ...'),
                      check('snapd-device-identity', 'warn', 'names only')]
     if release == '2026.11.15-rc1':
         static_checks.append(check('piweb-preview-key-rotation', 'fail', 'no preparePreviewSecrets'))
     put('verify-static.json', wrapped({'passed': release != '2026.11.15-rc1', 'checks': static_checks},
                                       code=1 if release == '2026.11.15-rc1' else 0))
     put('negative-d2.json', wrapped(None, 2, 'REFUSED: /dev/loop3 or its partitions are in use (/x).'))
-    put('capture-dry-run.json', wrapped({'layout': [{'kind': 'raw'}, {'kind': 'ext'}]}))
+    put('capture-dry-run.json', wrapped({'layout': CAPTURE_LAYOUT, 'canary_check': True, 'seal_state': 'sealed',
+                                         'started_since_seal': False, 'size_bytes': 193273528320, 'ci_scope': 'stage1'}))
     put('capture.json', wrapped({'raw_sha256': 'r'}))
     put('image-manifest.json', {'release': release, 'canary_checked': True, 'canary_found': False, 'seal_state': 'sealed',
                                 'started_since_seal_checked': True, 'internal_only': True, 'compressed_sha256': 'img',
-                                'raw_bytes': 10})
+                                'raw_bytes': 10, 'ci_scope': 'stage1'})
     put('capture-verify.json', wrapped({'passed': True, 'problems': [], 'seal_state': 'sealed'}))
     put('harness.json', {'independent_canary_hits': 0, 'image_unchanged': True, 'image_sha256_after_capture': 'img',
-                         'image_sha256_at_end': 'img', 'device_disk_bytes': 20, 'image_raw_bytes': 10})
+                         'image_sha256_at_end': 'img', 'device_disk_bytes': 20, 'image_raw_bytes': 10,
+                         'boot1_seconds': 129, 'boot2_seconds': 88,
+                         'ci_hook': {'added_to': 'CI copy of the flashed disk only', 'gate_stand_ins': STAND_INS}})
     put('negative-e1.json', {'exit_code': 2, 'stderr_tail': 'REFUSED: --confirm-erase must repeat the exact --device path.',
                              'nothing_written': {'allocated_blocks': 0, 'first_64_mib_zero': True}})
+    put('negative-flash-ci-scope.json', {
+        'exit_code': 2, 'stderr_tail': 'REFUSED: This image comes from a build made with build.py --ci-scope stage1 for a '
+                                       'throwaway CI virtual machine (distribution/ci/vm-e2e): it is never shippable ...',
+        'nothing_written': {'allocated_blocks': 0, 'first_64_mib_zero': True}})
     put('flash.json', wrapped({'raw_sha256_matches': True, 'readback_checked': True}))
     put('negative-f14-dry.json', wrapped(None, 2, 'REFUSED: the disk has started since it was sealed'))
     put('negative-f14-real.json', dict(wrapped(None, 2, 'REFUSED: the disk has started since it was sealed'),
@@ -148,20 +222,24 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
              'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200},
              'negative': {'A9_build_refuses': {'exit_code': 2, 'refused': True, 'no_marker': True, 'no_sudo_rule': True},
                           'C4_seal_refuses': {'exit_code': 2, 'refused': True, 'unchanged': True, 'message': 'REFUSED'}},
-             'gates': {'gates': [{'unit': 'headscale-ngrok.service', 'dropins': ['10-woow-account-gate.conf'],
-                                  'gate_condition_names_marker': True}]},
+             'gates': gate_rows(1),
              'canary': {'searched': True, 'files_searched': 1000, 'files_with_canary': []}}
     put('device/boot1/device.json', boot1)
     put('device/boot1/verify-dynamic.json', {'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}})
     boot2 = {'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200}, 'user_units': {},
              'first_boot': {'woow-first-boot.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'},
                             'woow-first-boot-identity.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'}},
-             'handover': {'sha256': 'h1'},
+             'handover': {'sha256': 'h1'}, 'gates': gate_rows(2),
              'facts': {'containers': [{'name': 'woow-cockpit-pwa', 'state': 'running', 'status': 'Up 1 minute'}]}}
+    boot2['pam_scope'], boot2['password_change'] = pam_results()
     put('device/boot2/device.json', boot2)
     put('device/boot2/verify-dynamic.json', {'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}})
     (folder / 'ssh-probes-boot1.tsv').write_text('10\t255\tConnection closed by remote host\n'
                                                  '70\t255\tConnection closed by remote host\n')
+    for boot in ('boot1', 'boot2'):
+        (folder / f'device/{boot}/journal-first-boot.txt').write_text(
+            '[   76.136302] woow-a1b2c3 systemd[1015]: Starting pi-web.service - Woow Pi Agent (pi-web)...\n'
+            '[   76.148053] woow-a1b2c3 systemd[1015]: Started pi-web.service - Woow Pi Agent (pi-web).\n')
     return folder
 
 
@@ -183,6 +261,7 @@ def stage2_results(folder):
         return [{'name': n, 'state': 'running', 'status': status} for n in ('woow-cockpit-pwa', *names)]
 
     edit('build-record.json', lambda d: d.update(ci_scope='stage2'))
+    edit('image-manifest.json', lambda d: d.update(ci_scope='stage2'))
     edit('build-checks-vm.json', lambda d: d.update(B5_containers=[[n, 'Up 4 minutes (healthy)'] for n in STAGE2_CONTAINERS]))
     n8n_env = {'.config/n8n/n8n.env': {'HOST_BIND': ('bind',), 'EXECUTIONS_MODE': ('queue',)}}
     edit('build-facts.json', lambda d: d.update(podman_secret_sha256={'n8n-encryption-key': 'build-1', 'woow-emqx-dashboard-password': 'build-2'},
@@ -397,8 +476,12 @@ class EvaluateTest(unittest.TestCase):
             self.assertEqual(rows['F7']['result'], 'partial')
             self.assertIn('not applicable to stage 1', rows['F7']['detail'])
             self.assertEqual(rows['H2']['result'], 'not-covered')
-            self.assertEqual(rows['F12']['result'], 'not-covered')
             self.assertEqual(rows['A1']['result'], 'not-covered')
+            for ident in ('F12', 'VM-PAM-SCOPE', 'VM-PAM-RESTORED', 'VM-CI-SCOPE-MARKED', 'VM-BOOTS-FINISH',
+                          'VM-START-LIMIT', 'D3'):
+                self.assertEqual(rows[ident]['result'], 'pass', ident + ': ' + rows[ident]['detail'])
+            self.assertEqual(rows['F5']['result'], 'partial')  # changed with chpasswd, not at the login screen
+            self.assertEqual(rows['D6']['result'], 'partial')  # a warning: accepted for an internal image only
 
     def test_the_gap_is_not_excused_for_a_lock_that_should_have_closed_it(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -523,6 +606,10 @@ class EvaluateTest(unittest.TestCase):
             device['facts']['tailscale'] = {'installed': True, 'backend_state': 'NeedsLogin'}
             device['handover'].update(rustdesk_id_present=True, rustdesk_password_present=True)
             device_path.write_text(json.dumps(device))
+            dynamic_path = Path(folder) / 'device/boot1/verify-dynamic.json'
+            dynamic = json.loads(dynamic_path.read_text())
+            dynamic['output']['checks'] += [check('rustdesk-id-new'), check('tailscale-not-joined')]
+            dynamic_path.write_text(json.dumps(dynamic))
             checklist, rows = self.rows(folder)
             self.assertEqual(rows['G4']['result'], 'partial')
             self.assertEqual(rows['G6']['result'], 'pass')
@@ -549,6 +636,372 @@ class EvaluateTest(unittest.TestCase):
             (Path(folder) / 'flash.json').write_text(json.dumps(wrapped(None, 2, 'REFUSED: x')))
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(evaluate.main([folder, '--commit', 'c0ffee']), 1)
+
+
+class AcceptanceFindingsTest(unittest.TestCase):
+    """The checks the non-author acceptance of 2026-12-27 asked for: functional account gates (F12), the
+    systemd-user PAM exception and its removal, the CI-scope marking, and evaluator rows that can fail."""
+
+    def rows(self, folder, stage=1):
+        checklist = evaluate.evaluate(folder, commit='c0ffee', stage=stage)
+        return checklist, {r['id']: r for r in checklist.rows}
+
+    def edit(self, folder, name, change):
+        path = Path(folder) / name
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+
+    def gate(self, data, unit):
+        return next(g for g in data['gates']['gates'] if g['unit'] == unit)
+
+    def test_f12_fails_when_a_stand_in_is_not_gated_as_the_checklist_says(self):
+        user, system = 'headscale-ngrok.service', 'cockpit-apporo-pi-public.service'
+        mutations = {
+            'started with the marker but not active': (1, user, lambda g: g['with_marker'].update(active='inactive')),
+            'active without the marker': (1, system, lambda g: g['without_marker'].update(active='active', condition='yes')),
+            'condition not checked anew': (1, user, lambda g: g['without_marker'].update(condition_checked_anew=False)),
+            'started at boot': (1, system, lambda g: g['at_boot'].update(condition='yes', active='active')),
+            'not enabled': (1, user, lambda g: g['at_boot'].update(unit_file_state='disabled', condition_checked=False)),
+            'another drop-in of its own': (1, user, lambda g: g['drop_in_paths'].append(
+                '/home/woow/.config/systemd/user/headscale-ngrok.service.d/99-override.conf')),
+            'first-boot gate left': (1, system, lambda g: g['drop_in_paths'].append(
+                '/etc/systemd/system/cockpit-apporo-pi-public.service.d/05-woow-first-boot-gate.conf')),
+            'status does not name the marker': (1, user, lambda g: g['without_marker'].update(unmet=['Condition: x'])),
+            'marker kept after the test': (1, user, lambda g: g['marker_removed_again'].update(condition='yes', active='active')),
+            'not skipped at boot 2': (2, system, lambda g: g['at_boot'].update(condition='yes', active='active')),
+            'system stand-in missing': (1, system, lambda g: g.update(load_state='not-found', stand_in=False,
+                                                                    fragment_path=None)),
+        }
+        for name, (boot, unit, change) in mutations.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+                self.edit(folder, f'device/boot{boot}/device.json', lambda d: change(self.gate(d, unit)))
+                checklist, rows = self.rows(folder)
+                self.assertEqual(rows['F12']['result'], 'fail', rows['F12']['detail'])
+                self.assertIn('F12', [r['id'] for r in checklist.failing()])
+
+    def test_f12_without_stand_ins_stays_not_covered(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+            self.edit(folder, 'harness.json', lambda d: d['ci_hook'].pop('gate_stand_ins'))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['F12']['result'], 'not-covered')
+
+    def test_pam_exception_scope_and_removal_can_fail(self):
+        cases = {
+            'another account passes': ('pam_scope', lambda d: d.update(other_account_systemd_user='PAM_SUCCESS'), 'VM-PAM-SCOPE'),
+            'an expired account passes': ('pam_scope', lambda d: d.update(exception_account_expired='PAM_SUCCESS'), 'VM-PAM-SCOPE'),
+            'vendor file alone passes': ('pam_scope', lambda d: d.update(vendor_only_service_account='PAM_SUCCESS'), 'VM-PAM-SCOPE'),
+            'service account refused': ('pam_scope', lambda d: d.update(service_account='PAM_NEW_AUTHTOK_REQD'), 'VM-PAM-SCOPE'),
+            'throwaway account left': ('pam_scope', lambda d: d.update(cleaned_up=False), 'VM-PAM-SCOPE'),
+            'local file kept': ('password_change', lambda d: d['after'].update(local_file=True), 'VM-PAM-RESTORED'),
+            'vendor file refuses afterwards': ('password_change', lambda d: d['after'].update(service_account='PAM_AUTH_ERR'),
+                                               'VM-PAM-RESTORED'),
+            'verify does not pass': ('password_change', lambda d: d['verify_after']['checks']
+                                     ['service-account-manager-pam'].update(status='fail'), 'VM-PAM-RESTORED'),
+            'timer left on': ('password_change', lambda d: d['login_check'].update(timer_unit_file_state='enabled'),
+                              'VM-PAM-RESTORED'),
+            'banner kept': ('password_change', lambda d: d['after'].update(banner_source=True), 'F5'),
+            'old password still on the login screen': ('password_change', lambda d: d['after'].update(
+                compiled_database_shows_old_password=True), 'F5'),
+            'password not changed': ('password_change', lambda d: d['chpasswd'].update(last_change='0'), 'F5'),
+            'login screen database not read': ('password_change', lambda d: d['after'].update(
+                compiled_database_shows_old_password=None), 'F5'),
+            'no initial password before': ('password_change', lambda d: d['before'].update(
+                handover_initial_password_present=False), 'F5'),
+        }
+        for name, (key, change, ident) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                good_results(folder)
+                self.edit(folder, 'device/boot2/device.json', lambda d: change(d[key]))
+                checklist, rows = self.rows(folder)
+                self.assertEqual(rows[ident]['result'], 'fail', rows[ident]['detail'])
+                self.assertIn(ident, [r['id'] for r in checklist.failing()])
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            self.edit(folder, 'device/boot2/device.json', lambda d: (d.pop('pam_scope'), d.pop('password_change')))
+            _, rows = self.rows(folder)
+            for ident in ('VM-PAM-SCOPE', 'VM-PAM-RESTORED', 'F5'):
+                self.assertEqual(rows[ident]['result'], 'not-run', ident)
+
+    def test_capture_plan_needs_the_whole_layout(self):
+        def layout(change):
+            return lambda d: d['output'].update(layout=change([dict(e) for e in CAPTURE_LAYOUT]))
+
+        cases = {
+            'backup GPT header missing': layout(lambda rows: rows[:-1]),
+            'EFI system partition as zeros': layout(lambda rows: [dict(r, kind='zero') if 'EFI' in r['what'] else r
+                                                                  for r in rows]),
+            'BIOS boot partition missing': layout(lambda rows: [r for r in rows if 'BIOS' not in r['what']]),
+            'a second ext file system': layout(lambda rows: rows + [{'kind': 'ext', 'start': 193273528320, 'length': 1,
+                                                                     'what': 'partition 2 ext4'}]),
+            'unused space copied': layout(lambda rows: [dict(r, kind='raw') if r['kind'] == 'zero' else r for r in rows]),
+            'overlap': layout(lambda rows: [dict(r, start=0) if r['kind'] == 'ext' else r for r in rows]),
+            'no canary check': lambda d: d['output'].update(canary_check=False),
+            'started since seal': lambda d: d['output'].update(started_since_seal=True),
+        }
+        for name, change in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                good_results(folder)
+                self.edit(folder, 'capture-dry-run.json', change)
+                _, rows = self.rows(folder)
+                self.assertEqual(rows['D3']['result'], 'fail', rows['D3']['detail'])
+
+    def test_a_boot_that_hit_its_time_limit_fails(self):
+        for change in (lambda d: d.update(boot2_timed_out=True), lambda d: d.pop('boot1_seconds')):
+            with tempfile.TemporaryDirectory() as folder:
+                good_results(folder)
+                self.edit(folder, 'harness.json', change)
+                checklist, rows = self.rows(folder)
+                self.assertEqual(rows['VM-BOOTS-FINISH']['result'], 'fail')
+                self.assertIn('VM-BOOTS-FINISH', [r['id'] for r in checklist.failing()])
+
+    def test_failed_starts_in_the_first_boot_journal_are_a_warning(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder)
+            (Path(folder) / 'device/boot1/journal-first-boot.txt').write_text(
+                "[   62.004896] woow-be5a7f systemd[1015]: pi-web.service: Failed to load environment files: No such file\n"
+                "[   62.005154] woow-be5a7f systemd[1015]: pi-web.service: Failed with result 'resources'.\n"
+                '[   62.005347] woow-be5a7f systemd[1015]: Failed to start pi-web.service - Woow Pi Agent (pi-web).\n'
+                '[   68.399262] woow-be5a7f systemd[1015]: pi-web.service: Start request repeated too quickly.\n'
+                '[   90.991314] woow-be5a7f systemctl[3436]: Failed to start woowtech-piweb-gateway.service: Unit '
+                'woowtech-piweb-gateway.service not found.\n'
+                '[   28.396590] woow-2de0a8 systemd[1008]: 02e355ae0a5e06ac64c2da1aadb1778d70371ec1f81043b153a7c8a0f56b1170'
+                ".service: Failed with result 'exit-code'.\n"
+                '[  138.086471] woow-2de0a8 code-server[6093]: Failed login attempt {}\n')
+            checklist, rows = self.rows(folder)
+            row = rows['VM-START-LIMIT']
+            self.assertEqual(row['result'], 'warn')
+            self.assertIn('boot 1: pi-web.service: Start request repeated too quickly', row['detail'])
+            self.assertIn('boot 1: pi-web.service: Failed to start', row['detail'])
+            self.assertIn('boot 1: woowtech-piweb-gateway.service: Failed to start (not installed)', row['detail'])
+            self.assertIn('boot 1: Podman healthcheck of container 02e355ae0a5e: Failed with result', row['detail'])
+            self.assertNotIn('login', row['detail'])
+            self.assertNotIn('VM-START-LIMIT', [r['id'] for r in checklist.failing()])
+            self.assertIn('| VM-START-LIMIT |', evaluate.markdown(checklist))
+            (Path(folder) / 'device/boot2/journal-first-boot.txt').unlink()
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['VM-START-LIMIT']['result'], 'not-run')
+
+    def test_missing_or_unclear_states_are_failures(self):
+        def remote(state, checks=('rustdesk-id-new', 'tailscale-not-joined')):
+            def change(folder):
+                self.edit(folder, 'build-facts.json', lambda d: d.update(rustdesk={'installed': True, 'id_sha256': 'b'}))
+                self.edit(folder, 'device/boot1/device.json', lambda d: (
+                    d['facts'].update(rustdesk={'installed': True, 'id_sha256': 'd'},
+                                      tailscale={'installed': True, 'backend_state': state}),
+                    d['handover'].update(rustdesk_id_present=True, rustdesk_password_present=True)))
+                self.edit(folder, 'device/boot1/verify-dynamic.json',
+                          lambda d: d['output']['checks'].extend(check(n) for n in checks))
+            return change
+
+        cases = {'tailscale state unknown': (remote(None), ('G6', 'H22')),
+                 'tailscale stopped, not logged out': (remote('Stopped'), ('G6', 'H22')),
+                 'no rustdesk-id-new check': (remote('NeedsLogin', ('tailscale-not-joined',)), ('G4',)),
+                 'no tailscale-not-joined check': (remote('NeedsLogin', ('rustdesk-id-new',)), ('G6',)),
+                 'first boot unit state unknown': (lambda folder: self.edit(
+                     folder, 'device/boot2/device.json',
+                     lambda d: d['first_boot']['woow-first-boot.service'].update(UnitFileState='')), ('I2',))}
+        for name, (change, idents) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+                change(folder)
+                _, rows = self.rows(folder)
+                for ident in idents:
+                    self.assertEqual(rows[ident]['result'], 'fail', f"{ident}: {rows[ident]['detail']}")
+
+    def test_the_ci_scope_marking_and_the_refusal_reasons_are_checked(self):
+        cases = {
+            'flash wrote the scoped image': ('negative-flash-ci-scope.json',
+                                             lambda d: d.update(exit_code=0, stderr_tail=''), 'VM-CI-SCOPE-MARKED'),
+            'manifest without the scope': ('image-manifest.json', lambda d: d.update(ci_scope=None), 'VM-CI-SCOPE-MARKED'),
+            'static verification silent about it': ('verify-static.json', lambda d: d['output'].update(
+                checks=[c for c in d['output']['checks'] if c['name'] != 'ci-scoped-image']), 'VM-CI-SCOPE-MARKED'),
+            'E1 refused for another reason': ('negative-e1.json', lambda d: d.update(
+                stderr_tail='REFUSED: This image comes from a build made with build.py --ci-scope stage1'), 'E1'),
+            'F11 refusal without the build machine': ('build-checks-vm.json', lambda d: d[
+                'F11_first_boot_on_build_machine'].update(message='first boot step failed: no golden-image seal record'),
+                'F11'),
+        }
+        for name, (path, change, ident) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                good_results(folder)
+                self.edit(folder, path, change)
+                _, rows = self.rows(folder)
+                self.assertEqual(rows[ident]['result'], 'fail', rows[ident]['detail'])
+
+    def test_a_credential_inside_a_url_value_is_secret_like(self):
+        self.assertTrue(facts.url_credential('postgres://n8n:Zq8mN2pL5vR7tY1wX3@db:5432/n8n'))
+        self.assertTrue(facts.url_credential('https://hooks.example.com/x?token=abc'))
+        self.assertTrue(facts.url_credential('https://example.com/cb?sig=Zq8mN2pL5vR7tY1wX3'))
+        self.assertFalse(facts.url_credential('http://127.0.0.1:5678/'))
+        self.assertFalse(facts.url_credential('https://example.com/x?mode=queue&page=2'))
+        self.assertFalse(facts.url_credential('redis://valkey:6379/0'))
+        self.assertFalse(facts.url_credential('/run/secrets/x'))
+        entry = {'sha256': 's', 'secret_name': False, 'random_looking': False, 'path_like': True}
+        device = {'.config/n8n/n8n.env': {'values': {'DB_URL': dict(entry, url_credential=True),
+                                                     'EDITOR_URL': dict(entry, url_credential=False)}}}
+        copied, settings = evaluate.env_comparison(device, device)
+        self.assertEqual((copied, settings), (['.config/n8n/n8n.env: DB_URL'], ['.config/n8n/n8n.env: EDITOR_URL']))
+
+
+class GuestGateAndPamTest(unittest.TestCase):
+    """The device-side steps of F12 and of the login option A checks, against a simulated systemd."""
+
+    def test_unit_props_reads_systemctl_show(self):
+        with mock.patch.object(facts, 'run', return_value=(0, 'LoadState=loaded\nDropInPaths=/a /b\nX=y=z\nbroken\n', '')):
+            self.assertEqual(facts.unit_props('u.service'), {'LoadState': 'loaded', 'DropInPaths': '/a /b', 'X': 'y=z'})
+
+    def test_gate_functional_starts_without_with_and_again_without_the_marker(self):
+        for scope_user in (None, 'woow'):
+            with self.subTest(scope_user=scope_user):
+                self.gate_functional(scope_user)
+
+    def gate_functional(self, scope_user):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'accounts/apporo-pi-public.ready'
+            state = {'active': 'inactive', 'condition': 'no', 'stamp': 100}
+            calls = []
+
+            def fake_run(args, timeout=120, user=None, input=None):
+                args = [str(a) for a in args]
+                calls.append(args)
+                self.assertEqual(user, scope_user)  # the user unit and its marker: as the service account
+                self.assertEqual('--user' in args, scope_user is not None and args[0] == 'systemctl')
+                if args[0] == 'mkdir':
+                    Path(args[-1]).mkdir(parents=True, exist_ok=True)
+                elif args[0] == 'touch':
+                    Path(args[-1]).touch()
+                elif 'start' in args:
+                    state['stamp'] += 1
+                    state['condition'] = 'yes' if marker.exists() else 'no'
+                    state['active'] = 'active' if marker.exists() else state['active']
+                elif 'stop' in args:
+                    state['active'] = 'inactive'
+                elif 'show' in args:
+                    return 0, (f"ConditionResult={state['condition']}\nConditionTimestampMonotonic={state['stamp']}\n"
+                               f"ActiveState={state['active']}\nSubState=x\n"), ''
+                elif 'status' in args:
+                    return 3, ('Condition: start condition unmet\n'
+                               f'  \u2514\u2500 ConditionPathExists={marker} was not met\n'), ''
+                return 0, '', ''
+
+            with mock.patch.object(facts, 'run', fake_run):
+                out = facts.gate_functional({'unit': 'cockpit-apporo-pi-public.service'}, scope_user, marker)
+            self.assertEqual(any(c[0] == 'touch' for c in calls), scope_user is not None)
+            self.assertEqual((out['without_marker']['condition'], out['without_marker']['active']), ('no', 'inactive'))
+            self.assertTrue(out['without_marker']['condition_checked_anew'])
+            self.assertIn(f'ConditionPathExists={marker} was not met', out['without_marker']['unmet'])
+            self.assertEqual((out['with_marker']['condition'], out['with_marker']['active']), ('yes', 'active'))
+            self.assertEqual((out['marker_removed_again']['condition'], out['marker_removed_again']['active']),
+                             ('no', 'inactive'))
+            self.assertTrue(out['marker_made'])
+            self.assertFalse(marker.exists())  # removed again
+            self.assertEqual(calls[-1][-2:], ['stop', 'cockpit-apporo-pi-public.service'])
+
+    def test_pam_scope_tests_clean_up_after_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / 'vendor').write_text('@include common-account\n')
+            ran = []
+            passwd = folder / 'passwd'
+            passwd.write_text('woow:x:1000:1000::/home/woow:/bin/bash\n')
+
+            def fake_run(args, timeout=120, user=None, input=None):
+                ran.append([str(a) for a in args])
+                if args[0] == 'useradd':
+                    passwd.write_text(passwd.read_text() + 'woowci-pam:x:998:998::/:/usr/sbin/nologin\n')
+                if args[0] == 'userdel':
+                    passwd.write_text('woow:x:1000:1000::/home/woow:/bin/bash\n')
+                return 0, '', ''
+
+            real_read = facts.read
+            scrub = facts.Scrubber.__new__(facts.Scrubber)
+            scrub.values = set()
+            with mock.patch.object(facts, 'run', fake_run), \
+                    mock.patch.object(facts, 'PAM_VENDOR', folder / 'vendor'), \
+                    mock.patch.object(facts, 'CI_PAM_VENDOR', folder / 'woow-ci-vendor-systemd-user'), \
+                    mock.patch.object(facts, 'CI_PAM_EXCEPTION', folder / 'woow-ci-account-exception'), \
+                    mock.patch.object(facts, 'pam_account', side_effect=lambda service, user: f'{service}/{user}'), \
+                    mock.patch.object(facts, 'load_imagelib', side_effect=OSError('no tools')), \
+                    mock.patch.object(facts, 'read', side_effect=lambda path, default='': passwd.read_text()
+                                      if str(path) == '/etc/passwd' else real_read(path, default)):
+                out = facts.pam_scope_tests('woow', scrub)
+            self.assertIn('OSError', out['error'])
+            self.assertTrue(out['cleaned_up'])
+            self.assertEqual(out['vendor_only_service_account'], 'woow-ci-vendor-systemd-user/woow')
+            self.assertEqual(ran[-1], ['userdel', 'woowci-pam'])
+            self.assertFalse((folder / 'woow-ci-vendor-systemd-user').exists())
+            self.assertEqual(len(scrub.values), 1)  # the throwaway password is masked in every text
+            chpasswd = next(r for r in ran if r[0] == 'chpasswd')
+            self.assertEqual(chpasswd, ['chpasswd'])  # the password goes on stdin only
+
+    def test_password_change_hides_the_initial_password_and_restores_the_vendor_pam_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            paths = {'PAM_LOCAL': folder / 'pam.d/systemd-user', 'PAM_VENDOR': folder / 'lib-pam.d/systemd-user',
+                     'GDM_BANNER': folder / 'gdm.d/01-woow-initial-login', 'GDM_DATABASE': folder / 'db/gdm',
+                     'BANNER_MARKER': folder / 'handover/initial-password-shown',
+                     'HANDOVER': folder / 'handover/device-handover.json'}
+            for path in paths.values():
+                path.parent.mkdir(parents=True, exist_ok=True)
+            initial = 'Initial-Pw-4kZ8qL2m'
+            paths['PAM_LOCAL'].write_text('local\n')
+            paths['PAM_VENDOR'].write_text('vendor\n')
+            paths['GDM_BANNER'].write_text('banner\n')
+            paths['GDM_DATABASE'].write_bytes(b'GVariant ' + initial.encode())
+            paths['BANNER_MARKER'].write_text('x\n')
+            paths['HANDOVER'].write_text(json.dumps({'initial_password': initial, 'must_change_at_first_login': True}))
+            shadow = {'woow': '0'}
+            ran = []
+
+            def fake_run(args, timeout=120, user=None, input=None):
+                args = [str(a) for a in args]
+                ran.append((args, input))
+                if args[0] == 'chpasswd':
+                    shadow['woow'] = '20815'
+                elif args[:2] == ['systemctl', 'start']:  # what first-boot.py login-check does
+                    paths['PAM_LOCAL'].unlink()
+                    paths['GDM_BANNER'].unlink()
+                    paths['BANNER_MARKER'].unlink()
+                    paths['GDM_DATABASE'].write_bytes(b'GVariant')
+                    paths['HANDOVER'].write_text(json.dumps({'initial_password': None, 'must_change_at_first_login': False}))
+                elif args[:2] == ['systemctl', 'show']:
+                    return 0, 'Result=success\nConditionResult=yes\nActiveState=inactive\nExecMainStatus=0\n', ''
+                elif 'verify.py' in ' '.join(args):
+                    return 1, json.dumps({'checks': [{'name': 'service-account-manager-pam', 'status': 'pass',
+                                                      'detail': 'no local file'},
+                                                     {'name': 'other', 'status': 'fail', 'detail': 'x'}]}), ''
+                return 0, '', ''
+
+            scrub = facts.Scrubber.__new__(facts.Scrubber)
+            scrub.values = {initial}
+            with mock.patch.multiple(facts, **paths), mock.patch.object(facts, 'run', fake_run), \
+                    mock.patch.object(facts, 'systemctl_value', return_value='disabled'), \
+                    mock.patch.object(facts, 'shadow_last_change', side_effect=lambda user: shadow[user]), \
+                    mock.patch.object(facts, 'pam_account', side_effect=lambda service, user:
+                                      'PAM_NEW_AUTHTOK_REQD' if shadow[user] == '0' else 'PAM_SUCCESS'):
+                out = facts.password_change_tests('woow', scrub)
+            self.assertEqual(out['before'], {'local_file': True, 'banner_source': True, 'banner_marker': True,
+                                             'last_change': '0', 'handover_initial_password_present': True})
+            self.assertEqual(out['chpasswd']['last_change'], '20815')
+            self.assertEqual(out['after'], {'local_file': False, 'vendor_file': True, 'service_account': 'PAM_SUCCESS',
+                                            'banner_source': False, 'banner_marker': False,
+                                            'compiled_database_shows_old_password': False,
+                                            'handover_initial_password_present': False, 'handover_must_change': False})
+            self.assertEqual(out['login_check']['Result'], 'success')
+            self.assertEqual(list(out['verify_after']['checks']), ['service-account-manager-pam'])
+            chpasswd = next((args, stdin) for args, stdin in ran if args[0] == 'chpasswd')
+            self.assertEqual(chpasswd[0], ['chpasswd'])
+            new_password = chpasswd[1].strip().split(':', 1)[1]
+            self.assertIn(new_password, scrub.values)  # masked in every text the hook writes
+            self.assertNotIn(new_password, json.dumps(out))
+
+    def test_pam_results_are_named(self):
+        self.assertEqual((facts.PAM_RESULTS[0], facts.PAM_RESULTS[12], facts.PAM_RESULTS[13]),
+                         ('PAM_SUCCESS', 'PAM_NEW_AUTHTOK_REQD', 'PAM_ACCT_EXPIRED'))
+        self.assertEqual(facts.PAM_SILENT, 0x8000)
 
 
 class CountNeedleTest(unittest.TestCase):

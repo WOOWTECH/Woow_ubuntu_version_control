@@ -7,8 +7,9 @@ checklist ID of distribution/docs/golden-image-acceptance.md (or a VM-* ID for a
 harness check), the result, the workflow step whose log proves it, and the detail.
 
 Results: pass, fail, partial (what can run without a screen or a person passed;
-the rest is named), not-covered (this run cannot check it; the reason is named),
-not-run (the data is missing, usually because an earlier step failed).
+the rest is named), warn (passed, with something an owner should look at; named),
+not-covered (this run cannot check it; the reason is named), not-run (the data is
+missing, usually because an earlier step failed).
 
 Known lock gaps: a fail that the pinned release is known to cause stays a fail in
 every report; it only does not turn the job red, so the rest of the run stays
@@ -166,6 +167,56 @@ def verify_report_rows(checklist, ident, title, step, code, report, mode):
         checklist.add(ident, title, 'pass' if not stage1 else 'partial', step, detail)
 
 
+GPT_PARTS = ('protective MBR and primary GPT header', 'primary GPT entries', 'backup GPT entries', 'backup GPT header')
+
+
+def capture_plan_problems(dry):
+    """D3 as the checklist reads it: the GPT parts, the EFI system partition and the BIOS boot partition copied
+    as raw, the root as the only ext (e2image), the space between them zeros (the /boot partition of the
+    cloud image was merged into the root, which leaves a gap); canary_check true; nothing overlaps."""
+    dry = dry or {}
+    layout = dry.get('layout') or []
+    problems = []
+    if not layout:
+        return ['no layout']
+    kinds = {}
+    for entry in layout:
+        kinds.setdefault(entry.get('kind'), []).append(entry.get('what', ''))
+    if set(kinds) - {'raw', 'ext', 'zero'}:
+        problems.append('unexpected kinds ' + ', '.join(sorted(map(str, set(kinds) - {'raw', 'ext', 'zero'}))))
+    raw = kinds.get('raw', [])
+    problems += ['GPT part not raw: ' + name for name in GPT_PARTS if name not in raw]
+    if not any(w.endswith('EFI system partition (FAT)') for w in raw):
+        problems.append('no raw EFI system partition')
+    if not any(w.endswith('BIOS boot partition') for w in raw):
+        problems.append('no raw BIOS boot partition')
+    other_raw = [w for w in raw if w not in GPT_PARTS and not w.endswith(('EFI system partition (FAT)', 'BIOS boot partition'))]
+    if other_raw:
+        problems.append('other raw parts: ' + ', '.join(other_raw))
+    if len(kinds.get('ext', [])) != 1 or not kinds['ext'][0].endswith(' ext4'):
+        problems.append(f"ext parts: {kinds.get('ext', [])} (exactly one root ext4 expected)")
+    if not kinds.get('zero') or set(kinds['zero']) != {'unused space'}:
+        problems.append(f"zero parts: {kinds.get('zero', [])} (the unused space between the partitions expected)")
+    end = 0
+    for entry in sorted(layout, key=lambda e: e.get('start', -1)):
+        if not isinstance(entry.get('start'), int) or not isinstance(entry.get('length'), int) or entry['start'] < end:
+            problems.append('overlapping or malformed segment: ' + str(entry.get('what')))
+            break
+        end = entry['start'] + entry['length']
+    if isinstance(dry.get('size_bytes'), int) and end > dry['size_bytes']:
+        problems.append('segments end after the disk')
+    if dry.get('canary_check') is not True:
+        problems.append(f"canary_check {dry.get('canary_check')}")
+    if dry.get('seal_state') != 'sealed' or dry.get('started_since_seal') is not False:
+        problems.append(f"seal_state {dry.get('seal_state')}, started_since_seal {dry.get('started_since_seal')}")
+    return problems
+
+
+def layout_text(dry):
+    return 'layout: ' + '; '.join(f"{e.get('kind')} {e.get('what')}" for e in (dry or {}).get('layout') or [])[:500] + \
+        f"; canary_check {(dry or {}).get('canary_check')}"
+
+
 def refused(code, stderr, *words):
     if code is None:
         return None
@@ -276,7 +327,7 @@ def evaluate(folder, commit=None, stage=1):
              f"sessions before sealing: {vmc.get('C1_sessions')}")
         f11 = vmc.get('F11_first_boot_on_build_machine') or {}
         c.ok('F11', 'First boot refuses the build machine', f11.get('exit_code') == 1 and f11.get('refused') and
-             f11.get('unchanged'), 'build', f11.get('message', ''))
+             'build machine' in f11.get('message', '') and f11.get('unchanged'), 'build', f11.get('message', ''))
 
     # -- C. seal -----------------------------------------------------------------------------------
     code, sdry, _ = res.wrapped('seal-dry-run.json')
@@ -336,9 +387,9 @@ def evaluate(folder, commit=None, stage=1):
     code, _, err = res.wrapped('negative-d2.json')
     c.ok('D2', 'Capture refuses a mounted disk', refused(code, err, 'in use'), 'capture', err.strip()[-300:])
     code, cdry, err = res.wrapped('capture-dry-run.json')
-    layout = json.dumps((cdry or {}).get('layout'))
-    c.ok('D3', 'Capture plan', None if code is None else code == 0 and 'raw' in layout, 'capture',
-         f'exit {code}; layout {layout[:400]}')
+    problems = None if code is None else ([f'exit {code}'] if code != 0 else []) + capture_plan_problems(cdry)
+    c.ok('D3', 'Capture plan', None if problems is None else not problems, 'capture',
+         ('; '.join(problems) + '; ' if problems else '') + f'exit {code}; ' + layout_text(cdry))
     code, _, err = res.wrapped('capture.json')
     c.ok('D3b', 'Capture', None if code is None else (code == 0 and manifest.get('canary_checked') is True and
                                                         manifest.get('canary_found') is False and
@@ -362,8 +413,10 @@ def evaluate(folder, commit=None, stage=1):
              'no snapd-device-identity check in the D1 output')
     else:
         c.add('D6', 'snapd device identity (open blocker for an external release)',
-              'pass' if snapd['status'] in ('pass', 'warn') else 'fail', 'capture',
-              f"{snapd['status']}: {snapd.get('detail', '')} (internal image: warn accepted)")
+              {'pass': 'pass', 'warn': 'partial'}.get(snapd['status'], 'fail'), 'capture',
+              f"{snapd['status']}: {snapd.get('detail', '')}" + ('; internal image: the warning is accepted, and it stays '
+                                                                  'an open blocker for an external release'
+                                                                  if snapd['status'] == 'warn' else ''))
     if static is None:
         c.ok('D7', 'SSH masked in the image', None, 'capture', 'no D1 output')
         c.ok('D8', 'popularity-contest not in the image', None, 'capture', 'no D1 output')
@@ -378,10 +431,23 @@ def evaluate(folder, commit=None, stage=1):
     # -- E. flash ------------------------------------------------------------------------------------------
     e1 = res.load('negative-e1.json') or {}
     written = e1.get('nothing_written') or {}
-    c.ok('E1', 'Flash needs the confirmation', None if not e1 else (refused(e1.get('exit_code'), e1.get('stderr_tail') or '')
+    c.ok('E1', 'Flash needs the confirmation', None if not e1 else (refused(e1.get('exit_code'), e1.get('stderr_tail') or '',
+                                                                             '--confirm-erase')
                                                                      and written.get('allocated_blocks') == 0
                                                                      and written.get('first_64_mib_zero')), 'device',
          f"{(e1.get('stderr_tail') or '').strip()[-200:]}; target {written}")
+    scoped = res.load('negative-flash-ci-scope.json') or {}
+    blocked = scoped.get('nothing_written') or {}
+    marked = (manifest.get('ci_scope') == f'stage{stage}' and record is not None and record.get('ci_scope') == f'stage{stage}'
+              and status_of(static, 'ci-scoped-image') == 'warn')
+    c.ok('VM-CI-SCOPE-MARKED', 'The CI-scoped image is marked never shippable; flash refuses it without --ci-throwaway-vm',
+         None if not scoped or not manifest else bool(marked and refused(scoped.get('exit_code'), scoped.get('stderr_tail') or '',
+                                                                          '--ci-scope', 'never shippable')
+                                                       and blocked.get('allocated_blocks') == 0
+                                                       and blocked.get('first_64_mib_zero')), 'device',
+         f"manifest ci_scope {manifest.get('ci_scope')!r}, build record ci_scope {(record or {}).get('ci_scope')!r}, "
+         f"D1 ci-scoped-image {status_of(static, 'ci-scoped-image')}; flash without --ci-throwaway-vm: exit "
+         f"{scoped.get('exit_code')}, {(scoped.get('stderr_tail') or '').strip()[-160:]}; target {blocked}")
     code, flash, _ = res.wrapped('flash.json')
     c.ok('E2', 'Flash', None if code is None else code == 0 and bool(flash and flash.get('raw_sha256_matches')
                                                                        and flash.get('readback_checked')), 'device',
@@ -527,27 +593,14 @@ def evaluate(folder, commit=None, stage=1):
         canary = boot1.get('canary') or {}
         c.ok('VM-CANARY-DEVICE', 'Canary absent on the device', canary.get('searched') and not canary.get('files_with_canary'),
              'device', f"{canary.get('files_searched')} files searched, found in {canary.get('files_with_canary')}")
-    gates = (boot1.get('gates') or {}).get('gates') or []
-    tested = [g for g in gates if 'with_marker' in g]
-    if not gates:
-        c.ok('F12', 'An account service starts once its account is set up', None, 'device', 'no gate data')
-    elif tested:
-        good = all(g['without_marker']['active'] != 'active' and g['with_marker']['active'] in ('active', 'activating')
-                   for g in tested)
-        c.ok('F12', 'An account service starts once its account is set up', good, 'device', json.dumps(tested)[:500])
-    else:
-        dropins = all('10-woow-account-gate.conf' in g['dropins'] and g['gate_condition_names_marker'] for g in gates)
-        c.add('F12', 'An account service starts once its account is set up', 'not-covered' if dropins else 'fail', 'device',
-              f"none of the {len(gates)} account-gated units is installed in stage {stage} "
-              f"({', '.join(g['unit'] for g in gates)}); "
-              f"their gate drop-ins name the .ready marker: {dropins}")
+    f12_row(c, stage, boot1, boot2, harness)
+    pam_rows(c, boot2)
     code, _, err = res.wrapped('negative-f14-dry.json')
     code2, _, err2 = res.wrapped('negative-f14-real.json')
     f14 = res.load('negative-f14-real.json') or {}
     c.ok('F14', 'A started disk is never captured', None if code is None or code2 is None else
          bool(refused(code, err) and refused(code2, err2) and f14.get('output_written') is False), 'device',
          f'dry run: {err.strip()[-200:]}; real: {err2.strip()[-200:]}')
-    c.not_covered('F5', 'Banner removed after change', 'needs a person to change the password at the login screen')
     c.not_covered('F9', 'Offline first boot (optional)', 'not run')
     c.not_covered('F16', 'SSH can be turned on for one device (optional)', 'not run')
     remote_access(c, boot1, res.load('build-facts.json') or {}, dyn1, release)
@@ -584,13 +637,20 @@ def evaluate(folder, commit=None, stage=1):
         identity2 = fb2.get('woow-first-boot-identity.service') or {}
         hand1 = (boot1.get('handover') or {}).get('sha256')
         hand2 = (boot2.get('handover') or {}).get('sha256')
-        not_again = (unit2.get('ActiveState') != 'activating' and unit2.get('UnitFileState') in ('disabled', '')
-                     and identity2.get('UnitFileState') in ('disabled', '') and hand1 and hand1 == hand2)
+        not_again = (unit2.get('ActiveState') == 'inactive' and unit2.get('UnitFileState') == 'disabled'
+                     and identity2.get('ActiveState') == 'inactive' and identity2.get('UnitFileState') == 'disabled'
+                     and hand1 and hand1 == hand2)
         c.ok('I2', 'First boot does not run again', bool(not_again), 'device',
              f"woow-first-boot.service {unit2}; identity {identity2}; hand-over unchanged {hand1 == hand2}")
         dyn2 = (res.load('device/boot2/verify-dynamic.json') or {})
         verify_report_rows(c, 'I3', 'Verification still passes', 'device', dyn2.get('exit_code'), dyn2.get('output'), 'dynamic')
 
+    timed_out = [n for n in (1, 2) if harness.get(f'boot{n}_timed_out')]
+    seconds = {n: harness.get(f'boot{n}_seconds') for n in (1, 2)}
+    c.ok('VM-BOOTS-FINISH', 'Both device boots finish and power off within their time limit',
+         None if not harness else (not timed_out and all(isinstance(s, int) for s in seconds.values())), 'device',
+         f"boot 1 {seconds[1]} s, boot 2 {seconds[2]} s; timed out: {timed_out or 'none'}")
+    start_limit_row(c, res.folder)
     for ident, title, reason in (('J1', 'Previous image kept', 'one image per run; D4 verifies this one'),
                                  ('J2', 'Re-flash', 'not run'), ('J3', 'Customer data warning', 'document review, not a run')):
         c.not_covered(ident, title, reason)
@@ -598,6 +658,171 @@ def evaluate(folder, commit=None, stage=1):
     c.ok('VM-IMAGE-UNCHANGED', 'The captured image is unchanged at the end', unchanged, 'device',
          f"sha256 after capture {harness.get('image_sha256_after_capture')}, at the end {harness.get('image_sha256_at_end')}")
     return c
+
+
+ACCOUNT_DROPIN = '10-woow-account-gate.conf'
+FIRST_BOOT_DROPIN = '05-woow-first-boot-gate.conf'
+F12_TITLE = 'An account service starts once its account is set up'
+
+
+def stand_in_problems(gate, boot2_gate):
+    """F12 for one CI-only stand-in (device.sh): only the image's account gate applies to it; the boot skipped
+    it; a start without the marker is refused, with the marker it starts, and without it again it is refused."""
+    unit, problems = gate['unit'], []
+    if gate.get('load_state') != 'loaded' or not gate.get('stand_in') or \
+            not str(gate.get('fragment_path')).startswith('/usr/local/lib/systemd/'):
+        return [f"{unit}: the CI stand-in is not loaded ({gate.get('load_state')}, {gate.get('fragment_path')})"]
+    own = [path for path in gate.get('drop_in_paths') or [] if f'/{unit}.d/' in path]
+    where = '/.config/systemd/user/' if gate['scope'] == 'user' else '/etc/systemd/system/'
+    if len(own) != 1 or not own[0].endswith(f'/{unit}.d/{ACCOUNT_DROPIN}') or where not in own[0]:
+        problems.append(f'{unit}: its drop-ins are {own}, not only the account gate of the image')
+    if any(FIRST_BOOT_DROPIN in path for path in gate.get('drop_in_paths') or []):
+        problems.append(f'{unit}: the first-boot gate is still there')
+    if not gate.get('gate_condition_names_marker'):
+        problems.append(f"{unit}: the account gate does not name {gate['id']}.ready")
+    boot = gate.get('at_boot') or {}
+    if not (boot.get('unit_file_state') == 'enabled' and boot.get('condition_checked') and boot.get('condition') == 'no'
+            and boot.get('active') == 'inactive'):
+        problems.append(f'{unit}: not skipped at boot 1 ({boot})')
+    # the exit code of a start that its condition skipped is recorded, not judged (systemctl reports a skipped
+    # job as done); the start with the marker must succeed
+    for step, condition, active in (('without_marker', 'no', 'inactive'), ('with_marker', 'yes', 'active'),
+                                    ('marker_removed_again', 'no', 'inactive')):
+        got = gate.get(step) or {}
+        if not ((condition == 'no' or got.get('start_exit') == 0) and got.get('condition_checked_anew')
+                and got.get('condition') == condition and got.get('active') == active):
+            problems.append(f'{unit} {step}: {got or "not run"}')
+    unmet = ' '.join((gate.get('without_marker') or {}).get('unmet') or [])
+    if gate['id'] + '.ready' not in unmet:
+        problems.append(f"{unit}: systemctl status does not name {gate['id']}.ready as the unmet condition ({unmet[:160]})")
+    if not gate.get('marker_made'):
+        problems.append(f'{unit}: the marker was not made')
+    again = (boot2_gate or {}).get('at_boot') or {}
+    if not (again.get('condition') == 'no' and again.get('active') == 'inactive' and again.get('condition_checked')):
+        problems.append(f'{unit}: not skipped again at boot 2 ({again or "no data"})')
+    return problems
+
+
+def f12_row(c, stage, boot1, boot2, harness):
+    """F12: no CI scope installs an account-gated package, so device.sh adds two CI-only stand-ins under the names
+    of gated units whose packages no scope installs (one user, one system unit); the account gate drop-ins that
+    seal.py wrote into the image decide whether they start."""
+    gates = (boot1.get('gates') or {}).get('gates') or []
+    later = {g['unit']: g for g in (boot2.get('gates') or {}).get('gates') or []}
+    stand_ins = (harness.get('ci_hook') or {}).get('gate_stand_ins') or {}
+    if not gates:
+        c.ok('F12', F12_TITLE, None, 'device', 'no gate data')
+        return
+    problems, tested = [], []
+    for gate in gates:
+        if gate['unit'] in stand_ins:
+            tested.append(f"{gate['unit']} ({gate['scope']})")
+            problems += stand_in_problems(gate, later.get(gate['unit']))
+        elif not (ACCOUNT_DROPIN in gate.get('dropins', []) and gate.get('gate_condition_names_marker')):
+            problems.append(f"{gate['unit']}: no account gate naming {gate['id']}.ready in the image")
+    missing = sorted(set(stand_ins) - {g['unit'] for g in gates})
+    problems += [f'{unit}: stand-in not in the plan' for unit in missing]
+    scopes = {stand_ins.get(g['unit']) for g in gates if g['unit'] in stand_ins}
+    if not stand_ins:
+        c.add('F12', F12_TITLE, 'not-covered' if not problems else 'fail', 'device',
+              f"none of the {len(gates)} account-gated units is installed in stage {stage}; their gate drop-ins name the "
+              f".ready marker: {not problems}")
+        return
+    if scopes != {'user', 'system'}:
+        problems.append(f'stand-ins tested for {sorted(map(str, scopes))}, not for a user and a system unit')
+    detail = (f"CI-only stand-ins {', '.join(tested)} with the image's account gate: skipped at boot without the "
+              "marker (enabled), refused by a start without it (systemctl status names the marker), active with it, "
+              "refused again once it is gone, skipped again at boot 2; the other account-gated units: drop-in present "
+              f"and naming the marker; no account-gated package is in stage {stage}")
+    c.ok('F12', F12_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '') + detail)
+
+
+def pam_rows(c, boot2):
+    """Login option A without a screen (boot 2, the last boot): who build.py's systemd-user PAM file lets
+    through, then the password change and the first-login check (F5 and the PAM file's removal)."""
+    scope = boot2.get('pam_scope') if boot2 else None
+    title = "The systemd-user PAM exception covers the service account's expired password only"
+    if not scope:
+        c.ok('VM-PAM-SCOPE', title, None, 'device', 'no PAM account results from boot 2')
+    else:
+        expected = {'service_account': 'PAM_SUCCESS', 'vendor_only_service_account': 'PAM_NEW_AUTHTOK_REQD',
+                    'other_account_systemd_user': 'PAM_NEW_AUTHTOK_REQD', 'exception_password_expired': 'PAM_SUCCESS',
+                    'exception_account_expired': 'PAM_ACCT_EXPIRED'}
+        wrong = [f'{k} {scope.get(k)} (expected {v})' for k, v in expected.items() if scope.get(k) != v]
+        if not (scope.get('local_file_before') and scope.get('service_account_last_change') == '0'
+                and scope.get('other_account_last_change') == '0' and scope.get('cleaned_up')):
+            wrong.append(f"setup: local file {scope.get('local_file_before')}, last change "
+                         f"{scope.get('service_account_last_change')}/{scope.get('other_account_last_change')}, "
+                         f"cleaned up {scope.get('cleaned_up')}, error {scope.get('error')}")
+        c.ok('VM-PAM-SCOPE', title, not wrong, 'device',
+             ('FAIL: ' + '; '.join(wrong) + '; ' if wrong else '') +
+             'pam_acct_mgmt as systemd runs it for a user manager (PAM_SILENT, no authentication): service account with '
+             f"its initial password to change {scope.get('service_account')}; the vendor file alone "
+             f"{scope.get('vendor_only_service_account')} (why the file exists); another account with an expired initial "
+             f"password {scope.get('other_account_systemd_user')}; the same two rules for that account "
+             f"{scope.get('exception_password_expired')}, and once the account itself expired "
+             f"{scope.get('exception_account_expired')}")
+    change = boot2.get('password_change') if boot2 else None
+    if not change:
+        c.ok('F5', 'Banner removed after change', None, 'device', 'no password change results from boot 2')
+        c.ok('VM-PAM-RESTORED', 'After the password change the vendor systemd-user PAM file applies again', None,
+             'device', 'no password change results from boot 2')
+        return
+    before, after = change.get('before') or {}, change.get('after') or {}
+    changed = (change.get('chpasswd') or {}).get('exit_code') == 0 and (change.get('chpasswd') or {}).get('last_change') \
+        not in (None, '', '0')
+    banner_gone = (before.get('banner_source') and before.get('banner_marker') and before.get('handover_initial_password_present')
+                   and not after.get('banner_source')
+                   and not after.get('banner_marker') and after.get('compiled_database_shows_old_password') is False
+                   and after.get('handover_initial_password_present') is False and after.get('handover_must_change') is False)
+    c.add('F5', 'Banner removed after change', 'partial' if changed and banner_gone else 'fail', 'device',
+          f"password changed with chpasswd as root (not at the login screen) {changed}; then the first-login check: "
+          f"banner source {before.get('banner_source')} -> {after.get('banner_source')}, marker "
+          f"{before.get('banner_marker')} -> {after.get('banner_marker')}, compiled login-screen database still shows the "
+          f"initial password {after.get('compiled_database_shows_old_password')}, hand-over initial password "
+          f"{after.get('handover_initial_password_present')}, must change {after.get('handover_must_change')}")
+    check = (change.get('login_check') or {})
+    pam = ((change.get('verify_after') or {}).get('checks') or {}).get('service-account-manager-pam') or {}
+    restored = (changed and before.get('local_file') is True and after.get('local_file') is False and after.get('vendor_file')
+                and after.get('service_account') == 'PAM_SUCCESS' and check.get('Result') == 'success'
+                and check.get('timer_unit_file_state') == 'disabled' and pam.get('status') == 'pass')
+    c.ok('VM-PAM-RESTORED', 'After the password change the vendor systemd-user PAM file applies again', restored, 'device',
+         f"local /etc/pam.d/systemd-user {before.get('local_file')} -> {after.get('local_file')}, vendor file "
+         f"{after.get('vendor_file')}; service account through the vendor file {after.get('service_account')}; "
+         f"woow-first-login-check.service {check.get('Result')} (start exit {check.get('start_exit')}), timer "
+         f"{check.get('timer_unit_file_state')}; verify.py dynamic afterwards: {pam.get('status')} {pam.get('detail', '')[:160]}")
+
+
+START_LIMIT = re.compile(r'Start request repeated too quickly|Failed with result|Failed to start')
+
+
+def start_limit_row(c, folder):
+    """Units that failed or hit their start limit during a boot (first-boot journal), as a warning: the checks
+    above look at the settled state only."""
+    found, read = [], []
+    for boot in (1, 2):
+        try:
+            text = (Path(folder) / f'device/boot{boot}/journal-first-boot.txt').read_text(errors='replace')
+        except OSError:
+            continue
+        read.append(boot)
+        for line in text.splitlines():
+            if START_LIMIT.search(line):
+                match = re.search(r'\]: ([^:]+): ', line) or re.search(r'Failed to start (\S+)', line)
+                name = match[1] if match else line[-80:]
+                name = re.sub(r'^Failed to start ', '', name)
+                if re.fullmatch(r'[0-9a-f]{64}\.service', name):
+                    name = f'Podman healthcheck of container {name[:12]}'
+                why = START_LIMIT.search(line)[0] + (' (not installed)' if line.endswith('not found.') else '')
+                found.append(f'boot {boot}: {name}: {why}')
+    unique = sorted(set(found), key=found.index)
+    title = 'No unit failed or hit its start limit during the device boots'
+    if len(read) < 2:
+        c.ok('VM-START-LIMIT', title, None, 'device', f'first-boot journal read for boots {read} only')
+        return
+    c.add('VM-START-LIMIT', title, 'warn' if unique else 'pass', 'device',
+          ('; '.join(unique[:12]) + (f' (+{len(unique) - 12})' if len(unique) > 12 else '')) if unique else
+          'no failed start and no start limit in the first-boot journal of either boot')
 
 
 def env_comparison(device_env, build_env):
@@ -608,7 +833,8 @@ def env_comparison(device_env, build_env):
         for key, entry in sorted((info.get('values') or {}).items()):
             if (built.get(key) or {}).get('sha256') != entry['sha256']:
                 continue
-            secret = (entry.get('secret_name') or entry.get('random_looking')) and not entry.get('path_like')
+            secret = entry.get('url_credential') or ((entry.get('secret_name') or entry.get('random_looking'))
+                                                     and not entry.get('path_like'))
             (copied if secret else settings).append(f'{name}: {key}')
     return copied, settings
 
@@ -692,7 +918,7 @@ def remote_access(c, boot1, build, dyn1, release):
         build_id = (build.get('rustdesk') or {}).get('id_sha256')
         new_id = bool(rustdesk.get('id_sha256')) and rustdesk.get('id_sha256') != build_id
         good = new_id and hand.get('rustdesk_id_present') and hand.get('rustdesk_password_present') and \
-            status_of(dyn1, 'rustdesk-id-new') in ('pass', None)
+            status_of(dyn1, 'rustdesk-id-new') == 'pass'
         c.add('G4', 'RustDesk', 'partial' if good else 'fail', 'device',
               f"device ID differs from the build VM {new_id} (hashes only); hand-over has an ID "
               f"{hand.get('rustdesk_id_present')} and a password {hand.get('rustdesk_password_present')}; "
@@ -701,9 +927,11 @@ def remote_access(c, boot1, build, dyn1, release):
         c.not_covered('G4', 'RustDesk', 'RustDesk is not installed by release ' + str(release))
     c.not_covered('H21', 'RustDesk', 'connecting needs another computer and the RustDesk relay')
     if tailscale.get('installed'):
+        # logged out: NeedsLogin. 'Stopped' (tailscale down) can still hold a node key, an unknown state
+        # proves nothing; the checklist asks for 'Logged out / needs login'.
         state = tailscale.get('backend_state')
-        out = state in ('NeedsLogin', 'Stopped', 'NoState', None)
-        c.ok('G6', 'Tailscale', out and status_of(dyn1, 'tailscale-not-joined') in ('pass', None), 'device',
+        out = state == 'NeedsLogin'
+        c.ok('G6', 'Tailscale', out and status_of(dyn1, 'tailscale-not-joined') == 'pass', 'device',
              f"backend state {state}; tailscale-not-joined {status_of(dyn1, 'tailscale-not-joined')}")
         c.ok('H22', 'Tailscale', out, 'device', f'installed, backend state {state}')
     else:

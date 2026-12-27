@@ -2,9 +2,10 @@
 # CI only: flash the captured image to a new, larger raw disk and boot it as a device VM.
 #
 #   E1  flash refuses a --confirm-erase that names another disk; nothing is written
+#   VM-CI-SCOPE-MARKED  flash refuses the CI-scoped image without --ci-throwaway-vm; nothing is written
 #   E2  capture.py flash (real tool, read-back) to a loop device over a new raw file
-#   CI copy of the flashed disk (btrfs reflink) + the CI-only check unit; the flashed disk
-#       and the captured image are never changed
+#   CI copy of the flashed disk (btrfs reflink) + the CI-only check unit + two CI-only stand-ins
+#       for account-gated units (F12); the flashed disk and the captured image are never changed
 #   boot 1 (UEFI, new MAC, new disk serial, NVMe like an N100): first boot runs, the check unit
 #       writes its report to a small results disk and powers off; meanwhile the job's throwaway
 #       SSH key is tried against the device (must never get in)
@@ -40,8 +41,9 @@ group 'E1 flash refuses a --confirm-erase naming another disk (negative test)'
 number=${dev#/dev/loop}
 other="/dev/loop$((number + 1))"
 code=0
+# --ci-throwaway-vm: this image is CI-scoped; the refusal tested here is the confirmation's
 sudo python3 -I "$tools/capture.py" flash --image "$GOLDEN_IMAGE" --device "$dev" --confirm-erase "$other" \
-  > "$WORK2/out.txt" 2> "$WORK2/err.txt" || code=$?
+  --ci-throwaway-vm > "$WORK2/out.txt" 2> "$WORK2/err.txt" || code=$?
 save_json negative-e1.json "$code" "$WORK2/out.txt" "$WORK2/err.txt"
 cat "$WORK2/err.txt"
 written=$(stat -c %b "$DEVICE_DIR/device.raw")
@@ -49,11 +51,22 @@ sudo cmp -s -n $((64 * 1024 * 1024)) "$dev" /dev/zero && zero=true || zero=false
 record negative-e1.json nothing_written "{\"allocated_blocks\": $written, \"first_64_mib_zero\": $zero}"
 endgroup
 
+group 'VM-CI-SCOPE-MARKED flash refuses the CI-scoped image without --ci-throwaway-vm (negative test)'
+code=0
+sudo python3 -I "$tools/capture.py" flash --image "$GOLDEN_IMAGE" --device "$dev" --confirm-erase "$dev" \
+  > "$WORK2/out.txt" 2> "$WORK2/err.txt" || code=$?
+save_json negative-flash-ci-scope.json "$code" "$WORK2/out.txt" "$WORK2/err.txt"
+cat "$WORK2/err.txt"
+written=$(stat -c %b "$DEVICE_DIR/device.raw")
+sudo cmp -s -n $((64 * 1024 * 1024)) "$dev" /dev/zero && zero=true || zero=false
+record negative-flash-ci-scope.json nothing_written "{\"allocated_blocks\": $written, \"first_64_mib_zero\": $zero}"
+endgroup
+
 group 'E2 capture.py flash with read-back'
 code=0
 start=$SECONDS
 sudo python3 -I "$tools/capture.py" flash --image "$GOLDEN_IMAGE" --device "$dev" --confirm-erase "$dev" \
-  > "$WORK2/out.txt" 2> "$WORK2/err.txt" || code=$?
+  --ci-throwaway-vm > "$WORK2/out.txt" 2> "$WORK2/err.txt" || code=$?
 save_json flash.json "$code" "$WORK2/out.txt" "$WORK2/err.txt"
 record harness.json flash_seconds "$((SECONDS - start))"
 cat "$WORK2/out.txt"
@@ -64,7 +77,7 @@ sudo btrfs filesystem du -s "$DEVICE_DIR" || true
 df -h "$WORK"
 endgroup
 
-group 'CI copy of the flashed disk with the CI-only check unit'
+group 'CI copy of the flashed disk with the CI-only check unit and the account-gate stand-ins'
 cp --reflink=always "$DEVICE_DIR/device.raw" "$DEVICE_DIR/device-ci.raw"
 ci=$(loop_attach "$DEVICE_DIR/device-ci.raw")
 part=$(lsblk -lnpo NAME,FSTYPE "$ci" | awk '$2 == "ext4" {print $1; exit}')
@@ -75,9 +88,26 @@ sudo install -D -m 0755 "$HARNESS_DIR/guest/woow-ci-facts.py" "$ci_root/usr/loca
 sudo install -m 0644 "$HARNESS_DIR/guest/woow-ci-device-check.service" "$ci_root/etc/systemd/system/woow-ci-device-check.service"
 sudo mkdir -p "$ci_root/etc/systemd/system/multi-user.target.wants"
 sudo ln -sfn ../woow-ci-device-check.service "$ci_root/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service"
+# F12: no account-gated package is in a CI scope, so two CI-only stand-ins carry the names of gated units
+# whose packages no scope installs (headscale-ngrok: user unit; cockpit-apporo-pi-public: system unit).
+# They live in the local vendor unit folders and are enabled like a package would enable them; the gate
+# drop-ins that seal.py wrote into the image apply to them unchanged.
+sudo install -D -m 0644 "$HARNESS_DIR/guest/woow-ci-gate-stand-in.user.service" \
+  "$ci_root/usr/local/lib/systemd/user/headscale-ngrok.service"
+sudo install -D -m 0644 "$HARNESS_DIR/guest/woow-ci-gate-stand-in.system.service" \
+  "$ci_root/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service"
+sudo mkdir -p "$ci_root/etc/systemd/user/default.target.wants"
+sudo ln -sfn /usr/local/lib/systemd/user/headscale-ngrok.service \
+  "$ci_root/etc/systemd/user/default.target.wants/headscale-ngrok.service"
+sudo ln -sfn /usr/local/lib/systemd/system/cockpit-apporo-pi-public.service \
+  "$ci_root/etc/systemd/system/multi-user.target.wants/cockpit-apporo-pi-public.service"
+for dropin in "home/$SERVICE_USER/.config/systemd/user/headscale-ngrok.service.d" \
+              etc/systemd/system/cockpit-apporo-pi-public.service.d; do
+  sudo ls -1 "$ci_root/$dropin" || echo "::warning::no gate drop-in folder /$dropin in the image"
+done
 sudo umount "$ci_root"
 sudo losetup -d "$ci"
-record harness.json ci_hook '{"added_to": "CI copy of the flashed disk only", "files": ["/usr/local/lib/woow-ci/woow-ci-facts.py", "/etc/systemd/system/woow-ci-device-check.service", "/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service"]}'
+record harness.json ci_hook '{"added_to": "CI copy of the flashed disk only", "files": ["/usr/local/lib/woow-ci/woow-ci-facts.py", "/etc/systemd/system/woow-ci-device-check.service", "/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service", "/usr/local/lib/systemd/user/headscale-ngrok.service", "/etc/systemd/user/default.target.wants/headscale-ngrok.service", "/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service", "/etc/systemd/system/multi-user.target.wants/cockpit-apporo-pi-public.service"], "gate_stand_ins": {"headscale-ngrok.service": "user", "cockpit-apporo-pi-public.service": "system"}}'
 truncate -s 512M "$results_disk"
 mkfs.ext4 -q -L WOOWCIRES "$results_disk"
 endgroup

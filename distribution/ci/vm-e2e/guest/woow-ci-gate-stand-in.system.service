@@ -1,0 +1,14 @@
+# CI only (golden-image VM end-to-end run): device.sh installs this file on the CI copy of a flashed
+# disk as /usr/local/lib/systemd/system/cockpit-apporo-pi-public.service, never in an image. It carries
+# the name of an account-gated system unit whose package no CI scope installs, so the account gate
+# drop-in that seal.py wrote into the image for that unit decides whether it starts (checklist F12).
+[Unit]
+Description=CI-only stand-in for an account-gated unit (golden-image VM end-to-end run)
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+
+[Install]
+WantedBy=multi-user.target

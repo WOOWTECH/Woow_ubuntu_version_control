@@ -112,7 +112,8 @@ endgroup
 group 'D4b independent canary search in the decompressed image'
 reversed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["canary"]["needle_reversed"])' "$RESULTS/image-manifest.json")
 canary=$(printf '%s' "$reversed" | rev)
-echo "::add-mask::$canary"
+# Not masked: the canary is a random marker made for this throwaway build only, and the image manifest
+# carries it (reversed) by design so capture.py verify can search for it again. It is no secret.
 # count-needle.py reads in bounded memory: grep -a holds a whole line, and the image has
 # gigabytes of zero bytes without a newline (that took all the runner's memory once).
 if hits=$(zstd -dc -q "$GOLDEN_IMAGE" | NEEDLE="$canary" python3 -I "$HARNESS_DIR/count-needle.py"); then

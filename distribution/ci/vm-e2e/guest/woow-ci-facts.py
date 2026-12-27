@@ -13,22 +13,31 @@ device-hook   on the flashed device VM (started by woow-ci-device-check.service,
               the boot to settle, collects the facts, runs verify.py dynamic and the negative
               tests, writes everything to the results disk (serial 'ciresults') and powers off.
               Values that are secrets on the device are replaced by '***' in every text it
-              writes; reports carry hashes only.
+              writes; reports carry hashes only. Boot 1 starts the account-gated units (two
+              CI-only stand-ins) without and with their .ready marker; boot 2 ends with the
+              PAM account checks of login option A and a password change of the service
+              account (a throwaway password, never written), after which the first-login check
+              must restore the vendor systemd-user PAM file.
 """
 import argparse
 import base64
+import ctypes
+import ctypes.util
 import grp
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import stat
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 SERVICE_USER = 'woow'
@@ -211,6 +220,22 @@ def random_looking(value):
             and sum(bool(re.search(p, value)) for p in ('[a-z]', '[A-Z]', '[0-9]')) >= 2)
 
 
+def url_credential(value):
+    """True when a URL value carries a credential: a password in its user-info part, or a query value that
+    looks like a secret or sits under a secret-like name (a URL counts as a setting otherwise)."""
+    if '://' not in value:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(value)
+        password = parts.password
+    except ValueError:
+        return True  # not parseable: do not call it a setting
+    if password:
+        return True
+    return any(SECRET_NAME.search(name) or random_looking(item)
+               for name, item in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if item)
+
+
 def env_value_facts(home):
     """G5 at the level of values: per ~/.config/<app>/<app>.env, every non-empty value that is not the
     package example's (config/<app>.env.example in the pinned sources), as a hash with its key name and
@@ -226,7 +251,8 @@ def env_value_facts(home):
             if value and base.get(key) != value:
                 entries[key] = {'sha256': sha256(value), 'secret_name': bool(SECRET_NAME.search(key)),
                                 'random_looking': random_looking(value),
-                                'path_like': value.startswith(('/', '~/', './')) or '://' in value}
+                                'path_like': value.startswith(('/', '~/', './')) or '://' in value,
+                                'url_credential': url_credential(value)}
         out[str(path.relative_to(home))] = {'example_found': bool(examples), 'values': entries}
     return out
 
@@ -541,6 +567,65 @@ def login_screen_facts(password_present):
     return out
 
 
+STAND_IN = 'CI-only stand-in for an account-gated unit'  # Description of guest/woow-ci-gate-stand-in.*.service
+GATE_PROPS = ('LoadState', 'ActiveState', 'SubState', 'ConditionResult', 'ConditionTimestampMonotonic',
+              'FragmentPath', 'DropInPaths', 'Description', 'UnitFileState')
+
+
+def unit_props(unit, user=None, props=GATE_PROPS):
+    """systemctl show of the given properties as a dict ('' for an empty value)."""
+    args = ['systemctl', *(['--user'] if user else []), 'show', *[f'--property={p}' for p in props], unit]
+    out = {}
+    for line in run(args, user=user)[1].splitlines():
+        key, sep, value = line.partition('=')
+        if sep:
+            out[key] = value.strip()
+    return out
+
+
+def unmet_conditions(unit, user=None):
+    """The condition lines of systemctl status (which condition was not met), at most four."""
+    text = run(['systemctl', *(['--user'] if user else []), 'status', '--no-pager', '--lines=0', unit], user=user)[1]
+    return [line.strip(' \u2514\u2500') for line in text.splitlines() if 'Condition' in line][:4]
+
+
+def gate_start(unit, user=None):
+    """One start request of a gated unit: whether its conditions were checked anew, and the outcome."""
+    before = unit_props(unit, user, ('ConditionTimestampMonotonic',)).get('ConditionTimestampMonotonic')
+    code, _, _ = run(['systemctl', *(['--user'] if user else []), 'start', unit], user=user, timeout=60)
+    after = unit_props(unit, user, ('ConditionResult', 'ConditionTimestampMonotonic', 'ActiveState', 'SubState'))
+    checked = after.get('ConditionTimestampMonotonic')
+    return {'start_exit': code, 'condition': after.get('ConditionResult'),
+            'condition_checked_anew': checked not in (None, '', '0', before),
+            'active': after.get('ActiveState'), 'sub': after.get('SubState')}
+
+
+def gate_functional(gate, user, marker):
+    """Start the unit without its .ready marker, with it (made as the checklist says: the service account
+    for a user unit, root for a system unit), and once more after the marker is gone again."""
+    unit, out = gate['unit'], {}
+    base = ['systemctl', *(['--user'] if user else [])]
+    try:
+        out['without_marker'] = gate_start(unit, user)
+        out['without_marker']['unmet'] = unmet_conditions(unit, user)
+        if user:
+            run(['mkdir', '-p', marker.parent], user=user)
+            run(['touch', marker], user=user)
+        else:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text('ci\n')
+        out['marker_made'] = marker.is_file()
+        out['with_marker'] = gate_start(unit, user)
+        run([*base, 'stop', unit], user=user, timeout=60)
+        marker.unlink()
+        out['marker_removed_again'] = gate_start(unit, user)
+    finally:
+        run([*base, 'stop', unit], user=user, timeout=60)
+        if marker.exists():
+            marker.unlink()
+    return out
+
+
 def gate_tests(user, functional):
     entry = pwd.getpwnam(user)
     home = Path(entry.pw_dir)
@@ -555,29 +640,175 @@ def gate_tests(user, functional):
         unit_dir = home / '.config/systemd/user' if scope_user else Path('/etc/systemd/system')
         dropins = unit_dir / (gate['unit'] + '.d')
         marker = (home / '.config/woow-image/accounts' if scope_user else Path('/etc/woow-image/accounts')) / (gate['id'] + '.ready')
+        props = unit_props(gate['unit'], scope_user)
+        loaded = props.get('LoadState') == 'loaded'
         row = {'id': gate['id'], 'scope': gate['scope'], 'unit': gate['unit'],
                'dropins': sorted(p.name for p in dropins.glob('*.conf')) if dropins.is_dir() else [],
-               'load_state': systemctl_value(gate['unit'], 'LoadState', scope_user),
-               'active_state': systemctl_value(gate['unit'], 'ActiveState', scope_user)}
+               'load_state': props.get('LoadState'), 'active_state': props.get('ActiveState'),
+               'stand_in': loaded and STAND_IN in props.get('Description', ''),
+               'fragment_path': props.get('FragmentPath') if loaded else None,
+               'drop_in_paths': props.get('DropInPaths', '').split() if loaded else [],
+               'marker_present': marker.exists()}
+        if loaded:
+            # what the boot did with it: an enabled stand-in was started by its target and skipped
+            row['at_boot'] = {'condition': props.get('ConditionResult'), 'active': props.get('ActiveState'),
+                              'condition_checked': props.get('ConditionTimestampMonotonic') not in (None, '', '0'),
+                              'unit_file_state': props.get('UnitFileState')}
         gate_file = dropins / '10-woow-account-gate.conf'
-        row['gate_condition_names_marker'] = gate_file.is_file() and f'ConditionPathExists=' in read(gate_file) and \
+        row['gate_condition_names_marker'] = gate_file.is_file() and 'ConditionPathExists=' in read(gate_file) and \
             (gate['id'] + '.ready') in read(gate_file)
-        if functional and row['load_state'] == 'loaded' and not marker.exists():
-            base = ['systemctl', *(['--user'] if scope_user else [])]
-            run([*base, 'start', gate['unit']], user=scope_user, timeout=60)
-            row['without_marker'] = {'condition': systemctl_value(gate['unit'], 'ConditionResult', scope_user),
-                                     'active': systemctl_value(gate['unit'], 'ActiveState', scope_user)}
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text('ci\n')
-            if scope_user:
-                os.chown(marker, entry.pw_uid, entry.pw_gid)
-            run([*base, 'start', gate['unit']], user=scope_user, timeout=60)
-            row['with_marker'] = {'condition': systemctl_value(gate['unit'], 'ConditionResult', scope_user),
-                                  'active': systemctl_value(gate['unit'], 'ActiveState', scope_user)}
-            run([*base, 'stop', gate['unit']], user=scope_user, timeout=60)
-            marker.unlink()
+        if functional and loaded and not marker.exists():
+            row.update(gate_functional(gate, scope_user, marker))
         rows.append(row)
     return {'gates': rows}
+
+
+# -- login option A after the first login (boot 2, the last boot) -----------------------------
+PAM_SILENT = 0x8000
+PAM_RESULTS = {0: 'PAM_SUCCESS', 3: 'PAM_SERVICE_ERR', 4: 'PAM_SYSTEM_ERR', 6: 'PAM_PERM_DENIED', 7: 'PAM_AUTH_ERR',
+               9: 'PAM_AUTHINFO_UNAVAIL', 10: 'PAM_USER_UNKNOWN', 12: 'PAM_NEW_AUTHTOK_REQD', 13: 'PAM_ACCT_EXPIRED',
+               19: 'PAM_CONV_ERR'}
+
+
+class _PamMessage(ctypes.Structure):
+    _fields_ = [('msg_style', ctypes.c_int), ('msg', ctypes.c_char_p)]
+
+
+class _PamResponse(ctypes.Structure):
+    _fields_ = [('resp', ctypes.c_char_p), ('resp_retcode', ctypes.c_int)]
+
+
+_CONV = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(_PamMessage)),
+                         ctypes.POINTER(ctypes.POINTER(_PamResponse)), ctypes.c_void_p)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [('conv', _CONV), ('appdata_ptr', ctypes.c_void_p)]
+
+
+def pam_account(service, user):
+    """The account phase of a PAM service for a user, as systemd runs it before it starts a user manager:
+    pam_acct_mgmt with PAM_SILENT, no authentication, a conversation that answers nothing."""
+    try:
+        libpam = ctypes.CDLL(ctypes.util.find_library('pam') or 'libpam.so.0')
+    except OSError as error:
+        return 'no libpam (' + type(error).__name__ + ')'
+    libpam.pam_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.POINTER(_PamConv), ctypes.POINTER(ctypes.c_void_p)]
+    libpam.pam_acct_mgmt.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    libpam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    callback = _CONV(lambda count, messages, responses, data: 19)  # PAM_CONV_ERR, like systemd's null_conv
+    conv = _PamConv(callback, None)
+    handle = ctypes.c_void_p()
+    code = libpam.pam_start(service.encode(), user.encode(), ctypes.byref(conv), ctypes.byref(handle))
+    if code != 0:
+        return 'pam_start ' + PAM_RESULTS.get(code, str(code))
+    code = libpam.pam_acct_mgmt(handle, PAM_SILENT)
+    libpam.pam_end(handle, code)
+    return PAM_RESULTS.get(code, str(code))
+
+
+def load_imagelib():
+    spec = importlib.util.spec_from_file_location('woow_imagelib', TOOLS / 'imagelib.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def shadow_last_change(user):
+    line = next((line.split(':') for line in read('/etc/shadow').splitlines() if line.split(':')[0] == user), None)
+    return line[2] if line and len(line) > 2 else None
+
+
+PAM_LOCAL = Path('/etc/pam.d/systemd-user')
+PAM_VENDOR = Path('/usr/lib/pam.d/systemd-user')
+CI_PAM_VENDOR = Path('/etc/pam.d/woow-ci-vendor-systemd-user')
+CI_PAM_EXCEPTION = Path('/etc/pam.d/woow-ci-account-exception')
+CI_OTHER_ACCOUNT = 'woowci-pam'
+LOGIN_CHECK = 'woow-first-login-check.service'
+GDM_BANNER = Path('/etc/dconf/db/gdm.d/01-woow-initial-login')
+GDM_DATABASE = Path('/etc/dconf/db/gdm')
+BANNER_MARKER = Path('/var/lib/woow-image/handover/initial-password-shown')
+HANDOVER = Path('/var/lib/woow-image/handover/device-handover.json')
+
+
+def pam_scope_tests(user, scrub):
+    """Who the local systemd-user PAM file of build.py lets through while a password must change: the
+    service account (the vendor file alone would refuse it), not another account with an expired initial
+    password, and with the same two rules no account that has expired. Throwaway account and PAM files;
+    all removed again."""
+    out = {'local_file_before': PAM_LOCAL.is_file(), 'service_account': pam_account('systemd-user', user),
+           'service_account_last_change': shadow_last_change(user)}
+    try:
+        shutil.copyfile(PAM_VENDOR, CI_PAM_VENDOR)
+        out['vendor_only_service_account'] = pam_account(CI_PAM_VENDOR.name, user)
+        out['other_account_created'] = run(['useradd', '--system', '--no-create-home', '--shell', '/usr/sbin/nologin',
+                                            CI_OTHER_ACCOUNT])[0] == 0
+        password = secrets.token_urlsafe(24)
+        scrub.values.add(password)
+        run(['chpasswd'], input=f'{CI_OTHER_ACCOUNT}:{password}\n')
+        run(['chage', '-d', '0', CI_OTHER_ACCOUNT])
+        out['other_account_last_change'] = shadow_last_change(CI_OTHER_ACCOUNT)
+        out['other_account_systemd_user'] = pam_account('systemd-user', CI_OTHER_ACCOUNT)
+        CI_PAM_EXCEPTION.write_text(load_imagelib().user_manager_pam(PAM_VENDOR.read_text(), CI_OTHER_ACCOUNT))
+        out['exception_password_expired'] = pam_account(CI_PAM_EXCEPTION.name, CI_OTHER_ACCOUNT)
+        run(['chage', '-E', '1', CI_OTHER_ACCOUNT])  # the account itself expired (1970-01-02)
+        out['exception_account_expired'] = pam_account(CI_PAM_EXCEPTION.name, CI_OTHER_ACCOUNT)
+    except (OSError, ValueError) as error:  # reported; the evaluation fails on the missing results
+        out['error'] = type(error).__name__ + ': ' + str(error)[:200]
+    finally:
+        for path in (CI_PAM_VENDOR, CI_PAM_EXCEPTION):
+            if path.exists():
+                path.unlink()
+        if CI_OTHER_ACCOUNT in read('/etc/passwd'):
+            run(['userdel', CI_OTHER_ACCOUNT])
+        out['cleaned_up'] = not CI_PAM_VENDOR.exists() and not CI_PAM_EXCEPTION.exists() and \
+            (CI_OTHER_ACCOUNT + ':') not in read('/etc/passwd')
+    return out
+
+
+def password_change_tests(user, scrub):
+    """Login option A after the first login, without a screen: the service account's password is changed
+    as root (a throwaway password, never written), then the first-login check runs; it must hide the
+    initial password and remove build.py's systemd-user PAM file, after which the vendor file lets the
+    service account's user manager start. verify.py dynamic runs again afterwards."""
+    try:
+        old = json.loads(HANDOVER.read_text()).get('initial_password') or ''
+    except (OSError, ValueError):
+        old = ''
+    out = {'before': {'local_file': PAM_LOCAL.is_file(), 'banner_source': GDM_BANNER.exists(),
+                      'banner_marker': BANNER_MARKER.exists(), 'last_change': shadow_last_change(user),
+                      'handover_initial_password_present': bool(old)}}
+    password = secrets.token_urlsafe(24)
+    scrub.values.add(password)
+    code, _, err = run(['chpasswd'], input=f'{user}:{password}\n')
+    out['chpasswd'] = {'exit_code': code, 'stderr': scrub(err)[-200:], 'last_change': shadow_last_change(user)}
+    code, _, err = run(['systemctl', 'start', LOGIN_CHECK], timeout=180)
+    out['login_check'] = {'start_exit': code, **unit_props(LOGIN_CHECK, None, ('Result', 'ConditionResult', 'ActiveState',
+                                                                              'ExecMainStatus')),
+                          'timer_unit_file_state': systemctl_value('woow-first-login-check.timer', 'UnitFileState')}
+    try:
+        data = json.loads(HANDOVER.read_text())
+    except (OSError, ValueError):
+        data = {}
+    database = GDM_DATABASE.read_bytes() if GDM_DATABASE.is_file() else None
+    out['after'] = {'local_file': os.path.lexists(PAM_LOCAL), 'vendor_file': PAM_VENDOR.is_file(),
+                    'service_account': pam_account('systemd-user', user),
+                    'banner_source': GDM_BANNER.exists(), 'banner_marker': BANNER_MARKER.exists(),
+                    # None: nothing to look for (no initial password before) or no compiled database
+                    'compiled_database_shows_old_password': old.encode() in database if old and database is not None
+                    else None,
+                    'handover_initial_password_present': bool(data.get('initial_password')),
+                    'handover_must_change': data.get('must_change_at_first_login')}
+    code, text, err = run(['python3', '-I', TOOLS / 'verify.py', 'dynamic'], timeout=900)
+    try:
+        report = json.loads(text[text.find('{'):])
+        out['verify_after'] = {'exit_code': code, 'checks': {c['name']: {'status': c['status'], 'detail': scrub(c['detail'])}
+                                                             for c in report.get('checks', [])
+                                                             if c['name'] in ('service-account-manager-pam',
+                                                                              'no-failed-system-units')}}
+    except ValueError:
+        out['verify_after'] = {'exit_code': code, 'error': scrub(err)[-500:]}
+    return out
 
 
 def canary_search():
@@ -680,7 +911,7 @@ def first_boot_facts(scrub):
     return out
 
 
-def journal_text(scrub, units, lines=300):
+def journal_text(scrub, units, lines=2000):
     args = ['journalctl', '-b', '0', '--no-pager', '-o', 'short-monotonic', '-n', str(lines)]
     for unit in units:
         args += ['-u', unit]
@@ -826,11 +1057,20 @@ def device_hook(user=SERVICE_USER):
                 note('smoke checks done')
         else:
             report['gates'] = gate_tests(user, functional=False)
+            # last: these change the device (a throwaway account for a while, the service account's password)
+            note('PAM account checks of login option A')
+            report['pam_scope'] = pam_scope_tests(user, scrub)
+            write('device.json', report)
+            note('initial password change and first-login check')
+            report['password_change'] = password_change_tests(user, scrub)
+            write('device.json', report)
+            note('password change done')
         report['canary'] = canary_search()
         report['seconds_total'] = int(time.monotonic() - started)
         write('device.json', report)
         write('journal-first-boot.txt', journal_text(scrub, ['woow-first-boot-identity.service', 'woow-first-boot.service',
-                                                             'woow-ci-device-check.service',
+                                                             'woow-ci-device-check.service', LOGIN_CHECK,
+                                                             'cockpit-apporo-pi-public.service',
                                                              f'user@{pwd.getpwnam(user).pw_uid}.service']))
         write('first-boot-step-logs.txt', step_logs(user, scrub))
         failed = run(['systemctl', '--failed', '--plain', '--no-legend'])[1]
