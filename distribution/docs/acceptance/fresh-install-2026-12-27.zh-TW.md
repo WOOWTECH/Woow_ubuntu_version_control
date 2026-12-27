@@ -63,12 +63,13 @@ homeassistant）不是步驟，所以沒有檢查結果；沒有「必要的安�
   項目 emqx-backport。兩者都通過，summary job 也通過。這一輪是紅的，只是因為它的 [public-logs job](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161214363131)：它用自己的 token 拿不到這一輪自己、已經結束的 job 的日誌（每個 job 試 6 次、間隔 10 秒），所以找不到 collect 步驟。同樣的檢查在這一輪結束後手動執行（`public-logs.sh 52135114934`），兩份 job 日誌都通過；之後這個 job 從 workflow 移除，這項檢查改成一輪結束後手動執行的工具，不是自動的步驟（見測試工具說明）。
 - 第 8 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52149627094>（head `fb7658db9be5`），2026-12-28 的細修輪：因為 `collect.sh` 和 `credentials.py` 改了（清除日誌檔失敗時一律不放行；網址裡的密碼不論在哪個鍵底下都有自己的遮蔽），所以再跑一次遮蔽自我測試（`experiment:mask`），這次加上網址形狀和一次會失敗的檔案清除。通過；沒有跑任何套件。
 - 第 9 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52155067962>（head `8b4ada82eb96`），非作者驗收之後細修的修正輪：因為 `credentials.py` 改了（單行 JSON 或 YAML 裡的網址，查詢參數取出的是值本身，不再帶著後面的 JSON 標點），`mask-check.py` 也改了（檔案清除失敗的檢查更嚴格），所以再跑一次遮蔽自我測試，這次加上一個單行 JSON 的 secret。通過；沒有跑任何套件。
+- 第 10 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52163283028>（head `91981a4ca383`），2026-12-28：因為 `credentials.py` 改了（從網址取出的值不再帶著 JSON 標點或結尾的反斜線；寫在 JSON 字串裡、帶跳脫字元的網址，也會把跳脫還原後再讀一次），所以再跑一次遮蔽自我測試，這次加上一個「JSON 字串裡又放一段 JSON」的 secret。通過；沒有跑任何套件。
 
 有兩輪重跑了已經通過的項目，各用一台 runner：第 3 輪的 hc-watchdog，用來端到端檢查該 head 的測試工具修改
 （安裝步驟檢查、recipe 檢查和主機名稱清除會影響每個 job）；第 6 輪的 bridge MAC 實驗，用來在另一群 runner 上
 取得第二份樣本，並端到端檢查更嚴格的 runner 準備步驟。第 7 輪沒有重跑任何已通過的項目：遮蔽的修正由自我測試
-和一個新項目來檢查。第 8、9 輪也沒有：每一輪重跑自我測試，都是因為它檢查的程式改過了。`run-only.txt` 什麼都沒選的 head
-（只改文件，例如 52137742853 和 52150304044）沒有跑任何 job，這裡也不編號。
+和一個新項目來檢查。第 8、9、10 輪也沒有：每一輪重跑自我測試，都是因為它檢查的程式改過了。`run-only.txt` 什麼都沒選的 head
+（只改文件，例如 52137742853、52150304044 和 52156044598）只跑了 plan job，而它什麼都沒選，這裡也不編號。
 
 | 套件（job） | Repo | 提交 | 結果 | Job | 證明它的步驟 |
 | --- | --- | --- | --- | --- | --- |
@@ -137,6 +138,10 @@ emqx-main（MQTT 初始 CSV 裡含 MQTT 密碼的那一行）、odoo（渲染後
 **細修的修正輪（head `8b4ada82eb96`，2026-12-28）。** 非作者驗收發現：單行 JSON 裡的網址，查詢參數取出的值會帶著後面的 JSON 標點（`{"url":"https://h/x?token=T"}` 取出的是 `T"}`），所以值本身沒有自己的遮蔽，日誌裡的 `token=T` 這一行既不會被遮蔽，也不會被清掉。現在 `credentials.py` 讀每個網址時讀兩次：讀到引號或角括號為止，以及照網址語法能讀多遠就讀多遠（給本身含有這些字元的密碼用），兩種結果都保留；網址使用者資訊裡的密碼，也不會再被另一個 JSON 字串裡後面的 `@` 吞掉。驗收也發現三項「檔案清除失敗」的檢查，不論日誌是因為什麼原因被扣下都會通過；現在還要求出現守門程式的「masked N」那一行，以及 `collect.sh` 清除失敗時那句一字不差的訊息。單元測試用替身直接跑真正的 `collect.sh`，證明被守門程式擋下的執行、有 secret 讀不到的執行，都過不了這些檢查。
 
 **第 9 輪的檢查。** 自我測試 13 項檢查全部通過。五個 podman secret（第 8 輪那四個，加上一個單行 JSON 的 secret，裡面網址的查詢參數有 `token`）、那個 env 檔和 job 裡產生的八個值，共有 23 個必須遮蔽的字串；內層的 `collect.sh` 在「masked 26」那一行之前只印出 23 個單行遮蔽指令，沒有其他內容，也沒有缺少的遮蔽；兩個網址密碼和那個 token 都有自己的遮蔽；收集到的 4 個檔案（套件日誌裡有兩個網址密碼，以及帶著 token 的 `token=`）都不含 secret 的任何一行或值。第二次內層執行的檔案清除會失敗：結束碼不是 0；除了遮蔽指令，它印出守門程式的「masked N」那一行，以及另外一行 `collect.sh: the file scrub did not exit 0: logs withheld (not printed, not kept)`，之後沒有印出任何日誌，它的 artifact 目錄裡也沒有留下任何檔案。這個 job 自己的 collect 步驟在日誌之前只顯示「masked 26 generated credential values (23 single-line masks)」；公開日誌裡，印出 secret 的容器那幾行是 `calling the hook with token=***`，以及和第 8 輪一樣的 `connecting to ***elsewhere:5432/app?sslmode=disable`。這一輪結束後手動執行 `public-logs.sh 52155067962`：「masked 26」之前沒有顯示任何內容。Job：[experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52155067962/job/161274779567)。
+
+**網址取出的值不帶 JSON 標點（head `91981a4ca383`，2026-12-28）。** 從網址取出的值，有時還帶著 JSON 或 YAML 的標點：`{"url":"https://h/x?token=T","mode":"ro"}` 另外還取出 `T","mode":"ro`；YAML 的 `{url: https://h/x?token=T, mode: ro}` 也取出 `T,`；寫在 JSON 字串裡、引號用反斜線跳脫的網址（`{\"url\":\"https://h/x?token=T\"}`）只取出 `T\`，所以這時 `T` 本身沒有自己的遮蔽。現在 `credentials.py` 讓每個 JSON 或 YAML 字串在它的結尾引號處結束（引號連同跳脫它的反斜線，後面接逗號、右括號、冒號或行尾），取出的值去掉前面的引號和後面的標點、反斜線（原樣和百分比解碼後的兩種形式都是），並且把 JSON 字串的跳脫（`\"`、`\\`、`\/`、`\u0020` 到 `\u007e`）還原後再讀一次，最多三層。單元測試（值都是編的）逐一檢查每種形狀取出的確切值。自我測試多了第六個 secret：JSON 字串裡又放一段 JSON，裡面網址帶著另一個 token；印出 secret 的容器會單獨印出這個 token，套件日誌裡也有它。
+
+**第 10 輪的檢查。** 自我測試 13 項檢查全部通過。六個 podman secret（第 9 輪那五個，加上「JSON 字串裡又放一段 JSON」的 secret）、那個 env 檔和 job 裡產生的九個值，共有 25 個必須遮蔽的字串；內層的 `collect.sh` 在「masked 28」那一行之前只印出 25 個單行遮蔽指令，沒有其他內容，也沒有缺少的遮蔽；兩個網址密碼和兩個 token 都有自己的遮蔽；收集到的 4 個檔案都不含 secret 的任何一行或值。第二次內層執行的檔案清除會失敗：結束碼不是 0；除了遮蔽指令，它印出守門程式的「masked N」那一行，以及 `collect.sh` 清除失敗的訊息這唯一的另一行，之後沒有印出任何日誌，它的 artifact 目錄裡也沒有留下任何檔案。這個 job 自己的 collect 步驟在日誌之前只顯示「masked 28 generated credential values (25 single-line masks)」；公開日誌裡，印出 secret 的容器那兩行是 `calling the hook with token=***` 和 `calling the escaped hook with token=***`。這一輪結束後手動執行 `public-logs.sh 52163283028`：「masked 28」之前沒有顯示任何內容。Job：[experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52163283028/job/161301066618)。
 
 ## 發現的套件缺陷
 

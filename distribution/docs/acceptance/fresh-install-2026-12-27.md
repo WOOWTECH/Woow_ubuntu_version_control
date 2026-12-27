@@ -95,15 +95,19 @@ recorded). Nothing was re-run for this.
   URL inside one-line JSON or YAML gives the bare query value, not the value with the JSON
   punctuation after it) and so did `mask-check.py` (stricter failing-scrub checks), now with a
   one-line JSON secret. It passed; no package ran.
+- Run 10: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52163283028> (head `91981a4ca383`), 2026-12-28: the masking
+  self-test again, because `credentials.py` changed (no value found in a URL keeps JSON punctuation
+  or a trailing backslash; a URL inside a JSON string with escapes is also read with the escapes
+  undone), now with a secret holding JSON inside a JSON string. It passed; no package ran.
 
 Two runs repeated work that had already passed, one runner each: hc-watchdog in run 3, as the
 end-to-end check of that head's harness changes (the install-step guard, the recipe guard and the
 host-name scrub change every job), and the bridge MAC experiment in run 6, as a second sample on the
 other runner fleet and the end-to-end check of the stricter runner preparation. Run 7 repeated no
-passed entry: the masking fix is checked by a self-test and by a new entry. Runs 8 and 9 repeated
-none either: each ran the self-test again because the code it checks had changed. Runs of heads
-whose `run-only.txt` selects nothing (documentation only, such as 52137742853 and 52150304044) ran
-no job and have no number here.
+passed entry: the masking fix is checked by a self-test and by a new entry. Runs 8, 9 and 10
+repeated none either: each ran the self-test again because the code it checks had changed. Runs of
+heads whose `run-only.txt` selects nothing (documentation only, such as 52137742853, 52150304044
+and 52156044598) ran only the plan job, which selected nothing, and have no number here.
 
 | Package (job) | Repository | Commit | Result | Job | Steps that prove it |
 | --- | --- | --- | --- | --- | --- |
@@ -223,6 +227,32 @@ step showed only "masked 26 generated credential values (23 single-line masks)" 
 the public log the printing container's lines read `calling the hook with token=***` and, as in run
 8, `connecting to ***elsewhere:5432/app?sslmode=disable`. `public-logs.sh 52155067962`, run by hand
 after the run: nothing shown before "masked 26". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52155067962/job/161274779567).
+
+**URL values without JSON punctuation (head `91981a4ca383`, 2026-12-28).** A value found in a URL
+could still keep JSON or YAML punctuation: `{"url":"https://h/x?token=T","mode":"ro"}` also gave
+`T","mode":"ro`, the YAML flow `{url: https://h/x?token=T, mode: ro}` also gave `T,`, and a URL inside a
+JSON string with backslash-escaped quotes (`{\"url\":\"https://h/x?token=T\"}`) gave only `T\`, so
+there the bare `T` had no mask of its own. `credentials.py` now ends each JSON or YAML string at its
+closing quote (a quote, with the backslashes that escape it, before a comma, a closing bracket, a
+colon or the end of a line), removes the quotes before a value and the punctuation and backslashes
+after it (as written and percent-decoded), and also reads the text with its JSON string escapes
+undone (`\"`, `\\`, `\/`, `\u0020` to `\u007e`; up to three levels deep). Unit tests (made-up values)
+check the exact values for each shape. The self-test gets a sixth secret, JSON inside a JSON string
+whose URL holds another token; the printing container prints that token alone, and the package log
+holds it.
+
+**Checked in run 10.** The self-test passed all 13 checks. Six podman secrets (those of run 9 and
+the JSON-inside-a-JSON-string secret), the env file and nine values generated in the job gave 25
+strings that must be masked; the inner `collect.sh` printed 25 single-line mask commands and nothing
+else before its "masked 28" line, with no mask missing; the two URL passwords and both tokens had
+masks of their own; none of the 4 collected files held a secret line or value. The second inner run,
+with a file scrub that fails, exited non-zero; besides its mask commands it printed the guard's
+"masked N" line and `collect.sh`'s scrub failure message as its only other line, then no log, and it
+left no file in its artifact directory. The job's own collect step showed only "masked 28 generated
+credential values (25 single-line masks)" before its logs; in the public log the printing
+container's lines read `calling the hook with token=***` and `calling the escaped hook with
+token=***`. `public-logs.sh 52163283028`, run by hand after the run: nothing shown before "masked
+28". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52163283028/job/161301066618).
 
 ## Package defects found
 
