@@ -245,6 +245,11 @@ phase_prep() {
   printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$ADMIN" | sudo tee "/etc/sudoers.d/90-$ADMIN" >/dev/null
   sudo chmod 0440 "/etc/sudoers.d/90-$ADMIN"
   sudo visudo -cf "/etc/sudoers.d/90-$ADMIN"
+  # The runner image exports XDG_CONFIG_HOME=<owner home>/.config to every login through /etc/environment (pam_env);
+  # the reference machine does not. With the owner home at 0750 the second account's Cockpit bridge would read its
+  # package overrides there and stop with PermissionError (login 500), so the runner drops that line.
+  info prep 'runner /etc/environment variable names (values not shown)' "$(cut -d= -f1 /etc/environment | paste -sd ' ' -)"
+  sudo sed -i '/^XDG_CONFIG_HOME=/d' /etc/environment
   sudo chmod 0750 "$HOME"
   check prep "$ADMIN cannot read the owner's home" bash -c \
     "if sudo -u '$ADMIN' -H ls '$HOME' >/dev/null 2>&1; then echo 'readable'; exit 1; fi; sudo -u '$ADMIN' -H ls '$HOME' 2>&1 | sed 's|$HOME|<owner home>|' | head -n 1; exit 0"
@@ -721,7 +726,7 @@ for n, line in enumerate(text.split('\n'), 1):
         bad.append(f'{n}: tab')
     if any(ord(c) > 126 or (ord(c) < 32) for c in line):
         bad.append(f'{n}: non-ASCII or control character')
-    if n > 1 and re.search(r'!(?![ =(])', line):
+    if re.search(r'!(?![ =(])', line):
         bad.append(f'{n}: history-expansion sequence')
     if '`' in line:
         bad.append(f'{n}: backquote')
@@ -747,14 +752,16 @@ phase_step1() {
   python3 "$HERE/snapshot.py" take "$WORK/snap-step1-before.json"
   rec marker --step step1 --event start
   say "step 1: the owner block pasted into an interactive shell of $ADMIN (a terminal, like Cockpit's)"
-  # The paste reaches the second account's shell only through the terminal; that account reads no file of the
-  # owner's home. The final exit line stands for closing the terminal tab and carries the block's exit status.
-  if { cat "$paste"; printf '%s\n' 'exit $?'; } | sudo -u "$ADMIN" -H env TERM=xterm-256color \
-    bash -c 'cd && exec script -qfec "bash --norc --noprofile -i" /dev/null' >"$RES/owner-terminal.log" 2>&1; then
+  # The paste reaches the second account's shell only through the terminal (ptypaste.py plays xterm.js: bracketed
+  # paste, then Enter); that account reads no file of the owner's home. Its closing `exit $?` carries the status.
+  if sudo python3 -I "$HERE/ptypaste.py" --user "$ADMIN" --paste "$paste" --timeout 1100 \
+    >"$RES/owner-terminal.log" 2>"$WORK/ptypaste.err"; then
     rc=0
   else
     rc=$?
   fi
+  cat "$WORK/ptypaste.err"
+  cp "$WORK/ptypaste.err" "$RES/owner-terminal-driver.txt"
   rec marker --step step1 --event end
   python3 "$HERE/snapshot.py" take "$WORK/snap-step1-after.json"
   printf '%s\n' "$rc" >"$WORK/step1.rc"

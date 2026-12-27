@@ -34,6 +34,7 @@ Files:
 |---|---|
 | `run.sh <phase>` | the phases of the workflow, one per step |
 | `owner-sudo-step.sh`, `.sha256` | the owner block (byte-identical to the one in the owner's instructions) |
+| `ptypaste.py` | the terminal: pastes the block into an interactive shell of the second account like xterm.js does |
 | `dryrun_gate.py` | the procedure's "the dry run must print exactly this" rule for EMQX and Nextcloud |
 | `snapshot.py` | unit and container snapshots; what restarted between two of them |
 | `results.py` | check records, downtime windows, the summary |

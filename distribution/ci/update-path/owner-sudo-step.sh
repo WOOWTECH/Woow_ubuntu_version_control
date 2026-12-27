@@ -1,4 +1,3 @@
-#!/usr/bin/env bash
 # owner-sudo-step.sh: the one owner step of the 2026-12-27 maintenance, pasted as one block into the Cockpit
 # terminal:   sudo bash -s <<'WOOW_OWNER_STEP'   <this file>   WOOW_OWNER_STEP
 # Cockpit refuses the main account, so that terminal runs as a second sudo account that cannot read the main
