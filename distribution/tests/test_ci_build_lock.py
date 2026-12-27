@@ -1,6 +1,7 @@
 """The CI helpers of the build-from-release-lock branch and the workflows it changes."""
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import lzma
@@ -27,6 +28,7 @@ index = load('check_vendor_index', HELPERS / 'check-vendor-index.py')
 mutations = load('mutation_check', HELPERS / 'mutation-check.py')
 platform_apt = load('run_platform_apt', HELPERS / 'run-platform-apt.py')
 apply_vendor = load('run_apply_vendor', HELPERS / 'run-apply-vendor.py')
+pinned_sources = load('fetch_pinned_sources', HELPERS / 'fetch-pinned-sources.py')
 lib = load('imagelib_for_ci', DIST / 'image/imagelib.py')
 DEB = b'not really a package'
 PIN = {'package': 'nodejs', 'version': '20.20.2-1nodesource1', 'architecture': 'amd64',
@@ -338,6 +340,78 @@ class ApplyVendorUpdate(unittest.TestCase):
                                                     '--packages', 'P']), 2)
 
 
+class PinnedSourcesFetch(unittest.TestCase):
+    """fetch-pinned-sources.py: the checkouts the pinned-source tests run on (distribution.yml, mutation check)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dest = Path(self.tmp.name) / 'pinned'
+        self.release = pinned_sources.load('woow_release_for_pinned_sources', DIST / 'installer/woow-release.py')
+
+    def main(self, argv, heads=None, fetches=None):
+        """main() with git recorded; heads: what rev-parse reports by repository (the pin by default); fetches:
+        exit codes of the successive git fetch runs (0 when used up). Returns (exit code, commands, output)."""
+        heads, fetches, commands = heads or {}, iter(fetches or []), []
+
+        def git(args, **kwargs):
+            args = [str(a) for a in args]
+            commands.append(args)
+            self.assertEqual(kwargs, {'capture_output': True, 'text': True})
+            if args[-2:] == ['rev-parse', 'HEAD']:
+                repo = Path(args[2]).name
+                return pinned_sources.subprocess.CompletedProcess(args, 0, heads.get(repo, self.release.LOCK['sources'][repo]) + '\n', '')
+            code = next(fetches, 0) if 'fetch' in args else 0
+            return pinned_sources.subprocess.CompletedProcess(args, code, '', 'fatal: remote error' if code else '')
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(pinned_sources.subprocess, 'run', side_effect=git), \
+                mock.patch.object(pinned_sources.time, 'sleep'), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pinned_sources.main(argv)
+        return code, commands, out.getvalue() + err.getvalue()
+
+    def test_the_default_repositories_are_the_ones_patch_first_boot_edits(self):
+        edited = set(re.findall(r"'(Woow_[A-Za-z0-9_]+)", inspect.getsource(self.release.patch_first_boot)))
+        self.assertEqual(set(pinned_sources.FIRST_BOOT_SOURCES), edited)
+        self.assertLessEqual(set(pinned_sources.FIRST_BOOT_SOURCES), set(self.release.LOCK['sources']))
+        self.assertEqual(pinned_sources.REFUSED, ('Woow_podman_woowtechbot',))  # internal only, never in public CI
+
+    def test_each_repository_is_fetched_at_the_commit_the_selected_lock_pins(self):
+        code, commands, out = self.main([str(self.dest)])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(commands), 4 * len(pinned_sources.FIRST_BOOT_SOURCES))
+        for number, repo in enumerate(pinned_sources.FIRST_BOOT_SOURCES):
+            folder, commit = str(self.dest / repo), self.release.LOCK['sources'][repo]
+            self.assertEqual(commands[4 * number:4 * number + 4], [
+                ['git', 'init', '-q', folder],
+                ['git', '-C', folder, 'fetch', '-q', '--depth', '1', f'https://github.com/WOOWTECH/{repo}.git', commit],
+                ['git', '-C', folder, 'checkout', '-q', '--detach', 'FETCH_HEAD'],
+                ['git', '-C', folder, 'rev-parse', 'HEAD']])
+            self.assertIn(f'{repo} {commit} (lock {self.release.RELEASE}): fetched', out)
+        # a fetch that fails twice is tried a third time; three failures, or another HEAD, fail the run
+        code, commands, out = self.main([str(Path(self.tmp.name) / 'again'), 'Woow_podman_nextcloud'], fetches=[1, 1, 0])
+        self.assertEqual((code, sum('fetch' in c for c in commands)), (0, 3))
+        code, commands, out = self.main([str(Path(self.tmp.name) / 'third'), 'Woow_podman_nextcloud'], fetches=[1, 1, 1])
+        self.assertEqual((code, sum('fetch' in c for c in commands)), (1, 3))
+        self.assertIn('FAIL: git fetch failed 3 times: fatal: remote error', out)
+        code, commands, out = self.main([str(Path(self.tmp.name) / 'other'), 'Woow_podman_nextcloud'],
+                                        heads={'Woow_podman_nextcloud': '0' * 40})
+        self.assertEqual(code, 1)
+        self.assertIn('FAIL: HEAD is ' + '0' * 40 + ', not the pinned commit', out)
+
+    def test_an_internal_or_unknown_repository_or_a_used_folder_fetches_nothing(self):
+        for argv in ([str(self.dest), 'Woow_podman_woowtechbot'], [str(self.dest), 'Woow_podman_nextcloud', 'Woow_unknown']):
+            with self.subTest(argv=argv[1:]):
+                code, commands, out = self.main(argv)
+                self.assertEqual((code, commands), (2, []))
+                self.assertIn('REFUSED: not a public source of lock', out)
+        self.dest.mkdir()
+        (self.dest / 'left').write_text('x')
+        code, commands, out = self.main([str(self.dest)])
+        self.assertEqual((code, commands), (2, []))
+        self.assertIn('is not a new or empty folder', out)
+
+
 class Mutations(unittest.TestCase):
     def test_every_mutation_names_a_file_and_tests_that_exist(self):
         for finding, what, path, old, new, tests in mutations.MUTATIONS:
@@ -409,6 +483,37 @@ class Workflows(unittest.TestCase):
         self.assertEqual([body.index(step) for step in order], sorted(body.index(step) for step in order))
         self.assertIn('test "$signer" = "$fingerprint"', body)
 
+    def test_the_apply_job_runs_the_vendor_step_without_package_lists_and_finds_them_refreshed(self):
+        body = dict(self.jobs(self.text('build-lock-vendor-pins.yml')))['apply-vendor-update']
+        step = body[body.index('sudo find /var/lib/apt/lists'):body.index('run-platform-apt.py')]
+        vendor = step.index('python3 -I distribution/installer/woow-release.py vendor')
+        self.assertLess(step.index('! -name lock -delete'), vendor)
+        self.assertLess(vendor, step.index("-name '*_Packages*'"))
+        self.assertIn('test "$count" -gt 0', step)
+        # the step runs again only after its apt-get update failed, which installs nothing
+        refusal = 'apt-get update could not refresh the package lists'
+        self.assertIn(f"grep -q '{refusal}'", step)
+        self.assertIn(refusal, (DIST / 'installer/woow-release.py').read_text())
+
+    def test_the_vendor_pin_workflow_pins_its_actions_by_commit(self):
+        text = self.text('build-lock-vendor-pins.yml')
+        uses = re.findall(r'^ +(?:- )?uses: (\S+)(.*)$', text, re.M)
+        self.assertEqual(len(uses), len(self.jobs(text)))  # one checkout in each job
+        for action, comment in uses:
+            self.assertRegex(action, r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$')
+        self.assertEqual(set(uses), {('actions/checkout@11d5960a326750d5838078e36cf38b85af677262', '  # v4.4.0')})
+
+    def test_the_validate_job_fetches_the_pinned_sources_and_requires_their_tests(self):
+        body = dict(self.jobs(self.text('distribution.yml')))['validate']
+        fetch = body.index('python3 -I distribution/ci/build-lock/fetch-pinned-sources.py "$RUNNER_TEMP/pinned-sources"')
+        self.assertLess(fetch, body.index('python3 -m unittest discover -s distribution/tests'))
+        self.assertIn('echo "WOOW_PINNED_SOURCES=$RUNNER_TEMP/pinned-sources" >> "$GITHUB_ENV"', body)
+        self.assertIn('echo "WOOW_REQUIRE_PINNED_SOURCES=1" >> "$GITHUB_ENV"', body)
+        # the mutation check too: only the pinned-source tests meet the overlay mutations
+        check = dict(self.jobs(self.text('build-lock-vendor-pins.yml')))['mutation-check']
+        self.assertLess(check.index('fetch-pinned-sources.py "$RUNNER_TEMP/pinned-sources"'), check.index('mutation-check.py'))
+        self.assertIn('echo "WOOW_REQUIRE_PINNED_SOURCES=1" >> "$GITHUB_ENV"', check)
+
     def test_gpgv_messages_stay_out_of_the_log(self):
         # gpgv names the signing key's user ID; only the VALIDSIG fingerprint is printed
         lines = [line for line in self.text('build-lock-vendor-pins.yml').splitlines() if line.strip().startswith('gpgv ')]
@@ -418,7 +523,8 @@ class Workflows(unittest.TestCase):
 
     def test_the_new_ci_files_carry_no_host_details(self):
         # the logs of this public repository's workflows are public
-        paths = [REPO / '.github/workflows/build-lock-vendor-pins.yml', *sorted(HELPERS.glob('*.py'))]
+        paths = [REPO / '.github/workflows/build-lock-vendor-pins.yml', REPO / '.github/workflows/distribution.yml',
+                 *sorted(HELPERS.glob('*.py'))]
         for path in paths:
             with self.subTest(path=path.name):
                 self.assertEqual(lib.host_detail_findings(path.read_text()), [])

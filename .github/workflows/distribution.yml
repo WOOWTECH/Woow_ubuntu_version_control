@@ -28,6 +28,13 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs fdisk dosfstools zstd \
               || echo 'could not install the disk tools; the round-trip tests will be skipped'
           fi
+      - name: Sources the selected lock pins that patch_first_boot edits (public repositories at the locked commits)
+        # The pinned-source tests (distribution/tests/test_pinned_sources.py) apply the Nextcloud overlay and run
+        # patch_first_boot on them; WOOW_REQUIRE_PINNED_SOURCES makes them fail instead of skipping.
+        run: |
+          python3 -I distribution/ci/build-lock/fetch-pinned-sources.py "$RUNNER_TEMP/pinned-sources"
+          echo "WOOW_PINNED_SOURCES=$RUNNER_TEMP/pinned-sources" >> "$GITHUB_ENV"
+          echo "WOOW_REQUIRE_PINNED_SOURCES=1" >> "$GITHUB_ENV"
       - name: Validate immutable references and installer safety
         run: python3 -m unittest discover -s distribution/tests -v
       - name: Compile Python sources

@@ -45,6 +45,10 @@ UBUNTU_NODE_PACKAGES = ('nodejs', 'npm')
 # (build.DOWNLOADS, under the account's home); the staged file is removed after its install.
 FETCH_VERIFIED = ROOT / 'image/fetch-verified.py'
 VENDOR_DOWNLOADS = '.cache/woow-image/downloads'
+# apply's vendor step refreshes the package lists before its first install, as the build does before its vendor
+# step (desktop-extras): apt-get resolves a .deb's dependencies from them, and a device's lists are as old as its
+# image (vendor step) or its last apt run.
+APT_UPDATE = ['sudo', 'apt-get', 'update']
 # An image build: the golden-image build marks its machine (build.py mark-build-machine, imagelib.BUILD_MARKER)
 # and writes the image record (build.py install-first-boot), which a device made from the image keeps. There
 # verify requires the vendor packages the build installs, and apply's vendor step installs the release's pin;
@@ -273,30 +277,42 @@ def vendor_install(packages=None, home=None):
 
     Installed the way the golden-image build step vendor-nodejs installs them (vendor_commands) on an image build
     and where the vendor's package is installed at an older version (vendor_action); a direct apply install is left
-    as it is (report only, as in verify). Every pin is checked and every download verified before the first
-    apt-get run: a bad pin, a newer version on an image build, a failed download or a size or SHA-256 that differs
-    stops apply with nothing changed.
+    as it is (report only, as in verify). What apply does is decided for each package first; only a package it
+    installs needs a pin it can install (vendor_pin_problem). On an image build, where verify requires the pin, a
+    bad pin stops apply, and so does a newer version; after a direct apply such a package is only reported. Every
+    download is verified before the package lists are refreshed (APT_UPDATE) and before the first apt-get install:
+    a bad pin on an image build, a newer version there, a failed download, a size or SHA-256 that differs or a
+    failed refresh stops apply with no package changed.
     """
     packages = VENDOR_PACKAGES if packages is None else packages
     stage = (Path.home() if home is None else Path(home)) / VENDOR_DOWNLOADS
     image_build = image_build_file()
     decided = []
     for name, pin in sorted(packages.items()):
-        problem = vendor_pin_problem(name, pin)
-        if problem:
-            raise SystemExit(problem + '. Nothing was changed.')
+        version = pin.get('version') if isinstance(pin, dict) else None
         installed = installed_version(name)
-        older = installed is None or (installed != pin['version'] and version_older(installed, pin['version']))
-        action = vendor_action(pin, installed, image_build, older)
+        problem = vendor_pin_problem(name, pin)  # it matters only where apply installs the package
+        if isinstance(version, str) and version:
+            older = installed is None or (installed != version and version_older(installed, version))
+            action = vendor_action(pin, installed, image_build, older)
+        else:  # without the pin's version nothing can be compared; verify requires the pin on an image build only
+            action = 'install' if image_build is not None else 'report'
         if action == 'refuse':
             raise SystemExit(f'{name} {installed} is newer than the release package {pin["version"]}: verify requires '
                              f'the release version on an image build ({image_build}) and apply never downgrades a '
                              'package. Nothing was changed.')
-        decided.append((name, pin, installed, action))
+        if action == 'install' and problem:
+            if image_build is not None:
+                raise SystemExit(problem + '. Nothing was changed.')
+            action = 'report'  # a direct apply install never requires a vendor package: it keeps what it has
+        decided.append((name, pin, installed, action, problem))
     todo = []
-    for name, pin, installed, action in decided:
+    for name, pin, installed, action, problem in decided:
         if action == 'current':
             print(f'{name} {pin["version"]} (provenance.json vendor_packages) is the installed one.', flush=True)
+        elif action == 'report' and problem:
+            print(f'{problem}: apply does not install it, so this direct apply install keeps what it has (found '
+                  f'{installed or "none"}) and verify only reports it.', flush=True)
         elif action == 'report':
             print(f'{name}: the release package {pin["version"]} is not installed (found {installed or "none"}); '
                   'a direct apply install keeps what it has and verify only reports it.', flush=True)
@@ -311,6 +327,12 @@ def vendor_install(packages=None, home=None):
                 run(remove, check=False)  # the files already verified; the failed one was not kept
             raise SystemExit(f'{name} {pin["version"]}: the vendor package could not be downloaded, or its size or '
                              'SHA-256 differs from provenance.json (fetch-verified.py, above). Nothing was changed.')
+    if todo and run(APT_UPDATE, check=False).returncode:
+        for _name, _pin, (_fetch, _install, remove) in todo:
+            run(remove, check=False)
+        raise SystemExit('apt-get update could not refresh the package lists (see its messages above), so the verified '
+                         'vendor packages were not installed and their downloaded files were removed. No package was '
+                         'changed.')
     for number, (name, pin, (_fetch, install, remove)) in enumerate(todo):
         done = run(install, check=False).returncode == 0
         run(remove, check=False)

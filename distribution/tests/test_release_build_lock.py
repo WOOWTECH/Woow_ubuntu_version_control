@@ -501,21 +501,35 @@ class ApplyVendorStep(unittest.TestCase):
     def pin(self, **changes):
         return dict(r.VENDOR_NODEJS, **changes)
 
+    @staticmethod
+    def kind(args):
+        """fetch, update, install or rm: what one command of the vendor step is."""
+        if args[0] == 'python3':
+            return 'fetch'
+        if args == [str(a) for a in r.APT_UPDATE]:
+            return 'update'
+        return 'install' if args[:3] == ['sudo', 'apt-get', 'install'] else 'rm'
+
     def vendor(self, installed, image_build=None, returncodes=None, packages=None, after=None):
         """vendor_install with nodejs at installed (None: not installed); returns (commands, output, refusal).
 
-        returncodes: exit status by command (fetch, install, rm), 0 when missing; after: the version dpkg reports
-        once apt-get ran (the release's by default)."""
+        returncodes: exit status by command kind (fetch, update, install, rm), 0 when missing; after: the version
+        dpkg reports for nodejs once apt-get ran (the release's by default). Another package is not installed
+        until apt-get installs its staged file."""
         returncodes = returncodes or {}
         state = {'nodejs': installed}
+        pins = r.VENDOR_PACKAGES if packages is None else packages
+        files = {Path(p['url']).name: (n, p.get('version')) for n, p in pins.items()
+                 if isinstance(p, dict) and isinstance(p.get('url'), str)}
         commands = []
 
         def command(args, **kwargs):
             args = [str(a) for a in args]
             commands.append(args)
-            kind = 'fetch' if args[0] == 'python3' else 'install' if args[:3] == ['sudo', 'apt-get', 'install'] else 'rm'
+            kind = self.kind(args)
             if kind == 'install' and not returncodes.get('install'):
-                state['nodejs'] = after or r.VENDOR_NODEJS['version']
+                name, version = files[Path(args[-1]).name]
+                state[name] = (after or version) if name == 'nodejs' else version
             self.assertEqual(kwargs, {'check': False})
             return subprocess.CompletedProcess(args, returncodes.get(kind, 0), '', '')
 
@@ -610,15 +624,47 @@ class ApplyVendorStep(unittest.TestCase):
             with self.subTest(installed=installed):
                 commands, out, refusal = self.vendor(installed, self.IMAGE)
                 self.assertIsNone(refusal)
-                self.assertEqual(commands, [[str(a) for a in c] for c in r.vendor_commands(r.VENDOR_NODEJS, self.home / r.VENDOR_DOWNLOADS)])
+                fetch, install, remove = [[str(a) for a in c] for c in r.vendor_commands(r.VENDOR_NODEJS, self.home / r.VENDOR_DOWNLOADS)]
+                # the build step's commands, with the package lists refreshed before apt-get installs the file
+                self.assertEqual(commands, [fetch, [str(a) for a in r.APT_UPDATE], install, remove])
                 self.assertIn(f'nodejs: installing the release package {r.VENDOR_NODEJS["version"]} from its vendor '
                               f'(found {installed or "none"}; image build {self.IMAGE})', out)
         # a direct apply install with the vendor's package at an older version is updated too
         commands, out, refusal = self.vendor(self.EARLIER)
         self.assertIsNone(refusal)
-        self.assertEqual([c[:3] for c in commands], [['python3', str(r.FETCH_VERIFIED), '--url'],
+        self.assertEqual([c[:3] for c in commands], [['python3', str(r.FETCH_VERIFIED), '--url'], ['sudo', 'apt-get', 'update'],
                                                      ['sudo', 'apt-get', 'install'], ['rm', '-f', self.staged()]])
         self.assertIn("the vendor's package is installed", out)
+
+    def test_the_package_lists_are_refreshed_after_the_downloads_and_before_the_first_install(self):
+        # apt-get resolves the .deb's dependencies from the package lists; the build refreshes them in its apt step
+        # (desktop-extras) before vendor-nodejs, and a device's lists are as old as its image or its last apt run
+        self.assertEqual(r.APT_UPDATE, ['sudo', 'apt-get', 'update'])
+        build_plan = json.loads((DIST / 'image/build-plan.json').read_text())
+        ids = [s['id'] for s in build_plan['steps']]
+        self.assertTrue(any(s['kind'] == 'apt' and s.get('packages') for s in build_plan['steps'][:ids.index('vendor-nodejs')]))
+        second = self.pin(url='https://deb.example.com/pool/b/second_1.0-1vendor1_amd64.deb', version='1.0-1vendor1')
+        commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, packages={'nodejs': r.VENDOR_NODEJS, 'second': second})
+        self.assertIsNone(refusal)
+        # every download verified first, then one refresh, then each install with its staged file removed
+        self.assertEqual([self.kind(c) for c in commands], ['fetch', 'fetch', 'update', 'install', 'rm', 'install', 'rm'])
+        # nothing to install: no refresh (the release package installed, or a direct apply install that only reports)
+        for installed, image_build in ((r.VENDOR_NODEJS['version'], self.IMAGE), (self.UBUNTU, None)):
+            with self.subTest(installed=installed, image_build=image_build):
+                self.assertEqual(self.vendor(installed, image_build)[0], [])
+        # a failed download: no refresh and no install
+        commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, returncodes={'fetch': 1})
+        self.assertEqual([self.kind(c) for c in commands], ['fetch'])
+        # a failed refresh: every verified file is removed, nothing is installed, apply stops
+        for packages, expected in ((None, ['fetch', 'update', 'rm']),
+                                   ({'nodejs': r.VENDOR_NODEJS, 'second': second}, ['fetch', 'fetch', 'update', 'rm', 'rm'])):
+            with self.subTest(packages=sorted(packages or r.VENDOR_PACKAGES)):
+                commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, returncodes={'update': 100}, packages=packages)
+                self.assertEqual([self.kind(c) for c in commands], expected)
+                staged = sorted(Path(c[-1]).name for c in commands if self.kind(c) == 'rm')
+                self.assertEqual(staged, sorted(Path(c[-1]).name for c in commands if self.kind(c) == 'fetch'))
+                self.assertIn('apt-get update could not refresh the package lists', refusal)
+                self.assertTrue(refusal.endswith('No package was changed.'), refusal)
 
     def test_a_direct_apply_install_is_report_only_and_the_release_package_is_never_fetched_twice(self):
         for installed, image_build, message in ((self.UBUNTU, None, 'is not installed (found ' + self.UBUNTU),
@@ -656,12 +702,14 @@ class ApplyVendorStep(unittest.TestCase):
         self.assertIn('second 1.0-1vendor1', str(stop.exception))
         self.assertIn('Nothing was changed.', str(stop.exception))
 
+    # pins apply cannot install the way the build does (vendor_pin_problem)
+    BAD_PINS = {'http URL': {'url': 'http://deb.example.com/x.deb'}, 'not a .deb': {'url': 'https://deb.example.com/x'},
+                'short sha256': {'sha256': 'abc'}, 'size true': {'size': True}, 'size 0': {'size': 0},
+                'no version': {'version': ''},
+                'apt repository': {'apt_repository': {'files': [{'url': 'https://deb.example.com/key.gpg'}]}}}
+
     def test_a_bad_pin_or_a_newer_version_on_an_image_build_changes_nothing(self):
-        bad = {'http URL': {'url': 'http://deb.example.com/x.deb'}, 'not a .deb': {'url': 'https://deb.example.com/x'},
-               'short sha256': {'sha256': 'abc'}, 'size true': {'size': True}, 'size 0': {'size': 0},
-               'no version': {'version': ''},
-               'apt repository': {'apt_repository': {'files': [{'url': 'https://deb.example.com/key.gpg'}]}}}
-        for name, changes in bad.items():
+        for name, changes in self.BAD_PINS.items():
             with self.subTest(name):
                 commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, packages={'nodejs': self.pin(**changes)})
                 self.assertEqual(commands, [])
@@ -672,12 +720,51 @@ class ApplyVendorStep(unittest.TestCase):
         self.assertIn(f'nodejs {self.NEWER} is newer than the release package', refusal)
         self.assertTrue(refusal.endswith('Nothing was changed.'))
         self.assertEqual(out, '')  # nothing announced before the refusal
+        # one bad pin on an image build stops apply before the first download of any package
+        other = self.pin(url='https://deb.example.com/pool/o/other_1.0-1vendor1_amd64.deb', version='1.0-1vendor1',
+                         apt_repository={'files': [{'url': 'https://deb.example.com/key.gpg'}]})
+        commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, packages={'nodejs': r.VENDOR_NODEJS, 'other': other})
+        self.assertEqual(commands, [])
+        self.assertTrue(refusal.startswith('other: a vendor package with its own apt repository'), refusal)
+
+    def test_a_pin_apply_does_not_install_never_stops_apply(self):
+        """What apply does is decided per package before its pin is checked: only a package it installs needs a pin
+        it can install. After a direct apply nothing is required (verify only reports), so such a package is
+        reported and apply goes on; an installed release version needs nothing either."""
+        version = r.VENDOR_NODEJS['version']
+        for name, changes in self.BAD_PINS.items():
+            pin = self.pin(**changes)
+            problem = r.vendor_pin_problem('nodejs', pin)
+            self.assertIsNotNone(problem, name)
+            # a direct apply install: Ubuntu's nodejs, none, a newer one, or the vendor's own older package
+            for installed in (self.UBUNTU, None, self.NEWER, self.EARLIER):
+                with self.subTest(name, installed=installed, image_build=None):
+                    commands, out, refusal = self.vendor(installed, None, packages={'nodejs': pin})
+                    self.assertEqual((commands, refusal), ([], None))
+                    self.assertIn(f'{problem}: apply does not install it, so this direct apply install keeps what it '
+                                  f'has (found {installed or "none"}) and verify only reports it.', out)
+            if changes.get('version') == '':
+                continue  # without a version nothing is ever the installed release package
+            for image_build in (self.IMAGE, None):
+                with self.subTest(name, installed=version, image_build=image_build):
+                    commands, out, refusal = self.vendor(version, image_build, packages={'nodejs': pin})
+                    self.assertEqual((commands, refusal), ([], None))
+                    self.assertIn(f'nodejs {version} (provenance.json vendor_packages) is the installed one.', out)
+        # decided per package: a reported package does not keep another one from being installed
+        other = self.pin(url='https://deb.example.com/pool/o/other_1.0-1vendor1_amd64.deb', version='1.0-1vendor1',
+                         apt_repository={'files': [{'url': 'https://deb.example.com/key.gpg'}]})
+        commands, out, refusal = self.vendor(self.EARLIER, None, packages={'nodejs': r.VENDOR_NODEJS, 'other': other})
+        self.assertIsNone(refusal)
+        self.assertEqual([self.kind(c) for c in commands], ['fetch', 'update', 'install', 'rm'])
+        self.assertIn('other: a vendor package with its own apt repository is installed by the golden-image build only: '
+                      'apply does not install it', out)
+        self.assertIn(f'nodejs: installing the release package {version} from its vendor', out)
 
     def test_an_apt_failure_or_another_version_after_it_stops_apply(self):
         for returncodes, after in (({'install': 100}, None), ({}, self.EARLIER)):
             with self.subTest(returncodes=returncodes, after=after):
                 commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, returncodes=returncodes, after=after)
-                self.assertEqual([c[0] for c in commands], ['python3', 'sudo', 'rm'])  # the staged file is removed
+                self.assertEqual([self.kind(c) for c in commands], ['fetch', 'update', 'install', 'rm'])  # the staged file is removed
                 self.assertIsNotNone(refusal, 'apply went on')
                 self.assertIn('apt-get did not install the verified release package', refusal)
                 self.assertNotIn('Nothing was changed', refusal)

@@ -256,13 +256,20 @@ build, and on a machine that has the vendor's own package at an older
 version, it installs the release's pin the way the build step `vendor-nodejs`
 does: `fetch-verified.py` keeps the pinned `.deb` only when its size and
 SHA-256 are the ones `provenance.json` records from the vendor's signed index,
-then `apt-get install` installs that file. Every pin is checked and every file
-downloaded before the first install; a failed download, a size or SHA-256 that
-differs, or a newer version on an image build (`apply` never downgrades) stops
-`apply` with "Nothing was changed". After a direct `apply` (Ubuntu's nodejs,
-or none) the step only reports, as `verify` does. The job
-`apply-vendor-update` of `build-lock-vendor-pins.yml` runs it on a GitHub
-runner set up like a device made from the image, over an earlier NodeSource
+then `apt-get update` refreshes the package lists (the build refreshes them in
+its apt step before `vendor-nodejs`; a device's lists are as old as its image)
+and `apt-get install` installs that file. What the step does is decided for
+each package before its pin is checked, and every file is downloaded before
+the lists are refreshed and the first package is installed. On an image build,
+where `verify` requires the pin, a pin `apply` cannot install (malformed, or
+with its own apt repository) or a newer version (`apply` never downgrades)
+stops `apply` with "Nothing was changed"; a failed download or a size or
+SHA-256 that differs stops it with nothing changed, and a failed
+`apt-get update` with no package changed. After a direct `apply` (Ubuntu's
+nodejs, none, a newer version, or a pin `apply` cannot install) the step only
+reports, as `verify` does. The job `apply-vendor-update` of
+`build-lock-vendor-pins.yml` runs it on a GitHub runner set up like a device
+made from the image, with no package lists left, over an earlier NodeSource
 20.x build (`provenance.json` `vendor_packages.update_path`). This release's
 image installs this pin itself.
 
