@@ -183,6 +183,54 @@ def systemctl_value(unit, prop, user=None):
     return run(args, user=user)[1].strip()
 
 
+SECRET_NAME = re.compile(r'PASS|PWD|SECRET|TOKEN|KEY|SALT|AUTH|CRED|PRIVATE', re.I)
+
+
+def env_values(text):
+    """KEY=VALUE lines of an env file (comments, blanks and other lines skipped, quotes removed)."""
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith('export '):
+            line = line[len('export '):].lstrip()
+        key, sep, value = line.partition('=')
+        key, value = key.strip(), value.strip()
+        if not sep or line.startswith('#') or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', key):
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def random_looking(value):
+    """Long, mixed letters and digits; lower-case hex is left out (commit and image IDs); a hex secret
+    under a secret-like name still counts through SECRET_NAME."""
+    return (len(value) >= 16 and re.fullmatch(r'[A-Za-z0-9+/=_.~-]+', value) is not None
+            and re.fullmatch(r'[0-9a-f]+', value) is None
+            and sum(bool(re.search(p, value)) for p in ('[a-z]', '[A-Z]', '[0-9]')) >= 2)
+
+
+def env_value_facts(home):
+    """G5 at the level of values: per ~/.config/<app>/<app>.env, every non-empty value that is not the
+    package example's (config/<app>.env.example in the pinned sources), as a hash with its key name and
+    whether it looks like a secret. Never a value. Settings the installer derives the same way on every
+    device are told apart from generated secrets copied from the build."""
+    out = {}
+    for path in sorted(home.glob('.config/*/*.env')):
+        app = path.parent.name
+        examples = sorted(home.glob(f'.local/state/woow-release/*/sources/*/config/{app}.env.example'))
+        base = env_values(read(examples[0])) if examples else {}
+        entries = {}
+        for key, value in env_values(read(path)).items():
+            if value and base.get(key) != value:
+                entries[key] = {'sha256': sha256(value), 'secret_name': bool(SECRET_NAME.search(key)),
+                                'random_looking': random_looking(value),
+                                'path_like': value.startswith(('/', '~/', './')) or '://' in value}
+        out[str(path.relative_to(home))] = {'example_found': bool(examples), 'values': entries}
+    return out
+
+
 def facts(user=SERVICE_USER):
     entry = pwd.getpwnam(user)
     home = Path(entry.pw_dir)
@@ -261,6 +309,7 @@ def facts(user=SERVICE_USER):
                                   for path in sorted(list(home.glob('.config/*/*.env')) +
                                                      list(home.glob('.local/state/woow-release/*/*password*')))
                                   if path.is_file()}
+    out['env_values'] = env_value_facts(home)
     out['tunnel_dirs_non_empty'] = sorted(name for name in ('.cloudflared', '.config/ngrok', '.config/apporo-cockpit-tunnel')
                                           if (home / name).is_dir() and any((home / name).iterdir()))
     out['agent_logins_present'] = sorted(name for name in ('.claude', '.claude.json', '.codex', '.gemini', '.antigravity',
@@ -424,6 +473,21 @@ def wait_settled(user, deadline):
         failures += code != 0
         time.sleep(15)
     return {'system': system, 'user_manager': session}
+
+
+def wait_http(deadline, interval=5):
+    """Seconds until each entry point in HTTP first answered 200 (None: not before the deadline). A
+    native service (Pi Web) opens its port a while after its unit became active; the checks look
+    after that, as an operator would."""
+    started = time.monotonic()
+    ready = {}
+    while True:
+        for name, url in HTTP.items():
+            if name not in ready and http_status(url) == 200:
+                ready[name] = int(time.monotonic() - started)
+        if len(ready) == len(HTTP) or time.monotonic() >= deadline:
+            return {name: ready.get(name) for name in HTTP}
+        time.sleep(interval)
 
 
 def handover_facts(user):
@@ -723,6 +787,9 @@ def device_hook(user=SERVICE_USER):
         note('started; waiting for the boot to settle')
         settled = wait_settled(user, deadline)
         note('settled: ' + json.dumps(settled))
+        if settled.get('user_manager') != f'user@{pwd.getpwnam(user).pw_uid}.service failed':
+            settled['http_ready_seconds'] = wait_http(time.monotonic() + 600)
+            note('entry points: ' + json.dumps(settled['http_ready_seconds']))
         scrub = Scrubber(user)
         report = {'boot': number, 'settled': settled, 'seconds_until_settled': int(time.monotonic() - started)}
         report['first_boot'] = first_boot_facts(scrub)

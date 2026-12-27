@@ -46,6 +46,17 @@ def wrapped(output, code=0, stderr=''):
     return {'exit_code': code, 'output': output, 'stderr_tail': stderr, 'unparsed_tail': None}
 
 
+def env_facts(machine, **extra):
+    """env_value_facts of a machine: the Pi Web password differs per machine, the port is a setting."""
+    def entry(sha, secret=False, random=False):
+        return {'sha256': sha, 'secret_name': secret, 'random_looking': random, 'path_like': False}
+    files = {'.config/woow-release/piweb.env': {'example_found': False, 'values': {
+        'PIWEB_PASSWORD': entry('p-' + machine, True, True), 'PIWEB_PORT': entry('port')}}}
+    for name, values in extra.items():
+        files[name] = {'example_found': True, 'values': {k: entry(*v) for k, v in values.items()}}
+    return files
+
+
 def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     """A complete, passing stage-1 result set (as the harness writes it)."""
     folder = Path(folder)
@@ -77,7 +88,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                       {'previewModeId_sha256': 'aaa' if preview_shared else 'bbb'}}
     put('build-facts.json', {'machine_id_sha256': 'm-build', 'ssh_host_keys_sha256': ['k-build'], 'hostname': 'woow-build',
                              'secret_files_sha256': {'.config/woow-release/piweb.env': 's-build'},
-                             'piweb_preview': preview_build})
+                             'env_values': env_facts('build'), 'piweb_preview': preview_build})
     put('seal-dry-run.json', wrapped({'actions': {'ssh-access': []}}))
     put('seal.json', wrapped({'mode': 'build-machine', 'warnings': [], 'ssh': 'off: ssh.service and ssh.socket are masked'}))
     put('sealed-tree.json', {'throwaway_key_in_ssh_dirs': False, 'ssh_dir_files': [], 'throwaway_key_elsewhere': [],
@@ -117,6 +128,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                     'tcp_listen_ports': [9090, 30141], 'ssh_host_key_files': [], 'ssh_host_keys_sha256': [],
                     'machine_id_sha256': 'm-device', 'hostname': 'woow-a1b2c3',
                     'secret_files_sha256': {'.config/woow-release/piweb.env': 's-device'}, 'podman_secret_names': [],
+                    'env_values': env_facts('device'),
                     'agent_logins_present': ['.codex'], 'agent_dir_files': {'.codex': ['config.toml']},
                     'agent_login_files': [], 'tunnel_dirs_non_empty': [], 'user_folders_non_empty': [],
                     'bash_history_bytes': 0, 'netplan': ['01-network-manager-all.yaml'], 'nm_connections': ['Wired:x'],
@@ -172,10 +184,16 @@ def stage2_results(folder):
 
     edit('build-record.json', lambda d: d.update(ci_scope='stage2'))
     edit('build-checks-vm.json', lambda d: d.update(B5_containers=[[n, 'Up 4 minutes (healthy)'] for n in STAGE2_CONTAINERS]))
-    edit('build-facts.json', lambda d: d.update(podman_secret_sha256={'n8n-encryption-key': 'build-1', 'woow-emqx-dashboard-password': 'build-2'}))
+    n8n_env = {'.config/n8n/n8n.env': {'HOST_BIND': ('bind',), 'EXECUTIONS_MODE': ('queue',)}}
+    edit('build-facts.json', lambda d: d.update(podman_secret_sha256={'n8n-encryption-key': 'build-1', 'woow-emqx-dashboard-password': 'build-2'},
+                                                env_values=env_facts('build', **n8n_env),
+                                                secret_files_sha256={'.config/woow-release/piweb.env': 's-build',
+                                                                     '.config/n8n/n8n.env': 'n8n-env'}))
 
     def device1(d):
-        d['facts'].update(podman_secret_names=['n8n-encryption-key', 'woow-emqx-dashboard-password'],
+        d['facts'].update(env_values=env_facts('device', **n8n_env),
+                          secret_files_sha256={'.config/woow-release/piweb.env': 's-device', '.config/n8n/n8n.env': 'n8n-env'},
+                          podman_secret_names=['n8n-encryption-key', 'woow-emqx-dashboard-password'],
                           podman_secret_sha256={'n8n-encryption-key': 'dev-1', 'woow-emqx-dashboard-password': 'dev-2'},
                           containers=running(STAGE2_CONTAINERS))
         d['smoke'] = {'apps': ['emqx', 'n8n', 'woow-code-server'], 'exit_code': 0,
@@ -246,6 +264,48 @@ class Stage2Test(unittest.TestCase):
             _, rows = self.rows(folder)
             self.assertEqual(rows['F7']['result'], 'fail')
 
+    def test_env_settings_the_same_on_every_device_are_reported_not_failed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['G5']['result'], 'partial', rows['G5']['detail'])
+            self.assertIn('.config/n8n/n8n.env: EXECUTIONS_MODE', rows['G5']['detail'])
+            self.assertIn('whole file the same as the build VM: 1 (.config/n8n/n8n.env)', rows['G5']['detail'])
+
+    def test_a_secret_like_env_value_of_the_build_fails_g5(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot1/device.json'
+            data = json.loads(path.read_text())
+            data['facts']['env_values']['.config/woow-release/piweb.env']['values']['PIWEB_PASSWORD']['sha256'] = 'p-build'
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['G5']['result'], 'fail')
+            self.assertIn('secret-like env values of the build VM: .config/woow-release/piweb.env: PIWEB_PASSWORD',
+                          rows['G5']['detail'])
+
+    def test_env_values_and_secret_likeness(self):
+        text = ('# comment\nexport A=1\nB="two words"\nC=\nD=Zq8mN2pL5vR7tY1wX3\nnot a line\n'
+                "E='/run/secrets/x'\n")
+        self.assertEqual(facts.env_values(text), {'A': '1', 'B': 'two words', 'C': '', 'D': 'Zq8mN2pL5vR7tY1wX3',
+                                                  'E': '/run/secrets/x'})
+        self.assertTrue(facts.random_looking('Zq8mN2pL5vR7tY1wX3'))
+        self.assertFalse(facts.random_looking('0.0.0.0'))
+        self.assertFalse(facts.random_looking('queue-webhook-processor'))
+        self.assertFalse(facts.random_looking('696695300a3c18a324c07ecb41f220e8c470302148b0378770cf5c70e6458ea0'))
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            (home / '.config/n8n').mkdir(parents=True)
+            (home / '.config/n8n/n8n.env').write_text('HOST_BIND=0.0.0.0\nN8N_PORT=5678\nDB_PASSWORD=Zq8mN2pL5vR7tY1wX3\n')
+            example = home / '.local/state/woow-release/r1/sources/Woow_podman_n8n/config/n8n.env.example'
+            example.parent.mkdir(parents=True)
+            example.write_text('HOST_BIND=127.0.0.1\nN8N_PORT=5678\nDB_PASSWORD=\n')
+            got = facts.env_value_facts(home)['.config/n8n/n8n.env']
+            self.assertTrue(got['example_found'])
+            self.assertEqual(sorted(got['values']), ['DB_PASSWORD', 'HOST_BIND'])  # N8N_PORT is the example's
+            self.assertTrue(got['values']['DB_PASSWORD']['secret_name'] and got['values']['DB_PASSWORD']['random_looking'])
+            self.assertNotIn('Zq8mN2pL5vR7tY1wX3', json.dumps(got))  # hashes only
+
     def test_a_secret_copied_from_the_build_fails_g5(self):
         with tempfile.TemporaryDirectory() as folder:
             stage2_results(folder)
@@ -269,6 +329,24 @@ class Stage2Test(unittest.TestCase):
             for container in containers:
                 self.assertFalse(image(container)['private_material'], container)
                 self.assertIn('@sha256:', image(container)['reference'], container)
+
+    def test_entry_points_are_read_once_they_answer_within_a_bound(self):
+        clock = [0.0]
+        answers = {'http://127.0.0.1:9090/ping': [200], 'http://127.0.0.1:30141/': ['URLError', 'URLError', 200],
+                   'http://127.0.0.1:29091/': [200]}
+
+        def status(url):
+            queue = answers[url]
+            return queue.pop(0) if len(queue) > 1 else queue[0]
+
+        with mock.patch.object(facts, 'http_status', side_effect=status), \
+                mock.patch.object(facts.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(facts.time, 'sleep', side_effect=lambda s: clock.__setitem__(0, clock[0] + s)):
+            self.assertEqual(facts.wait_http(600), {'cockpit': 0, 'pi-web': 10, 'cockpit-pwa': 0})
+            answers['http://127.0.0.1:30141/'] = ['URLError']
+            clock[0] = 0.0
+            self.assertEqual(facts.wait_http(60), {'cockpit': 0, 'pi-web': None, 'cockpit-pwa': 0})
+            self.assertGreaterEqual(clock[0], 60)
 
     def test_smoke_check_lines_of_all_three_packages(self):
         text = ('PASS A1 emqx.service is active\n'

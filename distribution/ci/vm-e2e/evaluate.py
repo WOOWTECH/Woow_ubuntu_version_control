@@ -469,21 +469,7 @@ def evaluate(folder, commit=None, stage=1):
         host = facts1.get('hostname') or ''
         c.ok('G3', 'Hostname', bool(re.fullmatch(r'woow-[a-z0-9]{6}', host)) and host != build.get('hostname'), 'device',
              f'{host} (build VM: {build.get("hostname")})')
-        dev_secrets = facts1.get('secret_files_sha256') or {}
-        same = sorted(k for k, v in dev_secrets.items() if (build.get('secret_files_sha256') or {}).get(k) == v)
-        if stage >= 2:
-            names = facts1.get('podman_secret_names') or []
-            hashes = facts1.get('podman_secret_sha256') or {}
-            same_values = sorted(n for n, h in hashes.items() if (build.get('podman_secret_sha256') or {}).get(n) == h)
-            good = bool(names) and len(hashes) == len(names) and not same_values and dev_secrets and not same
-            c.add('G5', 'Service secrets', 'partial' if good else 'fail', 'device',
-                  f'{len(names)} Podman secrets, same value as the build VM: {same_values or "none"} (value hashes); '
-                  f'{len(dev_secrets)} secret files, same as the build VM: {same or "none"}; '
-                  'device A versus device B needs a second device')
-        else:
-            c.add('G5', 'Service secrets', ('partial' if dev_secrets and not same else 'fail') if dev_secrets else 'fail',
-                  'device', f'{len(dev_secrets)} secret files, same as the build: {same or "none"}; Podman secrets '
-                  f"{facts1.get('podman_secret_names')} (stage 1 has no application secrets)")
+        g5_row(c, stage, facts1, build)
         # 'from the build': the sealed image holds none of these (D1 removed:agent-logins), so a folder on
         # the device was made there (the native Pi Agent writes ~/.codex/config.toml); no login file may exist
         present = facts1.get('agent_logins_present') or []
@@ -612,6 +598,57 @@ def evaluate(folder, commit=None, stage=1):
     c.ok('VM-IMAGE-UNCHANGED', 'The captured image is unchanged at the end', unchanged, 'device',
          f"sha256 after capture {harness.get('image_sha256_after_capture')}, at the end {harness.get('image_sha256_at_end')}")
     return c
+
+
+def env_comparison(device_env, build_env):
+    """(secret-like values equal on the device and the build VM, other equal values) as 'file: KEY' lists."""
+    copied, settings = [], []
+    for name, info in sorted((device_env or {}).items()):
+        built = ((build_env or {}).get(name) or {}).get('values') or {}
+        for key, entry in sorted((info.get('values') or {}).items()):
+            if (built.get(key) or {}).get('sha256') != entry['sha256']:
+                continue
+            secret = (entry.get('secret_name') or entry.get('random_looking')) and not entry.get('path_like')
+            (copied if secret else settings).append(f'{name}: {key}')
+    return copied, settings
+
+
+def g5_row(c, stage, facts1, build):
+    """G5: Podman secrets and the release installer's password files must not be the build VM's; in
+    the env files, every value that is not the package example's and looks like a secret must not be
+    the build VM's (hashes only). Whole env files are compared too and reported: an env file without
+    a secret value is the same on every device by design. Device A versus device B needs a second device."""
+    names = facts1.get('podman_secret_names') or []
+    hashes = facts1.get('podman_secret_sha256') or {}
+    same_values = sorted(n for n, h in hashes.items() if (build.get('podman_secret_sha256') or {}).get(n) == h)
+    files = facts1.get('secret_files_sha256') or {}
+    built_files = build.get('secret_files_sha256') or {}
+    same_files = sorted(k for k, v in files.items() if built_files.get(k) == v)
+    same_password_files = [k for k in same_files if not k.endswith('.env')]
+    env = facts1.get('env_values')
+    copied, settings = env_comparison(env, build.get('env_values')) if env is not None else (None, None)
+    problems = []
+    if stage >= 2 and (not names or len(hashes) != len(names)):
+        problems.append('Podman secrets missing or unreadable')
+    if same_values:
+        problems.append('Podman secret values of the build VM: ' + ', '.join(same_values))
+    if same_password_files:
+        problems.append('password files of the build VM: ' + ', '.join(same_password_files))
+    if env is None:
+        problems.append('no env value facts')
+    elif copied:
+        problems.append('secret-like env values of the build VM: ' + ', '.join(copied))
+    if not files:
+        problems.append('no secret files')
+    detail = (f'{len(names)} Podman secrets, same value as the build VM: {same_values or "none"} (value hashes); '
+              f'{len(files)} env and password files, whole file the same as the build VM: {len(same_files)} '
+              f'({", ".join(same_files) or "none"}); secret-like env values the same: '
+              f'{copied if copied is not None else "not collected"}; other env values the same as the build VM '
+              f'(settings the installer writes the same way on every device): {settings or "none"}; '
+              'device A versus device B needs a second device')
+    if problems:
+        detail = 'FAIL: ' + '; '.join(problems) + '; ' + detail
+    c.add('G5', 'Service secrets', 'fail' if problems else 'partial', 'device', detail)
 
 
 def container_healthy(container):
