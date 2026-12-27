@@ -531,12 +531,25 @@ def native():
         raise SystemExit('Native Pi artifact checksum mismatch.')
     Path(str(cached) + '.sha256').write_text(asset['sha256'] + '  ' + cached.name + '\n')
     env['PI_AGENT_PIWEB_ARTIFACT'] = str(cached)
+    # Pi Web's password file comes first: the release drop-in (release-auth.conf, kept in a golden image)
+    # names it as the unit's EnvironmentFile, and the pinned installer starts pi-web.service. On a flashed
+    # device seal.py removed the build's file, so pi-web failed to start three times and hit its start
+    # limit until this step wrote the file (VM end-to-end run, first-boot journal).
+    write_piweb_env()
     with (STATE / 'native-pi.log').open('a') as log:
         result = subprocess.run(['bash', str(repo / 'install.sh')], env=env, stdout=log, stderr=subprocess.STDOUT, umask=0o022)
         if result.returncode:
             raise SystemExit('Native Pi installer failed; see private native-pi.log')
         install_native_clis(log)
     run(['python3', ROOT / 'installer/patch-native-startup.py'])
+    dropin = Path.home() / '.config/systemd/user/pi-web.service.d'
+    dropin.mkdir(parents=True, exist_ok=True)
+    (dropin / 'release-auth.conf').write_text('[Service]\nEnvironmentFile=%h/.config/woow-release/piweb.env\n')
+    run(['systemctl', '--user', 'daemon-reload'])
+    run(['systemctl', '--user', 'restart', 'pi-web.service'])
+
+def write_piweb_env():
+    """Pi Web's password (kept across runs) in the EnvironmentFile of the release drop-in, private."""
     import secrets
     pwfile = STATE / 'piweb-password'
     if not pwfile.exists():
@@ -546,11 +559,7 @@ def native():
     envfile.parent.mkdir(parents=True, exist_ok=True)
     envfile.write_text('PI_WEB_PASSWORD=' + pwfile.read_text() + '\n')
     envfile.chmod(0o600)
-    dropin = Path.home() / '.config/systemd/user/pi-web.service.d'
-    dropin.mkdir(parents=True, exist_ok=True)
-    (dropin / 'release-auth.conf').write_text('[Service]\nEnvironmentFile=%h/.config/woow-release/piweb.env\n')
-    run(['systemctl', '--user', 'daemon-reload'])
-    run(['systemctl', '--user', 'restart', 'pi-web.service'])
+    return envfile
 
 def install_native_clis(log, pins=None, native_root=None):
     """Replace the native installer's Claude Code and Codex with the release's versions.
