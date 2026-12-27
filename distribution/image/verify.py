@@ -41,10 +41,14 @@ SSH_PACKAGE_FILES = ('usr/sbin/sshd', 'usr/lib/systemd/system/ssh.socket')
 # origin checks, so the build machine's values must never serve on a device.
 PIWEB_LAUNCHER = '~/.local/share/pi-agent/piweb/lib/node_modules/@agegr/pi-web/bin/pi-web.js'
 PIWEB_ROTATION_HELPER = 'rotate-preview-secrets.js'
+# The native Pi Agent's command wrappers (claude, codex, pi) in the service account's home.
+NATIVE_BIN = '.local/share/pi-agent/bin'
 # A call statement of the rotation function in the launcher's code, searched after comments are removed
 # and string contents emptied (js_code): Pi Web 0.25.0 has 'if (!preparePreviewSecrets(nextDir)) return;'.
 # A plain or awaited call statement also counts; a mention in a comment or a string, the import, a
-# function or method definition do not.
+# function or method definition do not. A heuristic, not a parser: the statement-start anchor is what
+# rejects a definition with its brace on the next line, an export and a method of another object, so a
+# launcher that calls the function some other way fails the check and needs a look by hand.
 PIWEB_ROTATION_CALL = re.compile(r'''
     (?:^|[;{}])[ \t]*                    # where a statement starts
     (?:if[ \t]*\([ \t]*![ \t]*)?         # optionally inside the launcher's guard: if (!
@@ -587,6 +591,28 @@ def http_status(url, timeout=15):
         return type(error).__name__
 
 
+def native_cli_versions(ctx, report):
+    """Claude Code and Codex on the device are the release's versions, which build.py records in image.json.
+
+    The pinned native installer brings its own older pins; woow-release.py native replaces them with the
+    release versions from committed npm lockfiles, at the build and again at first boot.
+    """
+    meta = lib.under(ctx.root, 'etc/woow-image/image.json')
+    pins = (lib.load_json(meta).get('native_clis') or {}) if meta.is_file() else {}
+    pins = {name: version for name, version in pins.items() if re.fullmatch(r'[a-z]+', str(name))}
+    if not pins:
+        report.add('native-cli-versions', 'warn', 'image.json records no native CLI versions')
+        return
+    found = {}
+    for name in sorted(pins):
+        run = ctx.as_user([str(ctx.home / NATIVE_BIN / name), '--version'])
+        match = re.search(r'\d+\.\d+\.\d+', run.stdout or '')
+        found[name] = match[0] if run.returncode == 0 and match else None
+    wrong = [f'{name} {found[name] or "not found"} (release {pins[name]})' for name in sorted(pins) if found[name] != pins[name]]
+    report.ok('native-cli-versions', not wrong, ', '.join(wrong) if wrong else
+              ', '.join(f'{name} {version}' for name, version in sorted(pins.items())))
+
+
 def dynamic_checks(ctx, http=http_status, port_open=None):
     report = Report('dynamic')
     seal = ctx.seal
@@ -639,6 +665,7 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
         report.ok('rustdesk-id-new', bool(rid) and lib.sha256_bytes(rid.encode()) not in build.get('rustdesk_id_sha256', []))
     handover = lib.under(ctx.root, lib.SYSTEM_STATE + '/handover/device-handover.json')
     report.ok('handover-private', handover.is_file() and (handover.stat().st_mode & 0o077) == 0, 'root-only handover record')
+    native_cli_versions(ctx, report)
 
     secrets = ctx.as_user(['podman', 'secret', 'ls', '--noheading', '--format', '{{.Name}}'])
     count = len((secrets.stdout or '').split())

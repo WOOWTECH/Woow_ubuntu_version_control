@@ -56,6 +56,24 @@ APPS = {
 MCP_REPO = 'Woow_podman__mcp_server'
 MCP_PRODUCTS = [('headscale', 18509), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504),
                 ('litellm', 18505), ('nextcloud', 18506), ('opendesign', 18507), ('k8s', 18508)]
+# Pi entrance in Cockpit: the pinned Cockpit installs exactly one, with pi-web-integration/deploy.py,
+# in mode cloudflare (public gateway unit) or vpn (the woow-pi-vpn-proxy container behind the device's
+# private HTTPS origin). Each device chooses its own in this file; without it no entrance is installed.
+# seal.py removes ~/.config/woow-release, so the file never travels in an image.
+PI_ENTRANCE = Path.home() / '.config/woow-release/pi-entrance.json'
+PI_ENTRANCE_KEYS = {'cloudflare': {'mode', 'cockpit_origin'},
+                    'vpn': {'mode', 'cockpit_origin', 'vpn_origin', 'tailnet_label'}}
+PI_MODE_STATE = Path('/etc/woowtech-cockpit/pi-web-mode.json')  # what deploy.py --apply installed
+PI_PUBLIC_UNIT = 'woowtech-piweb-gateway-public.service'
+PI_VPN_PROXY = 'woow-pi-vpn-proxy'
+PI_VPN_PROXY_SOURCE = Path('/usr/local/share/woowtech-cockpit/pi-web/woow-pi-vpn-proxy.container')
+# Retired upstream (Cockpit 2026.12.09.1): deploy.py refuses to apply while either is active.
+LEGACY_PI_UNITS = ('woowtech-piweb-gateway.service', 'woowtech-piweb-gateway-vpn.service')
+PWA_DIR = Path.home() / '.local/share/woowtech-cockpit-pwa'
+# Backport recorded in provenance.json (backports): the cleanup line of Woow_podman_emqx a0f1eac
+# (PR #18, in main since a28604d21cd9), byte for byte, on the unit of the locked 937ab4b. A reboot
+# can leave the broker's namespace joiners behind and every later start of the broker then exits 125.
+EMQX_CLEANUP = 'ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok'
 
 def run(args, **kw):
     kw.setdefault('umask', 0o022)  # Upstream templates must remain readable in unprivileged containers.
@@ -319,7 +337,7 @@ def patch_first_boot():
     broker = SOURCES / 'Woow_podman_emqx/quadlet/emqx.container'
     text = broker.read_text()
     text = text.replace('HealthCmd=emqx ctl status', 'HealthCmd=curl -fsS --max-time 8 -o /dev/null http://127.0.0.1:18093/status')
-    broker.write_text(text)
+    broker.write_text(backport_emqx_cleanup(text))
     # All application stacks share an N100. The Hermes gateway took >300s
     # during cold boot; provisioning must wait for it instead of failing once.
     provision = SOURCES / 'Woow_podman_hermes/systemd/hermes-provision.service'
@@ -335,6 +353,18 @@ def patch_first_boot():
     if condition not in text:
         text = text.replace('ExecStart=', condition + 'ExecStart=', 1)
         cron.write_text(text)
+
+def backport_emqx_cleanup(text):
+    """The EMQX unit with the upstream cleanup line added right after [Service], as a0f1eac places it.
+
+    Nothing else changes. A unit that already has the line (an EMQX commit from
+    a28604d21cd9 on) is returned unchanged, so the backport ends with the swap.
+    """
+    if EMQX_CLEANUP in text.splitlines():
+        return text
+    if text.count('\n[Service]\n') != 1:
+        raise SystemExit('EMQX unit has no single [Service] section; the recorded backport was not applied.')
+    return text.replace('\n[Service]\n', '\n[Service]\n' + EMQX_CLEANUP + '\n', 1)
 
 def set_config(app, overrides):
     repo = APPS[app][0]
@@ -544,19 +574,113 @@ def mcp():
         if proc.returncode:
             raise SystemExit(product + ' MCP install failed; inspect its private log.')
 
+def pi_entrance(path=None):
+    """This device's Pi entrance for Cockpit's deploy.py, or None when it has none.
+
+    {"mode": "cloudflare", "cockpit_origin": "https://console.example.com"}, or
+    {"mode": "vpn", "cockpit_origin": ..., "vpn_origin": "https://device.example.ts.net",
+    "tailnet_label": optional}. deploy.py checks both origins again before it writes anything.
+    """
+    path = PI_ENTRANCE if path is None else Path(path)
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        data = None if path.is_symlink() else json.loads(path.read_text())
+    except ValueError:
+        data = None
+    keys = PI_ENTRANCE_KEYS.get(data.get('mode')) if isinstance(data, dict) else None
+    origins = [data.get(k) for k in ('cockpit_origin', 'vpn_origin') if k in data] if keys else []
+    if (keys is None or not set(data) <= keys or 'cockpit_origin' not in data
+            or (data['mode'] == 'vpn' and 'vpn_origin' not in data)
+            or not all(isinstance(o, str) and re.fullmatch(r'https://[a-z0-9.-]+', o) for o in origins)
+            or not isinstance(data.get('tailnet_label', ''), str)):
+        raise SystemExit(f'{path.name} is not a valid Pi entrance: mode cloudflare (cockpit_origin) or vpn '
+                         '(cockpit_origin, vpn_origin, optional tailnet_label), HTTPS origins only. Nothing was changed.')
+    return data
+
+def deploy_args(entrance):
+    """deploy.py arguments for this device's entrance (without --apply or --output)."""
+    args = ['--mode', entrance['mode'], '--cockpit-origin', entrance['cockpit_origin']]
+    if entrance['mode'] == 'vpn':
+        args += ['--vpn-origin', entrance['vpn_origin']]
+        if entrance.get('tailnet_label'):
+            args += ['--tailnet-label', entrance['tailnet_label']]
+    return args
+
+def deployed_pi_mode(state=None):
+    """The mode deploy.py installed on this device, or None when it never installed one."""
+    state = PI_MODE_STATE if state is None else Path(state)
+    if not state.is_file():
+        return None
+    try:
+        mode = json.loads(state.read_text()).get('mode')
+    except (ValueError, AttributeError):
+        mode = None
+    if state.is_symlink() or mode not in PI_ENTRANCE_KEYS:
+        raise SystemExit(f'{state} is not a Pi entrance state that deploy.py writes; nothing was changed.')
+    return mode
+
+def pwa_mode(entrance, deployed, receipt=None):
+    """The PWA must be installed in the Pi mode of the device; vpn (no Pi upstream) when it has none yet."""
+    if entrance and deployed and entrance['mode'] != deployed:
+        raise SystemExit(f'This device has the Pi entrance in {deployed} mode and pi-entrance.json asks for '
+                         f'{entrance["mode"]}. Retire the old entrance first (Cockpit pi-web-integration README, '
+                         'mode migration). Nothing was changed.')
+    if deployed and not entrance:
+        raise SystemExit(f'This device has a {deployed} Pi entrance but no {PI_ENTRANCE.name}; write it again with '
+                         'the same mode and origins, then rerun. Nothing was changed.')
+    receipt = PWA_DIR / 'pi-web-mode.json' if receipt is None else Path(receipt)
+    installed = json.loads(receipt.read_text()).get('mode') if receipt.is_file() else None
+    return (entrance or {}).get('mode') or installed or 'vpn'
+
+def public_node_problem(node=Path('/usr/bin/node')):
+    """deploy.py runs the public gateway with /usr/bin/node and refuses anything older than Node.js 20."""
+    try:
+        found = subprocess.run([str(node), '--version'], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        found = ''
+    major = re.fullmatch(r'v(\d+)\.\d+\.\d+', found)
+    if major and int(major[1]) >= 20:
+        return None
+    return (f'The cloudflare Pi entrance runs its gateway with {node}, which must be Node.js 20 or later (found '
+            f'{found or "none"}; Ubuntu 24.04 ships 18). Install a newer nodejs package first. Nothing was changed.')
+
+def install_pi_vpn_proxy(source=None):
+    """deploy.py's VPN proxy Quadlet, run on the image the lock already has for the PWA (by ID, no pull)."""
+    source = PI_VPN_PROXY_SOURCE if source is None else Path(source)
+    text = source.read_text()
+    pwa = LOCK['containers']['woow-cockpit-pwa']
+    images = re.findall(r'^Image=(.+)$', text, re.M)
+    if (re.findall(r'^ContainerName=(.+)$', text, re.M) != [PI_VPN_PROXY] or len(images) != 1
+            or images[0] not in LOCK['images'][pwa['image_id']]['tags']):
+        raise SystemExit('The Pi VPN proxy is not the reviewed container on the locked PWA image; not installed.')
+    text = re.sub(r'^Pull=.*\n?', '', text, flags=re.M)
+    text = re.sub(r'^Image=.*$', 'Image=' + pwa['image'] + '\nPull=never', text, flags=re.M)
+    QDIR.mkdir(parents=True, exist_ok=True)
+    (QDIR / (PI_VPN_PROXY + '.container')).write_text(text)
+    run(['systemctl', '--user', 'daemon-reload'])
+    # On a golden-image device the unit waits for its account marker (first-boot-plan.json, piweb-vpn).
+    run(['systemctl', '--user', 'start', PI_VPN_PROXY + '.service'])
+
 def cockpit(address, selection=None, presentation_only=False):
     branded = selection is not None and selection['mode'] in ('production', 'development')
     repo = brands.prepare_source(STATE, selection) if branded else SOURCES / 'Woow_cockpit'
-    brand_args = ['--brand', selection['brand']] if branded else []
+    brand = selection['brand'] if branded else 'woowtech'
+    brand_args = ['--brand', brand] if branded else []
     env = os.environ.copy()
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    env['BRAND'] = selection['brand'] if branded else 'woowtech'
+    env['BRAND'] = brand
+    # Decided before anything changes: the PWA and the Pi entrance must agree on one mode.
+    entrance = pi_entrance()
+    mode = pwa_mode(entrance, deployed_pi_mode())
+    if entrance and entrance['mode'] == 'cloudflare' and public_node_problem():
+        raise SystemExit(public_node_problem())
     if branded:
         # Probe the agreed interface before touching the installed management UI.
         help_text = output(['python3', '-B', repo / 'scripts/manage.py', 'install', '--help'])
         if '--brand' not in help_text:
             raise ValueError('Pinned Cockpit source does not implement install --brand')
-        # The separate brand source must retain the same PWA image as rc1.
+        # The separate brand source must retain the same PWA image as the lock.
         pwa_unit = repo / 'pwa-gateway/woow-cockpit-pwa.container'
         text = pwa_unit.read_text()
         if re.findall(r'^ContainerName=(.+)$', text, re.M) != ['woow-cockpit-pwa'] or len(re.findall(r'^Image=', text, re.M)) != 1:
@@ -566,9 +690,6 @@ def cockpit(address, selection=None, presentation_only=False):
         pwa_unit.write_text(text)
     run(['python3', ROOT / 'installer/patch-cockpit-held-packages.py', repo])
     run(['python3', ROOT / 'installer/patch-cockpit-backup-navigation.py', repo])
-    # Source overlays are applied only to the distribution-owned staging clone.
-    service = repo / 'pi-web-integration/woowtech-piweb-gateway.service'
-    service.write_text(service.read_text().replace('ExecStart=/usr/bin/node ', 'ExecStart=/usr/local/lib/woow-node/node '))
     if branded:
         save_json(STATE / 'brand.json', brands.receipt_for(selection, repo, 'installing'))
     owners = [] if presentation_only else ['--service-owner', output(['id', '-un'])]
@@ -580,62 +701,101 @@ def cockpit(address, selection=None, presentation_only=False):
         run(['sudo', 'tee', '/etc/cockpit/cockpit.conf'], input=conf.encode(), stdout=subprocess.DEVNULL)
         run(['sudo', 'systemctl', 'enable', '--now', 'cockpit.socket'])
     run(['sudo', 'env', 'PYTHONDONTWRITEBYTECODE=1', 'python3', repo / 'scripts/manage.py', 'verify'], env=env)
-    run(['bash', repo / 'pwa-gateway/install.sh'], env=env)
-    if presentation_only:
-        # app.js, manifest.json and gateway units hold the device's LAN/VPN/public
-        # origins. Refresh only presentation code; never regenerate network config.
-        for source, target, mode in (
-            ('gateway.mjs', '/usr/local/libexec/woowtech-piweb-gateway.mjs', '0755'),
-            ('package/index.html', '/usr/local/share/cockpit/woowpiweb/index.html', '0644'),
-            ('package/style.css', '/usr/local/share/cockpit/woowpiweb/style.css', '0644'),
-        ):
-            run(['sudo', 'install', '-o', 'root', '-g', 'root', '-m', mode,
-                 repo / 'pi-web-integration' / source, target])
-        for unit in ('woowtech-piweb-gateway.service', 'woowtech-piweb-gateway-vpn.service',
-                     'woowtech-piweb-gateway-public.service'):
-            active = run(['sudo', 'systemctl', 'is-active', '--quiet', unit],
-                         check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if active.returncode == 0:
-                run(['sudo', 'systemctl', 'try-restart', unit])
+    run(['bash', repo / 'pwa-gateway/install.sh', '--pi-web-mode', mode], env=env)
+    if entrance:
+        # deploy.py renders every file from the pinned templates, the brand and this device's origins
+        # (also on a brand change), and refuses before writing while another mode or a legacy unit is active.
+        run(['sudo', 'env', 'PYTHONDONTWRITEBYTECODE=1', 'BRAND=' + brand, 'bash', repo / 'pi-web-integration/install.sh',
+             *deploy_args(entrance), '--pwa-config', PWA_DIR / 'nginx.conf', '--apply'], env=env)
+        if entrance['mode'] == 'vpn':
+            install_pi_vpn_proxy()
     else:
-        # Keep the gateway's Node runtime root-owned; do not execute a user's binary as a system service.
-        node = Path.home() / '.local/share/pi-agent/node/bin/node'
-        run(['sudo', 'install', '-d', '-m', '755', '/usr/local/lib/woow-node'])
-        run(['sudo', 'install', '-m', '755', node, '/usr/local/lib/woow-node/node'])
-        sudo_env = ['env', 'BRAND=' + selection['brand']] if branded else []
-        run(['sudo', *sudo_env, 'bash', repo / 'pi-web-integration/install.sh', address, '19094'], env=env)
+        print(f'No Pi entrance configured for this device ({PI_ENTRANCE.name}); Cockpit shows no Pi page until one '
+              'is set up (cloudflare or vpn).', flush=True)
     if branded:
         verify_presentation(repo, selection)
         save_json(STATE / 'brand.json', brands.receipt_for(selection, repo, 'applied'))
 
 
-def verify_presentation(repo, selection, system_root=Path('/'), home=None):
-    """Check the installed brand and separately installed PWA/Pi artifacts."""
+def verify_presentation(repo, selection, system_root=Path('/'), home=None, entrance=None, deployed=None):
+    """Check the installed brand, the PWA and the Pi entrance against what the pinned sources render."""
     home = Path.home() if home is None else home
+    entrance = pi_entrance() if entrance is None else entrance
+    deployed = deployed_pi_mode(system_root / str(PI_MODE_STATE).lstrip('/')) if deployed is None else deployed
     marker = system_root / 'etc/cockpit/branding/brand.json'
     if marker.is_symlink() or json.loads(marker.read_text()).get('id') != selection['brand']:
         raise ValueError('Installed Cockpit brand profile mismatch')
-    copies = {
-        'usr/local/libexec/woowtech-piweb-gateway.mjs': 'pi-web-integration/gateway.mjs',
-        'usr/local/share/cockpit/woowpiweb/index.html': 'pi-web-integration/package/index.html',
-        'usr/local/share/cockpit/woowpiweb/style.css': 'pi-web-integration/package/style.css',
-    }
-    for installed, source in copies.items():
-        path = system_root / installed
-        if path.is_symlink() or digest(path) != digest(repo / source):
-            raise ValueError('Installed Pi Web gateway presentation drift')
     if digest(QDIR / 'woow-cockpit-pwa.container') != digest(repo / 'pwa-gateway/woow-cockpit-pwa.container'):
         raise ValueError('Cockpit PWA Quadlet differs from its locked source')
+    pwa = home / '.local/share/woowtech-cockpit-pwa'
+    receipt = json.loads((pwa / 'pi-web-mode.json').read_text()) if (pwa / 'pi-web-mode.json').is_file() else {}
+    mode = receipt.get('mode')
+    if mode not in ('cloudflare', 'vpn') or (deployed and mode != deployed) or (entrance and mode != entrance['mode']):
+        raise ValueError('Installed Cockpit PWA has no receipt for the Pi mode of this device')
     with tempfile.TemporaryDirectory(prefix='brand-check-', dir=STATE) as temp:
-        expected = Path(temp)
-        proc = subprocess.run(['python3', '-B', str(repo / 'pwa-gateway/render.py'),
-                               '--brand', selection['brand'], '--output', str(expected)], capture_output=True)
+        expected = Path(temp) / 'pwa'
+        proc = subprocess.run(['python3', '-B', str(repo / 'pwa-gateway/render.py'), '--brand', selection['brand'],
+                               '--pi-web-mode', mode, '--output', str(expected)], capture_output=True)
         if proc.returncode:
             raise ValueError('Pinned Cockpit PWA renderer failed verification')
         for relative in ('nginx.conf', 'assets/manifest.webmanifest', 'assets/icon-192.png', 'assets/icon-512.png'):
-            installed = home / '.local/share/woowtech-cockpit-pwa' / relative
+            installed = pwa / relative
             if installed.is_symlink() or digest(installed) != digest(expected / relative):
                 raise ValueError('Installed Cockpit PWA presentation drift: ' + relative)
+        if not entrance and not deployed:
+            return
+        if not entrance or deployed != entrance['mode']:
+            raise ValueError('The Pi entrance of this device is configured but not deployed in that mode')
+        rendered = Path(temp) / 'pi'
+        proc = subprocess.run(['python3', '-B', str(repo / 'pi-web-integration/deploy.py'), *deploy_args(entrance),
+                               '--output', str(rendered)], capture_output=True,
+                              env={**os.environ, 'BRAND': selection['brand'], 'PYTHONDONTWRITEBYTECODE': '1'})
+        files = sorted(p for p in rendered.rglob('*') if p.is_file()) if proc.returncode == 0 else []
+        if not files:
+            raise ValueError('Pinned Cockpit Pi entrance renderer failed verification')
+        for path in files:
+            installed = system_root / path.relative_to(rendered)
+            if installed.is_symlink() or not installed.is_file() or digest(installed) != digest(path):
+                raise ValueError('Installed Pi entrance differs from the pinned Cockpit: /' + str(path.relative_to(rendered)))
+
+
+def native_expectations(pins, pins_override=None, lock=None):
+    """Expected native versions: the installer's pins (lib/pins.sh), except the CLIs this release overrides."""
+    pins_override = NATIVE_CLIS if pins_override is None else pins_override
+    lock = LOCK if lock is None else lock
+    expected = {'pi': lock['native_pi_version']}
+    for name, pin in (('node', 'NODE'), ('claude', 'CLAUDE'), ('codex', 'CODEX')):
+        if name in pins_override:
+            expected[name] = pins_override[name]['version']
+        else:
+            expected[name] = re.search('^PIN_' + pin + r'_VERSION=([0-9.]+)', pins, re.M)[1]
+    return expected
+
+
+def unit_active(unit, user=False):
+    query = subprocess.run(['systemctl', *(['--user'] if user else []), 'is-active', unit], capture_output=True, text=True)
+    return query.returncode == 0 and query.stdout.strip() == 'active'
+
+
+def pi_entrance_status():
+    """The Pi entrance this device chose and runs; a device without one passes with nothing to check."""
+    try:
+        entrance = pi_entrance()
+        deployed = deployed_pi_mode()
+    except (SystemExit, ValueError, OSError) as error:
+        return {'passed': False, 'error': str(error)}
+    status = {'configured': entrance['mode'] if entrance else None, 'deployed': deployed,
+              'legacy_units_active': [unit for unit in LEGACY_PI_UNITS if unit_active(unit)]}
+    if entrance is None and deployed is None:
+        status['passed'] = not status['legacy_units_active']
+        status['detail'] = 'no Pi entrance configured for this device'
+        return status
+    unit, user = (PI_PUBLIC_UNIT, False) if deployed == 'cloudflare' else (PI_VPN_PROXY + '.service', True)
+    status['unit'] = unit
+    status['active'] = deployed is not None and unit_active(unit, user)
+    status['passed'] = (entrance is not None and deployed == entrance['mode'] and status['active']
+                        and not status['legacy_units_active'])
+    return status
 
 
 def verify_brand(selection=None):
@@ -674,12 +834,9 @@ def verify(selection=None, allow_development=False):
         result['sources'][checkout.name] = {'commit_matches': actual.returncode == 0 and actual.stdout.strip() == expected, 'local_overlays': overlays.stdout.splitlines()}
     result['native_versions'] = {}
     native_root = Path.home() / '.local/share/pi-agent'
-    pins = (SOURCES / 'Woow_native_os_pi_agent/lib/pins.sh').read_text()
-    for name, pin, executable in [('node', 'NODE', native_root / 'node/bin/node'), ('claude', 'CLAUDE', native_root / 'bin/claude'), ('codex', 'CODEX', native_root / 'bin/codex'), ('pi', None, native_root / 'bin/pi')]:
-        if name in NATIVE_CLIS:
-            expected = NATIVE_CLIS[name]['version']  # the release overrides the installer's pin
-        else:
-            expected = re.search('^PIN_' + pin + r'_VERSION=([0-9.]+)', pins, re.M)[1] if pin else LOCK['native_pi_version']
+    expectations = native_expectations((SOURCES / 'Woow_native_os_pi_agent/lib/pins.sh').read_text())
+    for name, executable in [('node', native_root / 'node/bin/node'), ('claude', native_root / 'bin/claude'), ('codex', native_root / 'bin/codex'), ('pi', native_root / 'bin/pi')]:
+        expected = expectations[name]
         try:
             query = subprocess.run([executable, '--version'], capture_output=True, text=True, timeout=30)
             match = re.search(r'\d+\.\d+\.\d+', query.stdout)
@@ -703,9 +860,9 @@ def verify(selection=None, allow_development=False):
     stop_budget = subprocess.run(['systemctl', 'show', f'user@{os.getuid()}.service', '-p', 'TimeoutStopUSec', '--value'], capture_output=True, text=True)
     result['maintenance']['user_manager_stop_budget_matches'] = stop_budget.returncode == 0 and stop_budget.stdout.strip() in ('3min', '180s')
     result['native_units'] = {}
-    for unit, user in [('pi-web.service', True), ('woow-native-connection.service', True), ('hermes-provision.service', True), ('cockpit.socket', False), ('woowtech-piweb-gateway.service', False)]:
-        query = subprocess.run(['systemctl', *(['--user'] if user else []), 'is-active', unit], capture_output=True, text=True)
-        result['native_units'][unit] = query.returncode == 0 and query.stdout.strip() == 'active'
+    for unit, user in [('pi-web.service', True), ('woow-native-connection.service', True), ('hermes-provision.service', True), ('cockpit.socket', False)]:
+        result['native_units'][unit] = unit_active(unit, user)
+    result['pi_entrance'] = pi_entrance_status()
     # A single read avoids one Podman startup/lock cycle per container under cold-boot load.
     # Podman may still return records for existing names when another is absent.
     proc = subprocess.run(['podman', 'inspect', *LOCK['containers']], capture_output=True, text=True)
@@ -730,6 +887,7 @@ def verify(selection=None, allow_development=False):
     result['passed'] = result['passed'] and all(s['commit_matches'] for s in result['sources'].values()) and all(v['matches'] for v in result['native_versions'].values())
     result['passed'] = result['passed'] and all(result['maintenance'].values())
     result['passed'] = result['passed'] and result['native_startup_overlay_matches']
+    result['passed'] = result['passed'] and result['pi_entrance']['passed']
     result['branding'] = verify_brand(selection)
     result['runtime_passed'] = result['passed'] and result['branding']['passed']
     result['release_eligible'] = result['branding']['release_eligible']

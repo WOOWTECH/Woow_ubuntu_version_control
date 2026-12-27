@@ -1,8 +1,8 @@
 # 雙品牌 Cockpit 材料鎖
 
-新版 main 採用 **base_rc1 + common brand layer**。woowtech／apporo 共用同一個整機引擎、硬體方案、47 個容器、映像內容鎖、服務 ID、資料路徑及 Secret 名稱，兩份品牌 profile 必須預設同一個新 Cockpit 材料鎖／commit／tree。woowtech 仍是首次安裝預設品牌；兩品牌使用相同 UI engine 與功能提交。此目錄不取代或修改歷史 rc1 的 lock/materials/tag；精確重現舊版請在獨立 checkout 使用 `v2026.11.15-rc1` 及該版文件。
+新版 main 採用 **base_rc1 + common brand layer**。woowtech／apporo 共用同一個整機引擎、硬體方案、同一份版本鎖的全部容器、映像內容鎖、服務 ID、資料路徑及 Secret 名稱，兩份品牌 profile 必須預設同一個新 Cockpit 材料鎖／commit／tree。woowtech 仍是首次安裝預設品牌；兩品牌使用相同 UI engine 與功能提交。此目錄不取代或修改歷史 rc1 的 lock/materials/tag；精確重現舊版請在獨立 checkout 使用 `v2026.11.15-rc1` 及該版文件。
 
-兩份 profile 已共同預設 [2026.11.17-dual-brand.json](2026.11.17-dual-brand.json)。Cockpit 功能來源為 `13e95399bbce924cf9e1ed96a92b39a31db51fae`，包含 [PR16 排程備份](https://github.com/WOOWTECH/Woow_cockpit/pull/16)、[PR17 雙品牌](https://github.com/WOOWTECH/Woow_cockpit/pull/17) 與 [PR19 並行入口](https://github.com/WOOWTECH/Woow_cockpit/pull/19)，兩品牌使用同一 renderer、素材介面、備份引擎、PWA 與 Pi gateway。預設 WOOW 與 Apporo 的 plan 都選擇 production 來源。
+兩份 profile 已共同預設 [2026.12.27-rc1-dual-brand.json](2026.12.27-rc1-dual-brand.json)（版本 `2026.12.27-rc1`），Cockpit 來源為 release commit `457111554ef10b6ded26b2e901394637082fb87f`（2026.12.12.2，以同一 tree 合併到 main 的 `6cb2ca08b58e2d4d27f44c7518c0da51796421b4`）。之前的 [2026.11.17-dual-brand.json](2026.11.17-dual-brand.json) 只配 `2026.11.15-rc1` 的 plan，其 Cockpit 來源為 `13e95399bbce924cf9e1ed96a92b39a31db51fae`，包含 [PR16 排程備份](https://github.com/WOOWTECH/Woow_cockpit/pull/16)、[PR17 雙品牌](https://github.com/WOOWTECH/Woow_cockpit/pull/17) 與 [PR19 並行入口](https://github.com/WOOWTECH/Woow_cockpit/pull/19)，兩品牌使用同一 renderer、素材介面、備份引擎、PWA 與 Pi gateway。預設 WOOW 與 Apporo 的 plan 都選擇 production 來源。
 
 可選的[Apporo 並行入口](../docs/parallel-brand-ingress.md)使用獨立 wrapper 與 staging，不更新主要 `brand.json`。共同後端、實機 UI／Pi／排程頁及入口回退已有驗收結果；[新外網入口待完成項目](../docs/parallel-brand-ingress.md#驗證範圍與待完成項目)另列。本材料鎖已固定合併至 main 的 PR19 來源，包含並行入口 installer。
 
@@ -25,9 +25,9 @@ python3 distribution/installer/woow-release.py brand --brand apporo \
   --development --cockpit-source /path/to/clean-cockpit-checkout
 ```
 
-`brand` 會安裝 Cockpit 呈現與 PWA，Pi 僅更新 gateway.mjs、index.html、style.css，保留 app.js、manifest、所有 gateway units 與網路設定；僅重啟原本 active 的 LAN／VPN／public Pi gateway，然後執行原有完整 runtime `verify`。它不重跑應用安裝、帳號 bootstrap、Secret 生成，也不重設現有 `cockpit.conf` 或 service owners。它不是任意既有主機的升級工具。`--development` 只適用 `plan` 與 `brand`，不能搭配完整 `apply` 或繞過正式 `verify`。
+`brand` 會安裝 Cockpit 呈現與 PWA；設備有 Pi 入口（`~/.config/woow-release/pi-entrance.json`）時，以固定的 `pi-web-integration/deploy.py` 用同一模式（cloudflare 或 vpn）重新產生 Pi 入口，沒有入口的設備不安裝。舊的 LAN／VPN 閘道已由上游退役，不再更新或重啟。然後執行原有完整 runtime `verify`。它不重跑應用安裝、帳號 bootstrap、Secret 生成，也不重設現有 `cockpit.conf` 或 service owners。它不是任意既有主機的升級工具。`--development` 只適用 `plan` 與 `brand`，不能搭配完整 `apply` 或繞過正式 `verify`。
 
-來源複製到 `~/.local/state/woow-release/2026.11.15-rc1/branding/<mode>/<commit>/`，不修改提供來源的 checkout，也不覆寫歷史 `sources/Woow_cockpit`。省略 `--brand` 時使用已有 receipt 的品牌，否則是 woowtech。已有開發 receipt 時，重新套用須再次明確提供開發來源或正式材料鎖。
+來源複製到 `~/.local/state/woow-release/<版本>/branding/<mode>/<commit>/`，不修改提供來源的 checkout，也不覆寫歷史 `sources/Woow_cockpit`。省略 `--brand` 時使用已有 receipt 的品牌，否則是 woowtech。已有開發 receipt 時，重新套用須再次明確提供開發來源或正式材料鎖。
 
 ## 正式 pin
 
@@ -54,14 +54,14 @@ python3 distribution/installer/woow-release.py brand --brand apporo \
 PR19 已合併至上述 main commit／tree，最終 CI 通過 1088 項 Python 測試（含 32 項部署測試）、13 項 Pi 測試、每品牌 79 項備份 UI 情境與兩品牌 PWA fixtures。實機 UI、Pi／SSE、主題及入口安裝／回退已完成驗收；範圍與外網限制見 [Cockpit 驗收紀錄](https://github.com/WOOWTECH/Woow_cockpit/blob/13e95399bbce924cf9e1ed96a92b39a31db51fae/docs/parallel-ingress-validation-20261117.md) 與[並行入口說明](../docs/parallel-brand-ingress.md#驗證範圍與待完成項目)。
 
 ```bash
-sha256sum distribution/releases/2026.11.15-rc1/lock.json
+sha256sum distribution/releases/2026.12.27-rc1/lock.json
 git -C /path/to/cockpit rev-parse HEAD 'HEAD^{tree}'
 
 # 兩品牌 profile 已設定共同預設；亦可明確指定同一份鎖。
 python3 distribution/installer/woow-release.py plan --brand apporo \
-  --brand-lock distribution/brand-materials/2026.11.17-dual-brand.json
+  --brand-lock distribution/brand-materials/2026.12.27-rc1-dual-brand.json
 python3 distribution/installer/woow-release.py apply --brand apporo \
-  --brand-lock distribution/brand-materials/2026.11.17-dual-brand.json \
+  --brand-lock distribution/brand-materials/2026.12.27-rc1-dual-brand.json \
   --materials /path/to/authorized-materials/images --address <LAN-IPv4>
 ```
 
@@ -73,7 +73,7 @@ python3 distribution/installer/woow-release.py apply --brand apporo \
 
 installer 不覆寫既有 `schedule.json`、`retention.json`、排程 state、archives 或 keys；沒有 schedule 設定時預設關閉排程備份。既有啟用排程會由 timer 繼續檢查並依設定執行。timer 狀態已用固定來源函式與記憶體 runner 重現，未操作主機服務。這次不新增備份引擎 overlay，也不更改兩品牌的排程行為。
 
-四項既有 overlays 仍相容：held-package 判斷與備份 tools/order 41 已在上游，兩個補丁會直接返回；Pi 的 `/usr/bin/node` 路徑仍可替換成 distribution 的 root-owned Node；PWA 的唯一 Image 與固定 ContainerName 仍可鎖定原 rc1 image ID／`Pull=never`。既有資料路徑、服務 ID、Secrets 和容器映像鎖未因品牌改名。
+既有 overlays 仍相容：held-package 判斷與備份 tools/order 41 已在上游，兩個補丁會直接返回；PWA 的唯一 Image 與固定 ContainerName 仍可鎖定版本鎖的 image ID／`Pull=never`。Pi 入口改由固定的 deploy.py 安裝，不再改寫 gateway unit 或替換 Node 路徑；cloudflare 模式需要設備的 `/usr/bin/node` 為 20 以上。既有資料路徑、服務 ID、Secrets 和容器映像鎖未因品牌改名。
 
 ## 品牌切回與回退範圍
 
@@ -81,20 +81,20 @@ installer 不覆寫既有 `schedule.json`、`retention.json`、排程 state、ar
 
 ```bash
 python3 distribution/installer/woow-release.py brand --brand woowtech \
-  --brand-lock distribution/brand-materials/2026.11.17-dual-brand.json
+  --brand-lock distribution/brand-materials/2026.12.27-rc1-dual-brand.json
 ```
 
-這會同步 Cockpit、PWA 與 Pi 呈現並重新驗證，保留應用資料與網路設定，timer 依上述 installer 語義處理。Cockpit `scripts/manage.py rollback` 還原其 journal 管理的檔案（包含 brand.json）及該交易涵蓋的 timer 狀態；它不會回復 PWA 產物或重啟已載入舊配色的 Pi gateway。單獨使用該低階回退後，仍須依回復品牌 refresh PWA，並重啟既有 active gateways；完整品牌切回請使用上述 distribution 動作。
+這會同步 Cockpit、PWA 與 Pi 呈現並重新驗證，保留應用資料與網路設定，timer 依上述 installer 語義處理。Cockpit `scripts/manage.py rollback` 還原其 journal 管理的檔案（包含 brand.json）及該交易涵蓋的 timer 狀態；它不會回復 PWA 產物或 Pi 入口的檔案。單獨使用該低階回退後，仍須依回復品牌 refresh PWA，並用 deploy.py 重新產生 Pi 入口；完整品牌切回請使用上述 distribution 動作。
 
 ## Receipt 與驗證
 
-`brand.json` 位於原有 release state，記錄品牌、development/production、base lock SHA、材料鎖 SHA、來源 commit/tree、已審查 source overlays 與 installing/applied 狀態；不記錄任何帳密。來源 overlays 限既有兩項 Cockpit 相容補丁、Pi 的 root-owned Node 路徑，以及 PWA Quadlet 的**同一個 rc1 image ID／Pull=never**。來源漂移會拒絕續跑或驗證，不自動刪除 stage 掩蓋異常。
+`brand.json` 位於原有 release state，記錄品牌、development/production、base lock SHA、材料鎖 SHA、來源 commit/tree、已審查 source overlays 與 installing/applied 狀態；不記錄任何帳密。來源 overlays 限既有兩項 Cockpit 相容補丁，以及 PWA Quadlet 的**版本鎖 image ID／Pull=never**。來源漂移會拒絕續跑或驗證，不自動刪除 stage 掩蓋異常。
 
 `verify` 保留原先容器 image IDs、健康、原生 CLI、套件、服務與 HTTP 檢查，另外檢查：
 
 - receipt 與材料鎖／來源 commit/tree／來源 overlays 一致。
 - Cockpit 的 managed-file journal 通過，安裝的 `brand.json` ID 正確。
-- 安裝的 Pi gateway 程式／靜態頁面與受鎖定來源相符。
+- 設備有 Pi 入口時，deploy.py 以同一設定產生的每個檔案都與已安裝檔案一致，模式與 Cockpit 記錄的相同，入口服務（public 閘道或 `woow-pi-vpn-proxy`）正在執行；沒有入口時只確認舊 LAN／VPN 閘道沒有執行。
 - PWA Quadlet 與固定映像相符；用同一個固定 renderer 產生的 manifest、圖示、nginx 設定與已安裝檔案逐項一致。
 
 開發模式報告保留 `runtime_passed`，但 `release_eligible: false`、`passed: false`。開發 `brand` 動作僅在 runtime 檢查通過時退出 0；一般 `verify` 仍退出非零，避免把開發檢查當成正式交付。正式模式的任一原有 runtime 或新增品牌檢查失敗都不能通過。

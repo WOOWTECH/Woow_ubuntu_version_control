@@ -9,6 +9,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Disk tools for the golden-image capture round trip (tests skip without them)
@@ -40,6 +41,7 @@ jobs:
           fi
   brand-plan:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     strategy:
       matrix:
         brand: [woowtech, apporo]
@@ -47,3 +49,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Render brand plan without deploying services
         run: python3 distribution/installer/woow-release.py plan --brand '${{ matrix.brand }}'
+      - name: Plan every committed release lock for this brand
+        # Each lock with the brand material lock bound to it; the plan changes nothing on the runner.
+        run: |
+          python3 - '${{ matrix.brand }}' <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          brand, dist = sys.argv[1], Path('distribution')
+          materials = {json.loads(p.read_text())['base_release']: p for p in sorted((dist / 'brand-materials').glob('*.json'))}
+          releases = sorted(p.parent.name for p in (dist / 'releases').glob('*/lock.json'))
+          assert len(releases) > 1, releases
+          for release in releases:
+              command = ['python3', str(dist / 'installer/woow-release.py'), 'plan', '--release', release, '--brand', brand]
+              if release in materials:
+                  command += ['--brand-lock', str(materials[release])]
+              plan = json.loads(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
+              lock = json.loads((dist / 'releases' / release / 'lock.json').read_text())
+              assert plan['release'] == release, plan['release']
+              assert plan['containers'] == len(lock['containers']), (release, plan['containers'])
+              assert plan['branding']['ready'], (release, plan['branding'].get('reason'))
+              print(release, brand, plan['containers'], 'containers,', plan['branding'].get('material_lock'))
+          PY

@@ -15,7 +15,9 @@
       "first boot may use the network (LAN address, the production Cockpit brand from GitHub, downloads when a cache is incomplete)",
       "native CLIs in the image keep Claude Code 2.1.346 and Codex 0.177.4; the build overrides the v0.2.27 installer pins 2.1.296 and 0.162.1",
       "host-local hand edits are never re-applied by the build: each one becomes a GitHub change or is dropped (status in each host_local_changes entry)",
-      "the company commit identity on golden-image tools commit 0fb5f17 (PR #11) is accepted as is; no history rewrite"
+      "the company commit identity on golden-image tools commit 0fb5f17 (PR #11) is accepted as is; no history rewrite",
+      "EMQX in the first image stays at 937ab4b15fb7 plus the exact upstream PR #18 cleanup line (a0f1eac), which the build applies as a recorded backport (backports) until the reference machine is updated and the lock is refreshed",
+      "the Pi entrance on delivered devices uses the pinned Cockpit deploy.py modes (cloudflare or vpn), chosen per device; the legacy LAN and VPN gateway units are not installed"
     ],
     "open": [
       "default Cockpit brand: woowtech or apporo (both stay supported; the build takes --brand)",
@@ -69,14 +71,15 @@
           "what": "apps page: app-settings.js and apps.css",
           "commit": "29befbc9117357f179affaa36475e9b4204d6f07",
           "detail": "Copied in on 2026-12-18 from main after PR #46 (Bot concurrency setting); byte-identical to that commit. Not part of a Cockpit release; the services helper on the reference machine still matches the pinned commit and not this one.",
-          "status": "pending: GitHub change or drop"
+          "status": "dropped for the first image: with the locked woowtechbot 74aea20ac030 (no settings contract) the files change nothing; fixed upstream in Cockpit release 2026.12.27.1 (f6f74cd53efb), so they return when the lock moves to it"
         }
       ],
       "older_components": [
         {
           "what": "Pi Web gateway program (woowtech-piweb-gateway.mjs)",
           "matches_commits": "93c975789041ab7a513053a2be4203eb8b2fde7d .. 98647b082d37d53ce88264d2cb51888eaa0c2006 (2026-11-13 to 2026-11-15)",
-          "detail": "Installed 2026-11-13 and not refreshed by later Cockpit installs; the pinned commit ships a newer gateway (dual-brand and VPN changes)."
+          "detail": "Installed 2026-11-13 and not refreshed by later Cockpit installs; the pinned commit ships a newer gateway (dual-brand and VPN changes).",
+          "status": "dropped: the build never copies this older program; a device with a cloudflare Pi entrance gets the program of the pinned commit from deploy.py, and a vpn entrance uses none"
         },
         {
           "what": "Pi Web gateway system units: woowtech-piweb-gateway.service (LAN), woowtech-piweb-gateway-vpn.service (VPN) and woowtech-piweb-gateway-public.service (public)",
@@ -86,7 +89,7 @@
             "pi-web-integration/woowtech-piweb-gateway-public.service": "563cdff06120ba57b5dd838b1d8b9cd5944eefe9"
           },
           "detail": "Installed 2026-11-13 together with the program above. Each unit equals its template once the installer fills __GATEWAY_HOST__ and __GATEWAY_PORT__ (LAN and VPN units) or __PUBLIC_ORIGIN__ (public unit); those are Environment lines and their values are not recorded, so no unit is byte-identical to a commit. Both template blobs are unchanged up to the pinned commit, but the pinned commit no longer writes the LAN and VPN units: its pi-web-integration/deploy.py calls them legacy listeners and refuses to apply while they are active, and installs the public gateway (cloudflare mode) or a VPN proxy container (vpn mode) instead.",
-          "status": "pending: GitHub change or drop for the LAN and VPN units (host-local: the pinned Cockpit no longer writes them); the public unit stays with the pinned Cockpit templates"
+          "status": "dropped: the LAN and VPN units are retired upstream (the pinned commit no longer writes them, and its deploy.py refuses to apply while either is active), so the build never installs them; each device installs its own Pi entrance with the pinned deploy.py, mode cloudflare (the public unit from the pinned template) or vpn (the woow-pi-vpn-proxy container), from its own pi-entrance.json"
         }
       ],
       "device_generated": [
@@ -130,7 +133,7 @@
         {
           "what": "emqx.container: ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance (with a 4-line comment)",
           "detail": "Added by hand after a reboot left a stale entrance container (exit 125). PR #18 packages the same cleanup (it also removes woow-emqx-ngrok) and was merged on 2026-12-27 as a28604d21cd9633e581b8f13f26dd46ec9816205, but on top of a newer main that also carries package changes the reference machine does not run (settings engine 2.0.5 to 2.0.8, ngrok hardening, N100 startup fixes).",
-          "status": "resolved upstream by Woow_podman_emqx #18 (a28604d21cd9); it arrives with the planned EMQX swap, never re-applied by hand"
+          "status": "fixed upstream by Woow_podman_emqx #18 (a0f1eac0f295, merged as a28604d21cd9; main is now 25a2352d24a7 after PR #20, settings only); until the swap the build applies the exact upstream line as a recorded backport (backports), never this hand edit"
         }
       ]
     },
@@ -244,12 +247,12 @@
         {
           "what": "code-server.container: one extra Environment line that sets WOOW_CONNECTOR_DATA_DIR, as the first line of [Container] (value not recorded)",
           "detail": "hand edit, not in any commit",
-          "status": "pending: GitHub change or drop"
+          "status": "dropped: a device-local connector folder left from earlier connector work; the package default is right on a fresh device"
         },
         {
           "what": "code-server.container: Image= the GHCR image by digest instead of the locally built tag",
           "detail": "same image ID; the release installer pins images by ID anyway",
-          "status": "pending: GitHub change or drop"
+          "status": "dropped: the release installer pins every image by ID (the same image ID, as a local release name with Pull=never)"
         }
       ]
     },
@@ -444,7 +447,7 @@
           "proof": [
             "installed-lockfile"
           ],
-          "evidence": "Copied from the reference machine CLI prefix (written 2026-12-13 by the in-place upgrade; claude --version there reports 2.1.346). On 2026-12-27 npm ci from these two files in a scratch prefix installed 2.1.346 with its linux-x64 package and --version reported 2.1.346; a copy with one integrity character changed failed with EINTEGRITY and installed nothing."
+          "evidence": "Public data only: npm install --package-lock-only --ignore-scripts from the committed package.json, in an empty folder named claude and against the public registry (no npm config), writes exactly this package-lock.json (byte-identical, checked 2026-12-27). It also equals the lockfile in the reference machine CLI prefix, where claude --version reports 2.1.346. On 2026-12-27 npm ci from these two files in a scratch prefix installed 2.1.346 with its linux-x64 package and --version reported 2.1.346; a copy with one integrity character changed failed with EINTEGRITY and installed nothing."
         },
         "codex": {
           "package": "@openai/codex",
@@ -469,7 +472,7 @@
           "proof": [
             "installed-lockfile"
           ],
-          "evidence": "Copied from the reference machine CLI prefix (written 2026-12-13 by the in-place upgrade; codex --version there reports 0.177.4). On 2026-12-27 npm ci from these two files in a scratch prefix installed 0.177.4 with its linux-x64 package and --version reported 0.177.4."
+          "evidence": "Public data only: npm install --package-lock-only --ignore-scripts from the committed package.json, in an empty folder named codex and against the public registry (no npm config), writes exactly this package-lock.json (byte-identical, checked 2026-12-27). It also equals the lockfile in the reference machine CLI prefix, where codex --version reports 0.177.4. On 2026-12-27 npm ci from these two files in a scratch prefix installed 0.177.4 with its linux-x64 package and --version reported 0.177.4."
         }
       }
     }
@@ -515,11 +518,28 @@
     "brand: woowtech or apporo (default still open); pass --brand and the brand material lock distribution/brand-materials/2026.12.27-rc1-dual-brand.json",
     "authorized image materials for the 21 private images (materials.json for this release is written when they are exported)",
     "remote access: Tailscale 1.104.5 from the vendor apt repository and RustDesk 1.5.1 from its GitHub release, each checked against the sha256 in remote_access",
-    "nothing for the host-local edits (EMQX cleanup line, two code-server edits, Cockpit apps page files, Pi Web LAN and VPN gateway units): decided 2026-12-27, the build never re-applies them; each becomes a GitHub change or is dropped (status in host_local_changes and older_components)"
+    "nothing for the host-local edits (EMQX cleanup line, two code-server edits, Cockpit apps page files, Pi Web LAN and VPN gateway units): decided 2026-12-27, the build never re-applies them; each one is fixed upstream or dropped (status in host_local_changes and older_components). The EMQX fix comes from upstream as a recorded backport (backports)."
   ],
   "phase_2_blockers": [
     "materials.json for this release is not written yet: woow-release.py images refuses to load the 21 private images until the authorized archives are exported and their checksums committed",
     "build-plan steps component-woowtechbot, component-mcp-edge, component-hc-watchdog, component-headscale-ngrok and component-apporo-ingress are still pending-new-lock; their 5 containers are in this lock, so woow-release.py verify reports them missing until those steps exist",
-    "the source overlays in woow-release.py (patch_images, patch_first_boot) and the smoke checks were written against the 2026.11.15-rc1 commits; the first build-machine run checks them against these commits"
+    "the source overlays in woow-release.py (patch_images, patch_first_boot) and the smoke checks were written against the 2026.11.15-rc1 commits; the first build-machine run checks them against these commits",
+    "a cloudflare Pi entrance needs Node.js 20 or later at /usr/bin/node (deploy.py refuses older); Ubuntu 24.04 ships nodejs 18, and the reference machine runs a nodejs 20 package from another vendor that this lock does not record. A vpn entrance and devices without an entrance are not affected."
+  ],
+  "backports": [
+    {
+      "repo": "Woow_podman_emqx",
+      "file": "quadlet/emqx.container",
+      "applies_to": "937ab4b15fb7d33ce89befa988cde3d1db4741b8",
+      "unit_blob": "838248c65091c9ae23a2d25636c11f0fa7bc880b",
+      "source_commit": "a0f1eac0f2959f2843a1d26248787f6ca00e76ed",
+      "source_change": "Woow_podman_emqx PR #18, merged as a28604d21cd9633e581b8f13f26dd46ec9816205 (main is now 25a2352d24a7, PR #20, settings only)",
+      "line": "ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok",
+      "placement": "right after the [Service] line, where a0f1eac puts it; its seven comment lines are not copied and nothing else in the unit changes",
+      "how": "woow-release.py patch_first_boot (backport_emqx_cleanup) adds the line to the source template before the EMQX installer renders the unit. A template that already has the line is left unchanged, so the backport does nothing once the lock moves to a28604d21cd9 or later.",
+      "why": "A stop that never finished (for example at shutdown) leaves the broker's namespace joiners behind and every later start of the broker exits 125. The reference machine carries a hand-made variant of this line, which the build never copies.",
+      "until": "the reference machine is updated (Cockpit 2026.12.27.1 first, then EMQX) and the lock is collected again",
+      "decided": "2026-12-27"
+    }
   ]
 }

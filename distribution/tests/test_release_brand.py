@@ -1,8 +1,10 @@
 import contextlib
 import importlib.util
+import inspect
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -41,7 +43,8 @@ class BrandIntegration(unittest.TestCase):
             self.assertFalse(r.STATE.exists())
         for key in ('release', 'applications', 'containers', 'pending_authorizations'):
             self.assertEqual(plans[0][key], plans[1][key])
-        self.assertEqual(plans[0]['containers'], 47)
+        lock = json.loads((ROOT / 'releases' / plans[0]['release'] / 'lock.json').read_text())
+        self.assertEqual(plans[0]['containers'], len(lock['containers']))
         self.assertTrue(plans[0]['branding']['ready'])
         self.assertFalse(plans[1]['branding']['ready'])
 
@@ -93,136 +96,239 @@ class BrandIntegration(unittest.TestCase):
             command.assert_not_called()
             self.assertFalse(r.STATE.exists())
 
-    def test_cockpit_passes_brand_to_shared_installers_without_changing_service_ids(self):
+    def cockpit_source(self, tmp):
+        repo = Path(tmp) / 'Woow_cockpit'
+        (repo / 'pi-web-integration').mkdir(parents=True)
+        (repo / 'pwa-gateway').mkdir()
+        pwa_unit = repo / 'pwa-gateway/woow-cockpit-pwa.container'
+        pwa_unit.write_text('[Container]\nContainerName=woow-cockpit-pwa\nImage=nginx:latest\nPull=always\n')
+        return repo, pwa_unit
+
+    def run_cockpit(self, repo, selection, entrance=None, deployed=None, presentation_only=False, node_problem=None):
+        with patch.object(r.brands, 'prepare_source', return_value=repo), \
+                patch.object(r.brands, 'receipt_for', side_effect=lambda s, p, status: {'status': status}), \
+                patch.object(r, 'pi_entrance', return_value=entrance), \
+                patch.object(r, 'deployed_pi_mode', return_value=deployed), \
+                patch.object(r, 'public_node_problem', return_value=node_problem), \
+                patch.object(r, 'install_pi_vpn_proxy') as proxy, \
+                patch.object(r, 'verify_presentation') as presentation, patch.object(r, 'save_json') as save, \
+                patch.object(r, 'run') as command, \
+                patch.object(r, 'output', side_effect=lambda a: '--brand' if '--help' in a else 'operator'), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            r.cockpit('192.0.2.20', selection, presentation_only=presentation_only)
+        calls = [[str(a) for a in c.args[0]] for c in command.call_args_list]
+        return {'calls': calls, 'kwargs': [c.kwargs for c in command.call_args_list], 'proxy': proxy,
+                'presentation': presentation, 'save': save, 'out': out.getvalue()}
+
+    @staticmethod
+    def find(result, suffix):
+        return [(c, k) for c, k in zip(result['calls'], result['kwargs']) if any(a.endswith(suffix) for a in c)]
+
+    def test_cockpit_without_a_pi_entrance_installs_cockpit_and_the_pwa_only(self):
+        # A new device (and the build machine) has no Pi entrance: no deploy.py, no legacy gateway, PWA in vpn mode.
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / 'Woow_cockpit'
-            (repo / 'pi-web-integration').mkdir(parents=True)
-            service = repo / 'pi-web-integration/woowtech-piweb-gateway.service'
-            service.write_text('ExecStart=/usr/bin/node gateway.mjs\n')
-            (repo / 'pwa-gateway').mkdir()
-            pwa_unit = repo / 'pwa-gateway/woow-cockpit-pwa.container'
-            pwa_unit.write_text('[Container]\nContainerName=woow-cockpit-pwa\nImage=nginx:latest\nPull=always\n')
+            repo, pwa_unit = self.cockpit_source(tmp)
+            selection = {'brand': 'apporo', 'mode': 'production'}
+            result = self.run_cockpit(repo, selection)
+            unit_text = pwa_unit.read_text()
+        install = next(c for c in result['calls'] if 'install' in c and any(a.endswith('scripts/manage.py') for a in c))
+        self.assertIn('--brand', install)
+        self.assertIn('apporo', install)
+        self.assertEqual(install[install.index('--service-owner') + 1], 'operator')
+        [(pwa, kwargs)] = self.find(result, 'pwa-gateway/install.sh')
+        self.assertEqual(pwa[-2:], ['--pi-web-mode', 'vpn'])
+        self.assertEqual(kwargs['env']['BRAND'], 'apporo')
+        self.assertEqual(self.find(result, 'pi-web-integration/install.sh'), [])
+        self.assertFalse(any('woowtech-piweb-gateway' in a for c in result['calls'] for a in c))
+        self.assertFalse(any('/usr/local/lib/woow-node' in a for c in result['calls'] for a in c))
+        result['proxy'].assert_not_called()
+        self.assertIn('No Pi entrance configured', result['out'])
+        self.assertEqual([c.args[1]['status'] for c in result['save'].call_args_list], ['installing', 'applied'])
+        result['presentation'].assert_called_once_with(repo, selection)
+        self.assertIn('Image=' + r.LOCK['containers']['woow-cockpit-pwa']['image'], unit_text)
+        self.assertIn('Pull=never', unit_text)
+        self.assertNotIn('latest', unit_text)
+        self.assertFalse(any('podman' in c for c in result['calls']))
+
+    def test_cockpit_installs_the_device_entrance_with_deploy_py(self):
+        entrances = {
+            'cloudflare': {'mode': 'cloudflare', 'cockpit_origin': 'https://console.example.com'},
+            'vpn': {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com',
+                    'vpn_origin': 'https://device.example.ts.net', 'tailnet_label': 'Example tailnet'}}
+        for mode, entrance in entrances.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                repo, _ = self.cockpit_source(tmp)
+                result = self.run_cockpit(repo, {'brand': 'woowtech', 'mode': 'production'}, entrance=entrance)
+                [(pwa, _)] = self.find(result, 'pwa-gateway/install.sh')
+                self.assertEqual(pwa[-2:], ['--pi-web-mode', mode])
+                [(pi, kwargs)] = self.find(result, 'pi-web-integration/install.sh')
+                self.assertEqual(pi[:4], ['sudo', 'env', 'PYTHONDONTWRITEBYTECODE=1', 'BRAND=woowtech'])
+                self.assertEqual(pi[pi.index('--mode') + 1], mode)
+                self.assertEqual(pi[pi.index('--cockpit-origin') + 1], 'https://console.example.com')
+                self.assertEqual(pi[pi.index('--pwa-config') + 1], str(r.PWA_DIR / 'nginx.conf'))
+                self.assertEqual(pi[-1], '--apply')
+                if mode == 'vpn':
+                    self.assertEqual(pi[pi.index('--vpn-origin') + 1], 'https://device.example.ts.net')
+                    self.assertEqual(pi[pi.index('--tailnet-label') + 1], 'Example tailnet')
+                    result['proxy'].assert_called_once_with()
+                else:
+                    self.assertNotIn('--vpn-origin', pi)
+                    result['proxy'].assert_not_called()
+                # the PWA is installed in the same mode before deploy.py checks its receipt
+                self.assertLess(result['calls'].index(pwa), result['calls'].index(pi))
+
+    def test_cockpit_refuses_before_any_change_when_modes_disagree_or_node_is_too_old(self):
+        cloudflare = {'mode': 'cloudflare', 'cockpit_origin': 'https://console.example.com'}
+        for entrance, deployed, problem in ((cloudflare, 'vpn', None), (None, 'cloudflare', None),
+                                            (cloudflare, None, 'too old')):
+            with self.subTest(deployed=deployed, problem=problem), tempfile.TemporaryDirectory() as tmp:
+                repo, pwa_unit = self.cockpit_source(tmp)
+                before = pwa_unit.read_text()
+                with self.assertRaises(SystemExit):
+                    self.run_cockpit(repo, {'brand': 'woowtech', 'mode': 'production'}, entrance=entrance,
+                                     deployed=deployed, node_problem=problem)
+                self.assertEqual(pwa_unit.read_text(), before)
+
+    def test_brand_only_rerenders_the_entrance_without_owners_or_cockpit_settings(self):
+        entrance = {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com',
+                    'vpn_origin': 'https://device.example.ts.net'}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, _ = self.cockpit_source(tmp)
             selection = {'brand': 'apporo', 'mode': 'development'}
-            with patch.object(r.brands, 'prepare_source', return_value=repo), \
-                    patch.object(r.brands, 'receipt_for', side_effect=lambda s, p, status: {'status': status}), \
-                    patch.object(r, 'verify_presentation'), patch.object(r, 'save_json') as save, patch.object(r, 'run') as command, \
-                    patch.object(r, 'output', side_effect=lambda a: '--brand' if '--help' in a else 'operator'):
-                r.cockpit('192.0.2.20', selection)
-            calls = command.call_args_list
-            install = next(c for c in calls if 'install' in c.args[0] and any(str(a).endswith('scripts/manage.py') for a in c.args[0]))
-            self.assertIn('--brand', install.args[0])
-            self.assertIn('apporo', install.args[0])
-            self.assertIn('--service-owner', install.args[0])
-            self.assertIn('operator', install.args[0])
-            pwa = next(c for c in calls if any(str(a).endswith('pwa-gateway/install.sh') for a in c.args[0]))
-            pi = next(c for c in calls if any(str(a).endswith('pi-web-integration/install.sh') for a in c.args[0]))
-            self.assertEqual(pwa.kwargs['env']['BRAND'], 'apporo')
-            self.assertIn('BRAND=apporo', pi.args[0])
-            self.assertEqual(pi.args[0][-2:], ['192.0.2.20', '19094'])
-            self.assertEqual([c.args[1]['status'] for c in save.call_args_list], ['installing', 'applied'])
-            self.assertNotIn('apporo', service.read_text())
-            self.assertIn('Image=' + r.LOCK['containers']['woow-cockpit-pwa']['image'], pwa_unit.read_text())
-            self.assertIn('Pull=never', pwa_unit.read_text())
-            self.assertNotIn('latest', pwa_unit.read_text())
-            self.assertFalse(any('podman' in c.args[0] for c in calls))
-
-    def test_brand_only_preserves_pi_network_config_and_restarts_only_active_gateways(self):
-        units = ('woowtech-piweb-gateway.service', 'woowtech-piweb-gateway-vpn.service',
-                 'woowtech-piweb-gateway-public.service')
-        copies = {
-            '/usr/local/libexec/woowtech-piweb-gateway.mjs': ('gateway.mjs', '0755'),
-            '/usr/local/share/cockpit/woowpiweb/index.html': ('package/index.html', '0644'),
-            '/usr/local/share/cockpit/woowpiweb/style.css': ('package/style.css', '0644'),
-        }
-        for active_units in (units, units[:1], ()):
-            with self.subTest(active=active_units), tempfile.TemporaryDirectory() as tmp:
-                repo, host = Path(tmp) / 'repo', Path(tmp) / 'host'
-                pi = repo / 'pi-web-integration'
-                (pi / 'package').mkdir(parents=True)
-                (pi / units[0]).write_text('ExecStart=/usr/bin/node gateway.mjs\n')
-                (repo / 'pwa-gateway').mkdir()
-                (repo / 'pwa-gateway/woow-cockpit-pwa.container').write_text(
-                    '[Container]\nContainerName=woow-cockpit-pwa\nImage=nginx:latest\n')
-                for destination, (source, _) in copies.items():
-                    (pi / source).write_text('new presentation: ' + source)
-                    installed = host / destination.lstrip('/')
-                    installed.parent.mkdir(parents=True, exist_ok=True)
-                    installed.write_text('old presentation')
-                preserved = {
-                    'usr/local/share/cockpit/woowpiweb/app.js':
-                        'const vpn="http://100.64.0.8:19094", publicOrigin="https://pi.example.test";',
-                    'usr/local/share/cockpit/woowpiweb/manifest.json':
-                        '{"content-security-policy":"frame-src http://100.64.0.8:19094 https://pi.example.test"}',
-                    'usr/local/lib/woow-node/node': 'existing pinned node',
-                    'etc/cockpit/cockpit.conf': '[WebService]\nOrigins=https://cockpit.example.test\n',
-                }
-                for unit, bind in zip(units, ('192.0.2.20', '100.64.0.8', '127.0.0.1')):
-                    preserved['etc/systemd/system/' + unit] = '[Service]\nEnvironment=PI_GATEWAY_BIND=' + bind
-                    preserved['etc/systemd/system/' + unit + '.d/network.conf'] = (
-                        '[Service]\nEnvironment=PI_GATEWAY_PUBLIC_ORIGIN=https://pi.example.test\n')
-                for name, content in preserved.items():
-                    path = host / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(content)
-                before = {name: (host / name).read_bytes() for name in preserved}
-                writes, restarts = [], []
-
-                def command(args, **kwargs):
-                    args = [str(a) for a in args]
-                    self.assertFalse(any(a.endswith('pi-web-integration/install.sh') for a in args))
-                    if args[:2] == ['sudo', 'install']:
-                        target = args[-1]
-                        self.assertIn(target, copies)
-                        source, mode = copies[target]
-                        self.assertEqual(args, ['sudo', 'install', '-o', 'root', '-g', 'root',
-                                                '-m', mode, str(pi / source), target])
-                        (host / target.lstrip('/')).write_bytes(Path(args[-2]).read_bytes())
-                        writes.append(target)
-                    elif args[:2] == ['sudo', 'systemctl']:
-                        if args[2] == 'is-active':
-                            self.assertEqual(args[3], '--quiet')
-                            self.assertFalse(kwargs['check'])
-                            return subprocess.CompletedProcess(args, 0 if args[-1] in active_units else 3)
-                        self.assertEqual(args[2], 'try-restart')
-                        self.assertIn(args[-1], active_units)
-                        restarts.append(args[-1])
-                    return subprocess.CompletedProcess(args, 0)
-
-                selection = {'brand': 'apporo', 'mode': 'development'}
-                with patch.object(r.brands, 'prepare_source', return_value=repo), \
-                        patch.object(r.brands, 'receipt_for', return_value={}), \
-                        patch.object(r, 'verify_presentation') as verify, patch.object(r, 'save_json'), \
-                        patch.object(r.subprocess, 'run', side_effect=command) as commands, \
-                        patch.object(r, 'output', return_value='--brand'):
-                    r.cockpit('192.0.2.99', selection, presentation_only=True)
-                self.assertCountEqual(writes, copies)
-                self.assertEqual(restarts, list(active_units))
-                for name, data in before.items():
-                    self.assertEqual((host / name).read_bytes(), data, name)
-                for destination, (source, _) in copies.items():
-                    self.assertEqual((host / destination.lstrip('/')).read_bytes(), (pi / source).read_bytes())
-                calls = [[str(a) for a in c.args[0]] for c in commands.call_args_list]
-                self.assertFalse(any('--service-owner' in c or '/etc/cockpit/cockpit.conf' in c for c in calls))
-                self.assertCountEqual([c[-1] for c in calls if c[:3] == ['sudo', 'systemctl', 'is-active']], units)
-                verify.assert_called_once_with(repo, selection)
+            result = self.run_cockpit(repo, selection, entrance=entrance, deployed='vpn', presentation_only=True)
+        joined = [' '.join(c) for c in result['calls']]
+        self.assertFalse(any('--service-owner' in c or '/etc/cockpit/cockpit.conf' in c or 'cockpit.socket' in c
+                             for c in joined))
+        [(pwa, _)] = self.find(result, 'pwa-gateway/install.sh')
+        self.assertEqual(pwa[-2:], ['--pi-web-mode', 'vpn'])
+        [(pi, _)] = self.find(result, 'pi-web-integration/install.sh')
+        self.assertIn('BRAND=apporo', pi)
+        self.assertEqual(pi[pi.index('--mode') + 1], 'vpn')
+        # the retired gateways are never restarted or refreshed by hand
+        self.assertFalse(any('try-restart' in c or 'woowtech-piweb-gateway' in c for c in joined))
+        result['presentation'].assert_called_once_with(repo, selection)
 
     def test_legacy_cockpit_retains_original_source_and_default_brand(self):
         with tempfile.TemporaryDirectory() as tmp:
             sources = Path(tmp)
-            repo = sources / 'Woow_cockpit'
-            (repo / 'pi-web-integration').mkdir(parents=True)
-            (repo / 'pi-web-integration/woowtech-piweb-gateway.service').write_text('ExecStart=/usr/bin/node gateway.mjs\n')
+            (sources / 'Woow_cockpit').mkdir()
             with patch.object(r, 'SOURCES', sources), patch.object(r.brands, 'prepare_source') as staging, \
+                    patch.object(r, 'pi_entrance', return_value=None), patch.object(r, 'deployed_pi_mode', return_value=None), \
                     patch.object(r, 'run') as command, patch.object(r, 'output', return_value='operator'), \
-                    patch.object(r, 'save_json') as receipt, patch.dict(r.os.environ, {'BRAND': 'apporo'}):
+                    patch.object(r, 'save_json') as receipt, patch.dict(r.os.environ, {'BRAND': 'apporo'}), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 r.cockpit('192.0.2.20', {'mode': 'legacy', 'brand': 'woowtech'})
             staging.assert_not_called()
             receipt.assert_not_called()
             self.assertFalse(any('--brand' in c.args[0] for c in command.call_args_list))
             pwa = next(c for c in command.call_args_list if any(str(a).endswith('pwa-gateway/install.sh') for a in c.args[0]))
             self.assertEqual(pwa.kwargs['env']['BRAND'], 'woowtech')
+            self.assertEqual([str(a) for a in pwa.args[0][-2:]], ['--pi-web-mode', 'vpn'])
 
-    def test_presentation_checks_reject_gateway_pwa_unit_and_brand_drift(self):
+    def test_pi_entrance_file_is_validated_and_never_required(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'pi-entrance.json'
+            self.assertIsNone(r.pi_entrance(path))
+            good = [{'mode': 'cloudflare', 'cockpit_origin': 'https://console.example.com'},
+                    {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com', 'vpn_origin': 'https://d.example.ts.net'},
+                    {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com', 'vpn_origin': 'https://d.example.ts.net',
+                     'tailnet_label': 'Example'}]
+            for data in good:
+                path.write_text(json.dumps(data))
+                self.assertEqual(r.pi_entrance(path), data)
+            bad = [{'mode': 'lan', 'cockpit_origin': 'https://console.example.com'},
+                   {'mode': 'cloudflare'},
+                   {'mode': 'cloudflare', 'cockpit_origin': 'http://console.example.com'},
+                   {'mode': 'cloudflare', 'cockpit_origin': 'https://console.example.com', 'vpn_origin': 'https://x.example'},
+                   {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com'},
+                   {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com', 'vpn_origin': 'https://x.example',
+                    'tailnet_label': 7},
+                   ['cloudflare'], 'not json']
+            for data in bad:
+                path.write_text(data if isinstance(data, str) else json.dumps(data))
+                with self.subTest(data=data), self.assertRaises(SystemExit):
+                    r.pi_entrance(path)
+            target = Path(tmp) / 'elsewhere.json'
+            target.write_text(json.dumps(good[0]))
+            path.unlink()
+            path.symlink_to(target)
+            with self.assertRaises(SystemExit):
+                r.pi_entrance(path)
+
+    def test_pwa_mode_follows_the_device_entrance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / 'pi-web-mode.json'
+            vpn = {'mode': 'vpn', 'cockpit_origin': 'https://c.example.com', 'vpn_origin': 'https://d.example.ts.net'}
+            self.assertEqual(r.pwa_mode(None, None, receipt), 'vpn')
+            self.assertEqual(r.pwa_mode(vpn, 'vpn', receipt), 'vpn')
+            receipt.write_text(json.dumps({'schema': 1, 'mode': 'cloudflare'}))
+            self.assertEqual(r.pwa_mode(None, None, receipt), 'cloudflare')  # an installed PWA keeps its mode
+            self.assertEqual(r.pwa_mode(vpn, None, receipt), 'vpn')  # the device's choice wins
+            for entrance, deployed in ((vpn, 'cloudflare'), (None, 'vpn')):
+                with self.assertRaises(SystemExit):
+                    r.pwa_mode(entrance, deployed, receipt)
+
+    def test_vpn_proxy_runs_on_the_locked_pwa_image_by_id(self):
+        pwa = r.LOCK['containers']['woow-cockpit-pwa']
+        tag = next(t for t in r.LOCK['images'][pwa['image_id']]['tags'] if '@' not in t)
+        unit = ('[Unit]\nDescription=proxy\n\n[Container]\nImage={}\nContainerName=woow-pi-vpn-proxy\nNetwork=host\n'
+                'NoNewPrivileges=true\n\n[Service]\nRestart=on-failure\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            source, qdir = Path(tmp) / 'woow-pi-vpn-proxy.container', Path(tmp) / 'quadlet'
+            source.write_text(unit.format(tag))
+            with patch.object(r, 'QDIR', qdir), patch.object(r, 'run') as command:
+                r.install_pi_vpn_proxy(source)
+            installed = (qdir / 'woow-pi-vpn-proxy.container').read_text()
+            self.assertEqual(re.findall(r'^Image=(.+)$', installed, re.M), [pwa['image']])
+            self.assertEqual(re.findall(r'^Pull=(.+)$', installed, re.M), ['never'])
+            self.assertEqual(installed.replace('Image=' + pwa['image'] + '\nPull=never', 'Image=' + tag), source.read_text())
+            self.assertEqual([[str(a) for a in c.args[0]] for c in command.call_args_list],
+                             [['systemctl', '--user', 'daemon-reload'],
+                              ['systemctl', '--user', 'start', 'woow-pi-vpn-proxy.service']])
+            for text in (unit.format('docker.io/library/nginx:latest'),
+                         unit.format(tag).replace('ContainerName=woow-pi-vpn-proxy', 'ContainerName=other')):
+                source.write_text(text)
+                (qdir / 'woow-pi-vpn-proxy.container').unlink(missing_ok=True)
+                with self.subTest(text=text), patch.object(r, 'QDIR', qdir), patch.object(r, 'run') as command, \
+                        self.assertRaises(SystemExit):
+                    r.install_pi_vpn_proxy(source)
+                command.assert_not_called()
+                self.assertFalse((qdir / 'woow-pi-vpn-proxy.container').exists())
+
+    def test_public_gateway_node_must_be_20_or_later(self):
+        for version, ok in (('v20.20.2', True), ('v22.23.4', True), ('v18.19.1', False), ('', False)):
+            with self.subTest(version=version), patch.object(
+                    r.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, version + '\n', '')):
+                problem = r.public_node_problem()
+                self.assertEqual(problem is None, ok)
+                if not ok:
+                    self.assertIn('Node.js 20 or later', problem)
+        with patch.object(r.subprocess, 'run', side_effect=FileNotFoundError):
+            self.assertIn('found none', r.public_node_problem())
+
+    def test_verify_reports_the_pi_entrance_instead_of_a_legacy_gateway(self):
+        cloudflare = {'mode': 'cloudflare', 'cockpit_origin': 'https://console.example.com'}
+        vpn = {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com', 'vpn_origin': 'https://d.example.ts.net'}
+        cases = [  # entrance, deployed, active units, passed
+            (None, None, set(), True),
+            (None, None, {'woowtech-piweb-gateway.service'}, False),
+            (cloudflare, 'cloudflare', {'woowtech-piweb-gateway-public.service'}, True),
+            (cloudflare, 'cloudflare', set(), False),
+            (cloudflare, None, set(), False),
+            (None, 'cloudflare', {'woowtech-piweb-gateway-public.service'}, False),
+            (vpn, 'vpn', {'woow-pi-vpn-proxy.service'}, True),
+            (vpn, 'vpn', {'woow-pi-vpn-proxy.service', 'woowtech-piweb-gateway-vpn.service'}, False),
+            (vpn, 'cloudflare', {'woowtech-piweb-gateway-public.service'}, False)]
+        for entrance, deployed, active, passed in cases:
+            with self.subTest(entrance=entrance and entrance['mode'], deployed=deployed, active=active), \
+                    patch.object(r, 'pi_entrance', return_value=entrance), \
+                    patch.object(r, 'deployed_pi_mode', return_value=deployed), \
+                    patch.object(r, 'unit_active', side_effect=lambda unit, user=False: unit in active):
+                status = r.pi_entrance_status()
+                self.assertEqual(status['passed'], passed, status)
+        self.assertNotIn('woowtech-piweb-gateway.service', inspect.getsource(r.verify))
+
+    def test_presentation_checks_reject_pwa_entrance_unit_and_brand_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo, system, home, state, qdir = [root / name for name in ('repo', 'system', 'home', 'state', 'quadlet')]
@@ -231,35 +337,75 @@ class BrandIntegration(unittest.TestCase):
             marker = system / 'etc/cockpit/branding/brand.json'
             marker.parent.mkdir(parents=True)
             marker.write_text('{"id":"apporo"}')
-            copies = {'usr/local/libexec/woowtech-piweb-gateway.mjs': 'pi-web-integration/gateway.mjs',
-                      'usr/local/share/cockpit/woowpiweb/index.html': 'pi-web-integration/package/index.html',
-                      'usr/local/share/cockpit/woowpiweb/style.css': 'pi-web-integration/package/style.css'}
-            for installed, source in copies.items():
-                for p in (system / installed, repo / source):
-                    p.parent.mkdir(parents=True, exist_ok=True)
-                    p.write_text('locked public presentation')
-            (repo / 'pwa-gateway').mkdir()
+            (repo / 'pwa-gateway').mkdir(parents=True)
+            (repo / 'pi-web-integration').mkdir()
             unit = qdir / 'woow-cockpit-pwa.container'
             unit.write_text('locked unit')
             (repo / 'pwa-gateway/woow-cockpit-pwa.container').write_bytes(unit.read_bytes())
-            expected = {'nginx.conf': 'locked routes', 'assets/manifest.webmanifest': 'apporo',
-                        'assets/icon-192.png': 'image192', 'assets/icon-512.png': 'image512'}
-            script = 'import pathlib,sys\nroot=pathlib.Path(sys.argv[-1])\n'
-            script += 'for name, data in ' + repr(expected) + '.items():\n p=root/name\n p.parent.mkdir(parents=True,exist_ok=True)\n p.write_text(data)\n'
-            (repo / 'pwa-gateway/render.py').write_text(script)
+
+            def renderer(files):
+                # Writes FILES under the --output folder; records the arguments it was called with.
+                script = 'import json,pathlib,sys\nroot=pathlib.Path(sys.argv[-1])\n'
+                script += 'open(sys.argv[0] + ".args", "a").write(json.dumps(sys.argv[1:-1]) + "\\n")\n'
+                script += 'for name, data in ' + repr(files) + '.items():\n p=root/name\n p.parent.mkdir(parents=True,exist_ok=True)\n p.write_text(data)\n'
+                return script
+
+            pwa_files = {'nginx.conf': 'locked routes', 'assets/manifest.webmanifest': 'apporo',
+                         'assets/icon-192.png': 'image192', 'assets/icon-512.png': 'image512'}
+            vpn = {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com', 'vpn_origin': 'https://d.example.ts.net'}
+            deployed_state = json.dumps({'schema': 1, 'mode': 'vpn', 'cockpit_origin': vpn['cockpit_origin'],
+                                         'vpn_origin': vpn['vpn_origin']}, indent=2) + '\n'
+            pi_files = {'usr/local/share/cockpit/woowpiweb/index.html': 'pi page', 'usr/local/share/cockpit/woowpiweb/config.js':
+                        'origins', 'etc/woowtech-cockpit/pi-web/vpn-nginx.conf': 'proxy',
+                        'etc/woowtech-cockpit/pi-web-mode.json': deployed_state}
+            (repo / 'pwa-gateway/render.py').write_text(renderer(pwa_files))
+            (repo / 'pi-web-integration/deploy.py').write_text(renderer(pi_files))
             pwa = home / '.local/share/woowtech-cockpit-pwa'
-            for name, data in expected.items():
+            for name, data in {**pwa_files, 'pi-web-mode.json': json.dumps({'schema': 1, 'mode': 'vpn'})}.items():
                 p = pwa / name
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text(data)
-            with patch.object(r, 'STATE', state), patch.object(r, 'QDIR', qdir):
-                r.verify_presentation(repo, {'brand': 'apporo'}, system, home)
-                for path in (marker, unit, system / 'usr/local/libexec/woowtech-piweb-gateway.mjs', pwa / 'assets/icon-192.png'):
+            for name, data in pi_files.items():
+                p = system / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(data)
+            check = lambda entrance=vpn, deployed=None: r.verify_presentation(
+                repo, {'brand': 'apporo'}, system, home, entrance=entrance, deployed=deployed)
+            # deployed=None: read the mode deploy.py recorded in the device's state file
+            with patch.object(r, 'STATE', state), patch.object(r, 'QDIR', qdir), \
+                    patch.object(r, 'pi_entrance', return_value=None):
+                check()
+                args = [json.loads(line) for line in (repo / 'pwa-gateway/render.py.args').read_text().splitlines()]
+                self.assertEqual(args[-1], ['--brand', 'apporo', '--pi-web-mode', 'vpn', '--output'])
+                args = [json.loads(line) for line in (repo / 'pi-web-integration/deploy.py.args').read_text().splitlines()]
+                self.assertEqual(args[-1], r.deploy_args(vpn) + ['--output'])
+                for path in (marker, unit, pwa / 'assets/icon-192.png', system / 'usr/local/share/cockpit/woowpiweb/config.js'):
                     old = path.read_bytes()
                     path.write_text('{"id":"woowtech"}' if path == marker else 'drift')
                     with self.subTest(path=path), self.assertRaises(ValueError):
-                        r.verify_presentation(repo, {'brand': 'apporo'}, system, home)
+                        check()
                     path.write_bytes(old)
+                proxy = system / 'etc/woowtech-cockpit/pi-web/vpn-nginx.conf'
+                proxy.unlink()
+                with self.assertRaises(ValueError):  # a file deploy.py renders is missing on the device
+                    check()
+                proxy.write_text('proxy')
+                check()
+                # a device without an entrance: the Pi files are not looked at, but the PWA still is
+                state_file = system / 'etc/woowtech-cockpit/pi-web-mode.json'
+                state_file.unlink()
+                check(entrance=None)
+                with self.assertRaises(ValueError):  # configured but never deployed
+                    check()
+                state_file.write_text(deployed_state)
+                # deployed without a configuration, or deployed in another mode, fails
+                for entrance, deployed in ((None, 'vpn'), (vpn, 'cloudflare')):
+                    with self.subTest(entrance=entrance, deployed=deployed), self.assertRaises(ValueError):
+                        check(entrance=entrance, deployed=deployed)
+                # the PWA receipt must name the mode of the device
+                (pwa / 'pi-web-mode.json').write_text(json.dumps({'schema': 1, 'mode': 'cloudflare'}))
+                with self.assertRaises(ValueError):
+                    check()
 
     def test_brand_action_runs_full_runtime_verification_and_propagates_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -350,6 +496,7 @@ class BrandIntegration(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, stdout, '')
                 with self.subTest(mode=mode, image=correct_image, allow=allow_dev), \
                         patch.object(r, 'LOCK', lock), patch.object(r, 'STATE', state), patch.object(r, 'SOURCES', sources), \
+                        patch.object(r, 'NATIVE_CLIS', {}), patch.object(r, 'pi_entrance_status', return_value={'passed': True}), \
                         patch.object(r.Path, 'home', return_value=home), patch.object(r.Path, 'is_file', return_value=True), \
                         patch.object(r, 'digest', return_value='digest'), patch.object(r.subprocess, 'run', side_effect=command), \
                         patch.object(r.urllib.request, 'urlopen', return_value=response), patch.object(r, 'save_json') as save, \

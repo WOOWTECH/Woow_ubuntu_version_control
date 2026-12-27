@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -465,10 +466,184 @@ class BuildTests(unittest.TestCase):
         moved = self.make(allow_pending=True, address='198.51.100.10')
         self.assertFalse(moved.done(next(s for s in moved.plan['steps'] if s['id'] == 'release-apps')))
 
+    def remote_step(self, builder, package):
+        return next(s for s in builder.plan['steps'] if s.get('package') == package)
+
+    def test_remote_access_packages_are_checked_against_provenance_before_installing(self):
+        builder = self.make()
+        packages = builder.provenance['remote_access']['packages']
+        stage = Path(self.tmp.name) / build.DOWNLOADS
+        self.assertFalse({'tailscale', 'rustdesk'} & set(self.release[1]['platform_packages']))
+
+        def fetch(item):
+            return ['python3', str(build.FETCH), '--url', item['url'], '--sha256', item['sha256'], '--size',
+                    str(item['size']), '--output', str(stage / Path(item['url']).name)]
+
+        tailscale = packages['tailscale']
+        self.assertEqual(tailscale['version'], '1.104.5')
+        expected = []
+        for item in tailscale['apt_repository']['files']:
+            staged = str(stage / Path(item['url']).name)
+            expected += [fetch(item), ['sudo', 'install', '-D', '-m', '0644', staged, item['path']], ['rm', '-f', staged]]
+        deb = str(stage / 'tailscale_1.104.5_amd64.deb')
+        expected += [['sudo', 'apt-get', 'update'], fetch(tailscale), ['sudo', 'apt-get', 'install', '-y', deb],
+                     ['rm', '-f', deb]]
+        step = self.remote_step(builder, 'tailscale')
+        self.assertEqual((step['id'], step['kind']), ('remote-tailscale', 'remote'))
+        self.assertIsNone(builder.blocked(step))
+        self.assertEqual([[str(a) for a in c] for c in builder.commands(step)], expected)
+        self.assertEqual([i['path'] for i in tailscale['apt_repository']['files']],
+                         ['/usr/share/keyrings/tailscale-archive-keyring.gpg', '/etc/apt/sources.list.d/tailscale.list'])
+
+        rustdesk = packages['rustdesk']
+        self.assertEqual(rustdesk['version'], '1.5.1')
+        deb = str(stage / 'rustdesk-1.5.1-x86_64.deb')
+        step = self.remote_step(builder, 'rustdesk')
+        self.assertEqual((step['id'], step['kind']), ('remote-rustdesk', 'remote'))
+        self.assertEqual([[str(a) for a in c] for c in builder.commands(step)],
+                         [fetch(rustdesk), ['sudo', 'apt-get', 'install', '-y', deb], ['rm', '-f', deb]])
+        # nothing logs in during the build
+        for package in ('tailscale', 'rustdesk'):
+            flat = ' '.join(' '.join(str(a) for a in c) for c in builder.commands(self.remote_step(builder, package)))
+            for word in ('tailscale up', 'tailscale login', '--password', 'authkey'):
+                self.assertNotIn(word, flat)
+
+    def test_remote_access_step_without_a_complete_pin_is_blocked(self):
+        good = self.make().provenance
+        tailscale = good['remote_access']['packages']['tailscale']
+        keyring = tailscale['apt_repository']['files'][0]
+        variants = {
+            'no remote_access': {},
+            'package missing': {'remote_access': {'packages': {}}},
+            'plain http': dict(tailscale, url='http://pkgs.example.com/tailscale.deb'),
+            'short sha256': dict(tailscale, sha256='1f972f2c'),
+            'no size': {k: v for k, v in tailscale.items() if k != 'size'},
+            'keyring without sha256': dict(tailscale, apt_repository={'files': [dict(keyring, sha256='')]}),
+            'relative keyring path': dict(tailscale, apt_repository={'files': [dict(keyring, path='keyring.gpg')]})}
+        for name, value in variants.items():
+            provenance = value if name in ('no remote_access', 'package missing') else \
+                {'remote_access': {'packages': {'tailscale': value}}}
+            builder = build.Build(args(), home=self.tmp.name, release=self.release, identity=('c' * 40, False),
+                                  gather=lambda: dict(FRESH), marked=lambda: True, provenance=provenance)
+            step = self.remote_step(builder, 'tailscale')
+            with self.subTest(case=name):
+                self.assertTrue(builder.blocked(step).startswith('not pinned: '))
+                self.assertEqual(builder.commands(step), [])
+                self.assertFalse(builder.view()['release_eligible'])
+
+    def test_every_step_of_the_release_plan_runs_with_the_recording_runner_only(self):
+        runner = RecordingRunner()
+        builder = self.make(allow_pending=True, runner=runner, address='198.51.100.9', brand='apporo',
+                            temporary_sudo=True)
+        view = builder.view()
+        blocked = {row['id'] for row in view['steps'] if row['blocked']}
+        self.assertEqual(blocked, {s['id'] for s in builder.plan['steps'] if s.get('status') == 'pending-new-lock'})
+        self.assertEqual(view['release'], '2026.12.27-rc1')
+        host = []
+
+        def no_host_commands(*a, **kw):
+            host.append(a)
+            raise AssertionError('a host command ran: ' + repr(a))
+
+        with mock.patch.object(build.subprocess, 'run', side_effect=no_host_commands), \
+                mock.patch.object(build.subprocess, 'Popen', side_effect=no_host_commands), \
+                mock.patch.object(build.lib, 'machine_id_sha256', return_value='d' * 64), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            builder.run()
+        self.assertEqual(host, [])
+        calls = [' '.join(c) for c in runner.calls]
+        for step in builder.plan['steps']:
+            with self.subTest(step=step['id']):
+                if step['id'] in blocked:
+                    self.assertIn('[skip] ' + step['id'], out.getvalue())
+                    continue
+                self.assertIn('[run]  ' + step['id'], out.getvalue())
+                rendered = [' '.join(str(a) for a in c) for c in builder.commands(step)]
+                if rendered:  # each step's commands ran in order
+                    at = calls.index(rendered[0])
+                    self.assertEqual(calls[at:at + len(rendered)], rendered)
+                self.assertTrue(builder.done(step))
+        image = json.loads(runner.inputs['sudo tee /etc/woow-image/image.json'])
+        self.assertEqual(image['native_clis'], {'claude': '2.1.346', 'codex': '0.177.4'})
+        self.assertEqual(image['release'], '2026.12.27-rc1')
+        cockpit = next(c for c in calls if c.endswith('woow-release.py cockpit --address 198.51.100.9 --brand apporo'))
+        self.assertLess(calls.index(cockpit), calls.index('sudo tee /etc/woow-image/image.json'))
+        self.assertLess(max(calls.index(c) for c in calls if 'tailscale_1.104.5_amd64.deb' in c),
+                        min(calls.index(c) for c in calls if 'woow-release.py verify' in c))
+
+
     def test_plan_only_main_prints_json(self):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(build.main(['--plan-only']), 0)
         self.assertIn('steps', json.loads(out.getvalue()))
+
+
+class FetchVerifiedTests(unittest.TestCase):
+    """fetch-verified.py keeps a vendor file only when its size and SHA-256 equal provenance.json."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fetch = load('golden_fetch_test', 'fetch-verified.py')
+        self.data = b'vendor package ' * 1000
+        self.sha = hashlib.sha256(self.data).hexdigest()
+        self.output = Path(self.tmp.name) / 'downloads/package.deb'
+        self.opened = []
+
+    def opener(self, data):
+        def open_url(url, timeout=None):
+            self.opened.append(url)
+            return io.BytesIO(data)
+        return open_url
+
+    def test_matching_file_is_kept_readable_in_a_private_folder(self):
+        self.assertIsNone(self.fetch.fetch('https://example.com/p.deb', self.sha, len(self.data), self.output,
+                                           opener=self.opener(self.data)))
+        self.assertEqual(self.output.read_bytes(), self.data)
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.output.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(p.name for p in self.output.parent.iterdir()), ['package.deb'])
+
+    def test_any_difference_keeps_nothing(self):
+        self.output.parent.mkdir(parents=True)
+        self.output.write_bytes(b'left from an earlier run')
+        cases = {'changed byte': (self.data[:-1] + b'X', len(self.data)),
+                 'longer than recorded': (self.data + b'more', len(self.data)),
+                 'shorter than recorded': (self.data[:-4], len(self.data)),
+                 'wrong size recorded': (self.data, len(self.data) + 1)}
+        for name, (served, size) in cases.items():
+            with self.subTest(case=name):
+                problem = self.fetch.fetch('https://example.com/p.deb', self.sha, size, self.output,
+                                           opener=self.opener(served))
+                self.assertIn('differs from provenance.json', problem)
+                self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_only_https_with_a_recorded_digest_is_downloaded(self):
+        for url, sha, size in (('http://example.com/p.deb', self.sha, 10), ('file:///etc/passwd', self.sha, 10),
+                               ('https://example.com/p.deb', 'abc', 10), ('https://example.com/p.deb', self.sha, 0)):
+            with self.subTest(url=url, sha=sha, size=size):
+                self.assertIsNotNone(self.fetch.fetch(url, sha, size, self.output, opener=self.opener(self.data)))
+        self.assertEqual(self.opened, [])
+        self.assertFalse(self.output.exists())
+
+    def test_download_errors_keep_nothing_and_main_exits_non_zero(self):
+        def failing(url, timeout=None):
+            raise OSError('network down')
+        self.assertEqual(self.fetch.fetch('https://example.com/p.deb', self.sha, 10, self.output, opener=failing),
+                         'download failed: OSError')
+        self.assertFalse(self.output.exists())
+        self.assertFalse(self.output.with_name('package.deb.partial').exists())
+        argv = ['--url', 'https://example.com/p.deb', '--sha256', self.sha, '--size', str(len(self.data)),
+                '--output', str(self.output)]
+        with mock.patch.object(self.fetch, 'fetch', return_value='size or SHA-256 differs'), \
+                mock.patch.object(self.fetch.os, 'geteuid', return_value=1000), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.fetch.main(argv), 1)
+        self.assertIn('REFUSED: package.deb', err.getvalue())
+        with mock.patch.object(self.fetch, 'fetch') as fetch, mock.patch.object(self.fetch.os, 'geteuid', return_value=0), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(self.fetch.main(argv), 2)
+        fetch.assert_not_called()
 
 
 if __name__ == '__main__':

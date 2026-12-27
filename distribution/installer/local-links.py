@@ -73,7 +73,7 @@ def main():
         if not reply.get('ok') or not reply.get('host', {}).get('connected'):
             raise SystemExit('Native Pi host is not connected to local Omnigent.')
         connected.write_text(json.dumps({'connected': True, 'server': 'http://127.0.0.1:8000', 'host_id': reply['host']['id']}) + '\n')
-    # A cold boot starts 47 containers. Resume only after the local server is
+    # A cold boot starts every container of the release lock. Resume only after the local server is
     # reachable, retry transient dependency probes, and keep the host in a
     # persistent cgroup. Never reauthenticate from a stale password or receipt.
     runtime = STATE / 'runtime'
