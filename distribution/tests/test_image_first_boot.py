@@ -518,6 +518,43 @@ class FirstBootTests(unittest.TestCase):
         handover = json.loads((self.root / fb.HANDOVER / 'device-handover.json').read_text())
         self.assertIsNone(handover['initial_password'])
 
+    def test_login_check_restores_the_vendor_pam_file_once_the_password_changed(self):
+        # build.py's local /etc/pam.d/systemd-user lets the service account's user manager start while the
+        # initial password must change (login option A). Afterwards pam_unix passes without it, and the
+        # vendor file (with its later updates and any new common-account module) applies again.
+        vendor = ('@include common-account\nsession optional pam_systemd.so\n')
+        write(self.root, lib.PAM_SYSTEMD_USER_VENDOR, vendor)
+        local = self.root / lib.PAM_SYSTEMD_USER
+        write(self.root, lib.PAM_SYSTEMD_USER, lib.user_manager_pam(vendor, 'woow'))
+        self.boot().run()
+        result = self.boot().login_check()
+        self.assertEqual(result['user_manager_pam'], 'kept until the initial password is changed')
+        self.assertTrue(local.is_file())
+        self.assertNotIn(['systemctl', 'disable', 'woow-first-login-check.timer'], self.runner.calls)
+        (self.root / 'etc/shadow').write_text('woow:$6$new:19500:0:99999:7:::\n')
+        result = self.boot().login_check()
+        self.assertEqual((result['user_manager_pam'], result['banner']), ('removed', 'removed'))
+        self.assertFalse(lib.exists(local))
+        self.assertTrue((self.root / lib.PAM_SYSTEMD_USER_VENDOR).is_file())
+        self.assertIn(['systemctl', 'disable', 'woow-first-login-check.timer'], self.runner.calls)
+        # without a banner (show_on_login_screen off) the file still goes; a file of anybody else stays,
+        # and so does build.py's file while the vendor file is missing (PAM would fall back to 'other')
+        for text, vendor_present, expected in ((lib.user_manager_pam(vendor, 'woow') + '# edited\n', True,
+                                                'removed (it differed from the vendor file rendering)'),
+                                               ('account required pam_permit.so\n', True, 'kept: not written by build.py'),
+                                               (lib.user_manager_pam(vendor, 'woow'), False,
+                                                'kept: /usr/lib/pam.d/systemd-user is missing')):
+            write(self.root, lib.PAM_SYSTEMD_USER, text)
+            if not vendor_present:
+                (self.root / lib.PAM_SYSTEMD_USER_VENDOR).unlink()
+            result = self.boot().login_check()
+            self.assertEqual((result['user_manager_pam'], result['banner']), (expected, 'not shown'))
+            self.assertEqual(lib.exists(local), not expected.startswith('removed'), expected)
+        # the unit runs while either the banner marker or the local PAM file is there
+        unit = (IMAGE / 'systemd/woow-first-login-check.service').read_text()
+        self.assertIn('ConditionPathExists=|/var/lib/woow-image/handover/initial-password-shown\n', unit)
+        self.assertIn('ConditionPathExists=|/' + lib.PAM_SYSTEMD_USER + '\n', unit)
+
     def test_system_phases_require_root(self):
         if os.geteuid() == 0:
             self.skipTest('running as root')

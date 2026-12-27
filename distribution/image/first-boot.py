@@ -518,28 +518,36 @@ class FirstBoot:
 
     # -- after the first login ----------------------------------------------------------
     def login_check(self):
+        """After the initial password has been changed (login option A): hide it on the login screen and
+        remove build.py's local systemd-user PAM file, so the vendor file applies again with its later
+        updates (imagelib.py, PAM_SYSTEMD_USER). Both stay while the password must still be changed."""
         marker = self.device(HANDOVER + '/initial-password-shown')
-        if not marker.exists():
-            return {'banner': 'not shown'}
-        shadow = self.device('etc/shadow')
-        changed = False
-        for line in shadow.read_text().splitlines() if shadow.is_file() else []:
-            fields = line.split(':')
-            if fields[0] == self.user and len(fields) > 2:
-                changed = fields[2] not in ('', '0')
-        if not changed:
-            return {'banner': 'kept until the initial password is changed'}
-        banner = self.device(GDM_BANNER)
-        if lib.exists(banner):
-            banner.unlink()
-        self.dconf_update()
-        data = self.handover()
-        data.update({'initial_password': None, 'initial_password_changed_seen_utc': lib.utc_now(),
-                     'must_change_at_first_login': False})
-        self.save_handover(data)
-        marker.unlink()
+        if lib.password_change_pending(self.root, self.user) is not False:
+            return {'banner': 'kept until the initial password is changed' if marker.exists() else 'not shown',
+                    'user_manager_pam': 'kept until the initial password is changed'}
+        result = {'user_manager_pam': self.remove_user_manager_pam(), 'banner': 'not shown'}
+        if marker.exists():
+            banner = self.device(GDM_BANNER)
+            if lib.exists(banner):
+                banner.unlink()
+            self.dconf_update()
+            data = self.handover()
+            data.update({'initial_password': None, 'initial_password_changed_seen_utc': lib.utc_now(),
+                         'must_change_at_first_login': False})
+            self.save_handover(data)
+            marker.unlink()
+            result['banner'] = 'removed'
         self.runner.run(['systemctl', 'disable', 'woow-first-login-check.timer'], check=False)
-        return {'banner': 'removed'}
+        return result
+
+    def remove_user_manager_pam(self):
+        """Only build.py's own file goes, and only while the vendor file is there to take over."""
+        state = lib.user_manager_pam_state(self.root, self.user)
+        if state in ('current', 'drift'):
+            self.device(lib.PAM_SYSTEMD_USER).unlink()
+            return 'removed' + (' (it differed from the vendor file rendering)' if state == 'drift' else '')
+        return {'absent': 'absent', 'foreign': 'kept: not written by build.py',
+                'no-vendor': 'kept: /' + lib.PAM_SYSTEMD_USER_VENDOR + ' is missing'}[state]
 
     def status(self):
         def markers(base):

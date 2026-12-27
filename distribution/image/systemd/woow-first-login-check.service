@@ -1,6 +1,7 @@
 [Unit]
-Description=WOOW golden image: hide the initial password after it has been changed
-ConditionPathExists=/var/lib/woow-image/handover/initial-password-shown
+Description=WOOW golden image: after the initial password has been changed, hide it and restore the vendor systemd-user PAM file
+ConditionPathExists=|/var/lib/woow-image/handover/initial-password-shown
+ConditionPathExists=|/etc/pam.d/systemd-user
 
 [Service]
 Type=oneshot
