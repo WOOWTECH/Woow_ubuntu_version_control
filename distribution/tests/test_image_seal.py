@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -63,6 +64,12 @@ def build_tree(root):
     write(root, 'etc/ssh/ssh_host_ed25519_key', FAKE_KEY)
     write(root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAAC3NzaBUILDKEY build\n')
     write(root, 'etc/ssh/sshd_config', 'PasswordAuthentication yes\n')
+    # the openssh-server package (kept) and its socket enabled, as on the build machine
+    write(root, 'usr/sbin/sshd', 'program')
+    write(root, 'usr/lib/systemd/system/ssh.service', '[Service]\nExecStart=/usr/sbin/sshd -D\n')
+    write(root, 'usr/lib/systemd/system/ssh.socket', '[Socket]\nListenStream=0.0.0.0:22\n')
+    (Path(root) / 'etc/systemd/system/sockets.target.wants').mkdir(parents=True, exist_ok=True)
+    os.symlink('/usr/lib/systemd/system/ssh.socket', Path(root) / 'etc/systemd/system/sockets.target.wants/ssh.socket')
     write(root, 'etc/sudoers.d/woow-image-build', 'woow ALL=(ALL) NOPASSWD: ALL\n')
     write(root, 'etc/gdm3/custom.conf', '[daemon]\nAutomaticLoginEnable=true\nAutomaticLogin=woow\n')
     write(root, 'etc/woow-image/image.json', json.dumps({'release': 'test-release', 'repo_commit': 'c' * 40, 'lock_sha256': 'd' * 64}))
@@ -186,8 +193,16 @@ class SealTests(unittest.TestCase):
         self.assertIn('.config/woow-image/accounts/headscale-ngrok.ready', account.read_text())
         for unit in ('woow-first-boot-identity.service', 'woow-first-boot.service'):
             self.assertTrue((r / 'etc/systemd/system/multi-user.target.wants' / unit).is_symlink())
+        # delivered devices have no SSH: both units masked in the tree, the package stays
+        for unit in ('ssh.service', 'ssh.socket'):
+            self.assertEqual(os.readlink(r / 'etc/systemd/system' / unit), '/dev/null', unit)
+        for kept in ('usr/sbin/sshd', 'usr/lib/systemd/system/ssh.socket', 'usr/lib/systemd/system/ssh.service',
+                     'etc/ssh/sshd_config'):
+            self.assertTrue((r / kept).is_file(), kept)
+        self.assertTrue(report['ssh'].startswith('off: ssh.service and ssh.socket are masked'))
         record = json.loads((r / lib.SEAL_RECORD).read_text())
         self.assertEqual(record['state'], 'sealed')
+        self.assertEqual(record['ssh'], 'off')
         self.assertEqual(record['build_identity']['machine_id_sha256'], lib.sha256_bytes(BUILD_ID.encode()))
         self.assertEqual(len(record['build_identity']['ssh_host_key_sha256']), 1)
         self.assertEqual(record['build_identity']['rustdesk_id_sha256'], [lib.sha256_bytes(b'123456789')])
@@ -206,7 +221,8 @@ class SealTests(unittest.TestCase):
         self.assertEqual(failed, [])
         self.assertTrue(result['passed'])
         checks = {c['name']: c for c in result['checks']}
-        for name in ('not-booted', 'no-allow-new-images', 'journal-empty', 'snapd-device-identity', 'popcon-host-id'):
+        for name in ('not-booted', 'no-allow-new-images', 'journal-empty', 'snapd-device-identity',
+                     'package-absent:popularity-contest', 'ssh-masked', 'ssh-package-kept', 'removed:native-pi-update-history'):
             self.assertEqual(checks[name]['status'], 'pass', name)
 
     def test_seal_removes_new_scope_items(self):
@@ -387,25 +403,285 @@ class SealTests(unittest.TestCase):
         self.sealer().run()
         write(self.root, 'var/lib/snapd/device/private-keys-v1/abc', 'fake device key')
         write(self.root, 'var/lib/snapd/state.json', '{"data": {"auth": {"device": {"serial": "fake-serial"}}}}')
-        write(self.root, 'etc/popularity-contest.conf', 'MY_HOSTID="0123456789abcdef0123456789abcdef"\nPARTICIPATE="no"\n')
         result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
         self.assertTrue(result['passed'], result['failed'])
         checks = {c['name']: c for c in result['checks']}
         self.assertEqual(checks['snapd-device-identity']['status'], 'warn')
         self.assertIn('private-keys-v1 (not empty)', checks['snapd-device-identity']['detail'])
         self.assertIn('/var/lib/snapd/state.json', checks['snapd-device-identity']['detail'])
-        self.assertEqual(checks['popcon-host-id']['status'], 'warn')
-        self.assertIn('open release blocker', checks['popcon-host-id']['detail'])
+        self.assertIn('open blocker for an external release, accepted for internal images',
+                      checks['snapd-device-identity']['detail'])
         # names only: never a value
         text = json.dumps(result)
-        for value in ('fake-serial', 'fake device key', '0123456789abcdef0123456789abcdef'):
+        for value in ('fake-serial', 'fake device key'):
             self.assertNotIn(value, text)
-        # a state.json without a serial and a popcon file without a host ID are no finding
+        # a state.json without a serial is no finding
         write(self.root, 'var/lib/snapd/state.json', '{"data": {}}')
         (self.root / 'var/lib/snapd/device/private-keys-v1/abc').unlink()
-        write(self.root, 'etc/popularity-contest.conf', 'PARTICIPATE="no"\n')
         checks = {c['name']: c for c in verify.static_checks(verify.Context(self.root, user='woow', home=self.home))['checks']}
-        self.assertEqual((checks['snapd-device-identity']['status'], checks['popcon-host-id']['status']), ('pass', 'pass'))
+        self.assertEqual(checks['snapd-device-identity']['status'], 'pass')
+        # snapd is the only open release blocker left
+        manifest = json.loads((IMAGE / 'seal-manifest.json').read_text())
+        self.assertEqual([b['id'] for b in manifest['open_release_blockers']], ['snapd-device-identity'])
+
+    def test_popularity_contest_on_the_sealed_tree_fails_verification(self):
+        # build.py purges it (opt-in usage reports with a per-machine host ID); any trace fails the static check
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        name = 'package-absent:popularity-contest'
+        status = self.root / 'var/lib/dpkg/status'
+        other = 'Package: base-files\nStatus: install ok installed\nVersion: 13ubuntu10\n'
+        write(self.root, 'var/lib/dpkg/status', other)
+        self.assertTrue(verify.static_checks(context())['passed'])
+        traces = {
+            'etc/popularity-contest.conf': 'MY_HOSTID="0123456789abcdef0123456789abcdef"\nPARTICIPATE="no"\n',
+            'etc/cron.daily/popularity-contest': '#!/bin/sh\n',
+            'usr/sbin/popularity-contest': '#!/usr/bin/perl\n',
+            'etc/cron.d/popularity-contest': '# cron\n',
+        }
+        for rel, text in traces.items():
+            path = write(self.root, rel, text)
+            result = verify.static_checks(context())
+            self.assertIn(name, result['failed'], rel)
+            detail = next(c['detail'] for c in result['checks'] if c['name'] == name)
+            self.assertIn('/' + rel, detail)
+            self.assertIn('rebuild and seal again', detail)
+            self.assertNotIn('0123456789abcdef', json.dumps(result))  # names only
+            path.unlink()
+        for state, fails in (('install ok installed', True), ('deinstall ok config-files', True),
+                             ('install reinstreq half-installed', True), ('purge ok not-installed', False)):
+            status.write_text(other + '\nPackage: popularity-contest\nStatus: ' + state + '\nVersion: 1.77ubuntu1\n')
+            result = verify.static_checks(context())
+            self.assertEqual(name in result['failed'], fails, state)
+            if fails:
+                self.assertIn('dpkg status "' + state + '"', next(c['detail'] for c in result['checks'] if c['name'] == name))
+        # dpkg can list a package in more than one stanza (one per architecture): a stanza other than
+        # 'not-installed' counts in any position, here configuration files left behind
+        purged = '\nPackage: popularity-contest\nStatus: purge ok not-installed\nArchitecture: amd64\n'
+        left = '\nPackage: popularity-contest\nStatus: deinstall ok config-files\nArchitecture: i386\nVersion: 1.77ubuntu1\n'
+        for order, stanzas in (('not-installed first', (purged, left)), ('config-files first', (left, purged))):
+            status.write_text(other + ''.join(stanzas))
+            result = verify.static_checks(context())
+            self.assertIn(name, result['failed'], order)
+            self.assertIn('dpkg status "deinstall ok config-files"',
+                          next(c['detail'] for c in result['checks'] if c['name'] == name), order)
+        status.write_text(other + purged + purged.replace('amd64', 'i386'))
+        self.assertTrue(verify.static_checks(context())['passed'])  # not-installed in every stanza
+        status.write_text(other)
+        self.assertTrue(verify.static_checks(context())['passed'])
+
+    def test_piweb_must_replace_its_preview_keys_before_every_start(self):
+        # A known previewModeId skips Pi Web's password and origin checks. The image carries the build
+        # machine's values, so the kept Pi Web launcher must replace them before every start (Pi Web 0.25.0+).
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        name = 'piweb-preview-key-rotation'
+        check = lambda: next(c for c in verify.static_checks(context())['checks'] if c['name'] == name)
+        self.assertEqual(check()['status'], 'warn')  # no Pi Web in this tree: nothing to look at
+        self.assertIn('no Pi Web launcher at ~/.local/share/pi-agent/piweb/', check()['detail'])
+        package = self.home + '/.local/share/pi-agent/piweb/lib/node_modules/@agegr/pi-web'
+        rotating = ('const { preparePreviewSecrets } = require("./rotate-preview-secrets");\n'
+                    'function start(nextDir) {\n  if (!preparePreviewSecrets(nextDir)) return;\n  spawnNext();\n}\n')
+        launcher = write(self.root, package + '/bin/pi-web.js', rotating)
+        helper = write(self.root, package + '/bin/rotate-preview-secrets.js', 'module.exports = {};\n')
+        fake_id = 'not-a-real-preview-id-0000'
+        write(self.root, package + '/.next/server/preview-props.json', json.dumps({'previewModeId': fake_id}))
+        result = verify.static_checks(context())
+        self.assertTrue(result['passed'], result['failed'])
+        self.assertEqual(check()['status'], 'pass')
+        self.assertIn('before every start', check()['detail'])
+        self.assertNotIn(fake_id, json.dumps(result))  # the keys themselves are never read or shown
+        imported = 'const { preparePreviewSecrets } = require("./rotate-preview-secrets");\n'
+        older = {'no rotation (before 0.25.0)': 'function start(nextDir) {\n  spawnNext();\n}\n',
+                 'imported but never called': imported + 'spawnNext();\n',
+                 # only a call in the code rotates: comments are removed and strings emptied before the search
+                 'call commented out with //': imported + 'function start(nextDir) {\n'
+                                               '  // if (!preparePreviewSecrets(nextDir)) return;\n  spawnNext();\n}\n',
+                 'call inside a /* */ comment': imported + '/*\nfunction start(nextDir) {\n'
+                                                '  if (!preparePreviewSecrets(nextDir)) return;\n}\n*/\nspawnNext();\n',
+                 'call commented out after an unclosed /*': imported + 'spawnNext();\n/*\n'
+                                                            'if (!preparePreviewSecrets(nextDir)) return;\n',
+                 'call only in strings': imported + 'const help = `\n  if (!preparePreviewSecrets(nextDir)) return;\n`;\n'
+                                         'console.log("; preparePreviewSecrets(nextDir);");\nspawnNext();\n',
+                 'only a definition': 'function preparePreviewSecrets(nextDir) {\n  return true;\n}\nspawnNext();\n',
+                 'only a method of that name': 'class Rotator {\n  preparePreviewSecrets(nextDir) {\n    return true;\n'
+                                               '  }\n}\nspawnNext();\n'}
+        for case, text in older.items():
+            launcher.write_text(text)
+            result = verify.static_checks(context())
+            self.assertIn(name, result['failed'], case)
+            self.assertIn('needs Pi Web 0.25.0 or later', check()['detail'], case)
+        # comment and string markers elsewhere do not hide a real call statement
+        for case, text in {'a /* and a // inside strings and comments first':
+                           'const docs = "https://docs.example.test/*"; // see /* there\n' + rotating,
+                           'the guard on one line': imported + 'function start(nextDir) { '
+                                                    'if (!preparePreviewSecrets(nextDir)) return; spawnNext(); }\n',
+                           'a plain call statement': imported + 'preparePreviewSecrets(nextDir);\nspawnNext();\n',
+                           'an awaited call statement': imported + 'async function start(nextDir) {\n'
+                                                        '  await preparePreviewSecrets(nextDir);\n}\n'}.items():
+            launcher.write_text(text)
+            self.assertEqual(check()['status'], 'pass', case)
+        launcher.write_text(rotating)
+        helper.unlink()
+        self.assertIn(name, verify.static_checks(context())['failed'])  # the call has nothing to call
+        os.symlink('/opt/pi-web/rotate-preview-secrets.js', helper)  # leads to a missing file inside the tree
+        self.assertIn(name, verify.static_checks(context())['failed'])
+        write(self.root, 'opt/pi-web/rotate-preview-secrets.js', 'module.exports = {};\n')
+        self.assertEqual(check()['status'], 'pass')  # followed inside the tree, as the device sees it
+        # a versioned install: the package folder is a link to its versioned folder next to it
+        versioned = self.root / (package + '-0.25.0')
+        (self.root / package).rename(versioned)
+        os.symlink(versioned.name, self.root / package)
+        self.assertEqual(check()['status'], 'pass')
+        (self.root / package).unlink()  # an absolute link starts at the root of the device's disk, not this machine
+        os.symlink('/' + package + '-0.25.0', self.root / package)
+        self.assertEqual(check()['status'], 'pass')
+        (versioned / 'bin/pi-web.js').write_text(older['no rotation (before 0.25.0)'])
+        self.assertIn(name, verify.static_checks(context())['failed'])
+
+    def test_ssh_is_masked_in_the_tree_and_verify_static_requires_it(self):
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        units = self.root / 'etc/systemd/system'
+        result = verify.static_checks(context())
+        self.assertTrue(result['passed'], result['failed'])
+        checks = {c['name']: c for c in result['checks']}
+        self.assertEqual(checks['ssh-masked']['status'], 'pass')
+        self.assertIn('ssh.service and ssh.socket link to /dev/null', checks['ssh-masked']['detail'])
+        # the enable link stays: unmasking later restores the package's own state
+        self.assertEqual(os.readlink(units / 'sockets.target.wants/ssh.socket'), '/usr/lib/systemd/system/ssh.socket')
+        for unit in ('ssh.socket', 'ssh.service'):
+            mask = units / unit
+            mask.unlink()
+            result = verify.static_checks(context())
+            self.assertIn('ssh-masked', result['failed'], unit)
+            self.assertIn('not masked: ' + unit, next(c['detail'] for c in result['checks'] if c['name'] == 'ssh-masked'))
+            mask.symlink_to('/usr/lib/systemd/system/' + unit)  # enabled or linked, not masked
+            self.assertIn('ssh-masked', verify.static_checks(context())['failed'], unit)
+            mask.unlink()
+            mask.symlink_to('/dev/null')
+        self.assertTrue(verify.static_checks(context())['passed'])
+        # the package must stay so an engineer can turn SSH on for one device: a warning, not a failure
+        (self.root / 'usr/sbin/sshd').unlink()
+        result = verify.static_checks(context())
+        self.assertTrue(result['passed'], result['failed'])
+        check = next(c for c in result['checks'] if c['name'] == 'ssh-package-kept')
+        self.assertEqual(check['status'], 'warn')
+        self.assertIn('/usr/sbin/sshd', check['detail'])
+
+    def test_ssh_masks_are_links_never_systemctl_and_replace_a_local_unit_copy(self):
+        write(self.root, 'etc/systemd/system/ssh.service', '[Service]\nExecStart=/usr/sbin/sshd -D -o local\n')
+        calls = []
+
+        class Recorder:
+            dry_run = False
+
+            def run(self, args, **kw):
+                calls.append([str(a) for a in args])
+                raise AssertionError('seal of a test tree runs no command')
+
+        self.sealer(runner=Recorder()).run()
+        for unit in ('ssh.service', 'ssh.socket'):
+            self.assertEqual(os.readlink(self.root / 'etc/systemd/system' / unit), '/dev/null', unit)
+        self.assertEqual(calls, [])
+        # on the build machine too: the masks are written into the tree, never by systemctl, so the
+        # SSH session that runs seal keeps working until the power-off
+        (self.root / 'etc/systemd/system/ssh.socket').unlink()
+        sealer = self.sealer(runner=Recorder())
+        sealer.system = True
+        sealer.ssh_off('off')
+        self.assertEqual(os.readlink(self.root / 'etc/systemd/system/ssh.socket'), '/dev/null')
+        self.assertEqual(sealer.actions['ssh-off'], ['/etc/systemd/system/ssh.socket'])
+        self.assertEqual(calls, [])
+
+    def test_ssh_release_setting(self):
+        plan = json.loads((IMAGE / 'first-boot-plan.json').read_text())
+        self.assertEqual(plan['ssh']['delivered_devices'], 'off')  # decided 2026-12-27: no SSH by default
+        self.assertNotIn('ssh_host_keys', plan['identity'])
+        for wrong in ('no', '', None, True, 'OFF'):
+            changed = dict(plan, ssh={'delivered_devices': wrong})
+            with self.assertRaises(lib.Refusal) as refused:
+                self.sealer(plan=changed).run()
+            self.assertIn("ssh.delivered_devices must be 'off' or 'on'", str(refused.exception))
+            self.assertEqual((self.root / 'etc/machine-id').read_text().strip(), BUILD_ID)  # nothing changed
+        self.assertEqual((lib.ssh_setting(None, None), lib.ssh_setting({}, {}), lib.ssh_setting(plan, None)),
+                         ('off', 'off', 'off'))
+        self.assertEqual(lib.ssh_setting(dict(plan, ssh={'delivered_devices': 'on'}), {'ssh': 'off'}), 'off')  # seal wins
+        self.assertEqual(lib.ssh_setting(plan, {'ssh': 'on'}), 'on')
+        # 'on' keeps SSH: no masks, recorded, and verify static says so with a warning
+        report = self.sealer(plan=dict(plan, ssh={'delivered_devices': 'on'})).run()
+        self.assertFalse(lib.exists(self.root / 'etc/systemd/system/ssh.socket'))
+        self.assertFalse(lib.exists(self.root / 'etc/systemd/system/ssh.service'))
+        self.assertTrue(report['ssh'].startswith('on:'))
+        self.assertEqual(json.loads((self.root / lib.SEAL_RECORD).read_text())['ssh'], 'on')
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertTrue(result['passed'], result['failed'])
+        check = next(c for c in result['checks'] if c['name'] == 'ssh-masked')
+        self.assertEqual(check['status'], 'warn')
+        self.assertIn("release setting ssh 'on'", check['detail'])
+
+    def test_shared_pi_runtime_is_kept_and_its_update_history_removed(self):
+        pi = self.home + '/.local/share/pi-agent'
+        vendor = write(self.root, pi + '/shared-runtime/node_modules/jose/dist/node/esm/key/import.js', VENDOR_EXAMPLE)
+        write(self.root, pi + '/shared-runtime/src/runtime.mjs', 'export {}\n')
+        write(self.root, pi + '/.shared-helper-history/change-AbCdEf/plan.json', '{"steps": []}')
+        write(self.root, pi + '/.shared-helper-history/change-AbCdEf/before-helper.mjs', 'old helper\n')
+        write(self.root, pi + '/.shared-runtime-completed-XyZ123/update/helpers.json', '{}')
+        before = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertIn('removed:native-pi-update-history', before['failed'])
+        report = self.sealer().run()
+        self.assertTrue(report['kept']['native-pi-shared-runtime'])
+        self.assertEqual(report['actions']['native-pi-update-history'], 2)
+        self.assertFalse(lib.exists(self.root / pi / '.shared-helper-history'))
+        self.assertFalse(lib.exists(self.root / pi / '.shared-runtime-completed-XyZ123'))
+        self.assertEqual(vendor.read_text(), VENDOR_EXAMPLE)  # the runtime stays as it is
+        result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
+        self.assertTrue(result['passed'], result['failed'])
+        self.assertIn('~/.local/share/pi-agent/shared-runtime', verify.kept_program_dirs(
+            verify.Context(self.root, user='woow', home=self.home)))
+        # a new history folder left after sealing fails the check
+        write(self.root, pi + '/.shared-runtime-completed-later/update/helpers.json', '{}')
+        self.assertIn('removed:native-pi-update-history',
+                      verify.static_checks(verify.Context(self.root, user='woow', home=self.home))['failed'])
+
+    def test_a_symlinked_kept_program_tree_is_skipped_at_its_target_next_to_the_link(self):
+        # node -> node-v22.12.0-linux-x64 is the usual layout of a versioned install.
+        pi = self.root / self.home / '.local/share/pi-agent'
+        real = 'node-v22.12.0-linux-x64'
+        write(pi, real + '/lib/node_modules/npm/docs/config.md', VENDOR_EXAMPLE)
+        os.symlink(real, pi / 'node')
+        self.sealer().run()
+        self.assertTrue((pi / real / 'lib/node_modules/npm/docs/config.md').is_file())
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        result = verify.static_checks(context())
+        self.assertTrue(result['passed'], result['failed'])
+        self.assertIn('~/.local/share/pi-agent/' + real, verify.kept_program_dirs(context()))
+        # an absolute link is read inside the tree, the way the device sees it
+        (pi / 'node').unlink()
+        os.symlink('/' + self.home + '/.local/share/pi-agent/' + real, pi / 'node')
+        self.assertTrue(verify.static_checks(context())['passed'])
+        # the canary is still searched for in the target
+        left = write(pi, real + '/lib/left-behind.txt', 'build data ' + NEEDLE + '\n')
+        self.assertEqual(verify.static_checks(context())['failed'], ['canary-not-in-kept-files'])
+        left.unlink()
+        # a link never hides anything else: a folder elsewhere, the parent, a removed folder, a loop
+        write(self.root, self.home + '/.local/share/someapp/bundle/docs.md', VENDOR_EXAMPLE)
+        write(pi, 'data/notes.md', VENDOR_EXAMPLE)
+        for target in ('../someapp/bundle', '..', '.', 'data', 'node', '/' + self.home + '/.local/share/someapp/bundle',
+                       '../../../../../../../../' + self.home + '/.local/share/someapp/bundle'):
+            (pi / 'node').unlink()
+            os.symlink(target, pi / 'node')
+            result = verify.static_checks(context())
+            detail = next(c['detail'] for c in result['checks'] if c['name'] == 'secret-scan')
+            for rel in ('~/.local/share/someapp/bundle/docs.md', '~/.local/share/pi-agent/data/notes.md'):
+                self.assertIn(rel + ' [private-key]', detail, target)
+            self.assertEqual(verify.kept_program_dirs(context()), [], target)
+        # links are read inside the tree: '..' stops at its top, a loop resolves to nothing
+        self.assertEqual(lib.resolve_in_root(self.root, pi / 'node'), self.root / self.home / '.local/share/someapp/bundle')
+        (pi / 'node').unlink()
+        os.symlink('node', pi / 'node')
+        self.assertIsNone(lib.resolve_in_root(self.root, pi / 'node'))
+        self.assertIsNone(lib.resolve_in_root(self.root, self.outside / 'keep.txt'))  # not under the root
 
     def test_unsealed_tree_fails_static_verification(self):
         result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
@@ -498,6 +774,8 @@ class SealTests(unittest.TestCase):
         self.assertEqual((self.root / 'etc/machine-id').read_text().strip(), BUILD_ID)
         self.assertIn('/etc/machine-id', report['actions']['machine-id'])
         self.assertIn('~/.bash_history', report['actions']['shell-history'])
+        self.assertEqual(report['actions']['ssh-off'], ['/etc/systemd/system/ssh.service', '/etc/systemd/system/ssh.socket'])
+        self.assertFalse(lib.exists(self.root / 'etc/systemd/system/ssh.service'))
 
     def test_refuses_unmarked_tree_without_touching_it(self):
         (self.root / lib.TEST_ROOT_MARKER).unlink()
@@ -520,6 +798,127 @@ class SealTests(unittest.TestCase):
 
     def test_main_refuses_without_account(self):
         self.assertEqual(seal.main(['--root', str(self.root)]), 2)
+
+
+
+TCP_HEADER = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+
+
+def tcp_line(local, remote, state):
+    return f'   0: {local} {remote} {state} 00000000:00000000 00:00000000 00000000     0        0 1 1 0 100 0 0 10 0\n'
+
+
+class DynamicSshTests(unittest.TestCase):
+    """verify.py dynamic on a flashed device after its first boot: SSH stays off (release setting)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / 'device'
+        self.seal = {'state': 'booted', 'service_user': 'woow', 'uid': 1000, 'service_home': '/home/woow', 'ssh': 'off',
+                     'images': ['a' * 64], 'build_identity': {'ssh_host_key_sha256': [lib.sha256_bytes(b'AAAABUILD')]}}
+        write(self.root, lib.SEAL_RECORD, json.dumps(self.seal))
+        (self.root / 'etc/ssh').mkdir(parents=True)
+        write(self.root, 'etc/ssh/sshd_config', 'PasswordAuthentication no\n')
+        for unit in ('ssh.service', 'ssh.socket'):
+            (self.root / 'etc/systemd/system').mkdir(parents=True, exist_ok=True)
+            os.symlink('/dev/null', self.root / 'etc/systemd/system' / unit)
+        # Cockpit listens on 9090; this device is a client of some other machine's SSH (remote port 22)
+        write(self.root, 'proc/net/tcp', TCP_HEADER + tcp_line('00000000:2382', '00000000:0000', '0A') +
+              tcp_line('0A0200C0:D2F0', '076433C6:0016', '01'))  # 192.0.2.10 -> 198.51.100.7:22
+        write(self.root, 'proc/net/tcp6', TCP_HEADER + tcp_line('00000000000000000000000000000000:2382',
+                                                                '00000000000000000000000000000000:0000', '0A'))
+
+    def checks(self):
+        class Quiet:
+            def run(self, args, **kw):
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+        ctx = verify.Context(self.root, user='woow', home='home/woow', runner=Quiet())
+        return {c['name']: c for c in verify.dynamic_checks(ctx, http=lambda url: 200)['checks']}
+
+    def test_ssh_off_device_passes_the_ssh_checks(self):
+        checks = self.checks()
+        for name in ('ssh-masked', 'no-ssh-listener', 'ssh-host-keys-absent'):
+            self.assertEqual(checks[name]['status'], 'pass', name)
+        self.assertEqual(checks['no-ssh-listener']['detail'], 'nothing listens on TCP port 22')
+        self.assertNotIn('ssh-host-keys-new', checks)
+        self.assertEqual(verify.listening_tcp_ports(self.root), {9090})
+
+    def test_a_listener_on_port_22_or_an_unmasked_unit_fail_and_host_keys_warn(self):
+        tcp6 = self.root / 'proc/net/tcp6'
+        tcp6.write_text(tcp6.read_text() + tcp_line('00000000000000000000000000000000:0016',
+                                                    '00000000000000000000000000000000:0000', '0A'))
+        self.assertEqual(self.checks()['no-ssh-listener']['status'], 'fail')
+        tcp6.write_text(TCP_HEADER)
+        (self.root / 'proc/net/tcp').write_text(TCP_HEADER + tcp_line('00000000:0016', '00000000:0000', '0A'))
+        self.assertEqual(self.checks()['no-ssh-listener']['status'], 'fail')
+        (self.root / 'proc/net/tcp').unlink()
+        tcp6.unlink()
+        self.assertEqual(self.checks()['no-ssh-listener']['status'], 'warn')  # nothing to read: not a pass
+        (self.root / 'etc/systemd/system/ssh.socket').unlink()
+        check = self.checks()['ssh-masked']
+        self.assertEqual((check['status'], check['detail']), ('fail', 'not masked: ssh.socket'))
+        write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAANEW device\n')
+        # an openssh-server update creates keys on the device while both units stay masked: a warning
+        check = self.checks()['ssh-host-keys-absent']
+        self.assertEqual(check['status'], 'warn')
+        self.assertIn('1 host key files, none of them a build machine key: made on this device', check['detail'])
+
+    def test_each_unit_without_its_mask_fails(self):
+        units = self.root / 'etc/systemd/system'
+        for missing in (('ssh.socket',), ('ssh.service',), ('ssh.service', 'ssh.socket')):
+            for unit in missing:
+                (units / unit).unlink()
+            check = self.checks()['ssh-masked']
+            self.assertEqual((check['status'], check['detail']), ('fail', 'not masked: ' + ', '.join(missing)), missing)
+            for unit in missing:
+                os.symlink('/dev/null', units / unit)
+        # a local unit file instead of the mask is not a mask either
+        (units / 'ssh.service').unlink()
+        write(self.root, 'etc/systemd/system/ssh.service', '[Service]\nExecStart=/usr/sbin/sshd -D\n')
+        check = self.checks()['ssh-masked']
+        self.assertEqual((check['status'], check['detail']), ('fail', 'not masked: ssh.service'))
+
+    def test_a_build_machine_host_key_on_the_device_fails(self):
+        # capture refuses a disk with host keys, so this needs a copy by hand; ssh-keygen -A would keep the key
+        write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAABUILD build\n')
+        check = self.checks()['ssh-host-keys-absent']
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('host public keys from the build machine: 1 of 1;', check['detail'])
+        self.assertNotIn('AAAABUILD', check['detail'])
+        write(self.root, 'etc/ssh/ssh_host_rsa_key.pub', 'ssh-rsa AAAANEWRSA device\n')  # one more, made here
+        check = self.checks()['ssh-host-keys-absent']
+        self.assertEqual((check['status'], check['detail'].split(';')[0]),
+                         ('fail', 'host public keys from the build machine: 1 of 2'))
+        (self.root / 'etc/ssh/ssh_host_ed25519_key.pub').unlink()
+        check = self.checks()['ssh-host-keys-absent']
+        self.assertEqual(check['status'], 'warn')  # only keys made on this device are left
+        self.assertIn('none of them a build machine key', check['detail'])
+
+    def test_a_release_that_keeps_ssh_checks_for_new_host_keys(self):
+        write(self.root, lib.SEAL_RECORD, json.dumps(dict(self.seal, ssh='on')))
+        write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAANEW device\n')
+        checks = self.checks()
+        self.assertEqual(checks['ssh-host-keys-new']['status'], 'pass')
+        for name in ('ssh-masked', 'no-ssh-listener', 'ssh-host-keys-absent'):
+            self.assertNotIn(name, checks)
+        write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAABUILD build\n')
+        self.assertEqual(self.checks()['ssh-host-keys-new']['status'], 'fail')  # still the build machine key
+
+
+class AcceptanceChecklistTests(unittest.TestCase):
+    def test_both_languages_carry_the_same_item_ids(self):
+        import re
+        docs = IMAGE.parent / 'docs'
+        ids = {}
+        for name in ('golden-image-acceptance.md', 'golden-image-acceptance.zh-TW.md'):
+            ids[name] = re.findall(r'^\| ([A-K][0-9]+b?) \|', (docs / name).read_text(), re.M)
+        self.assertEqual(ids['golden-image-acceptance.md'], ids['golden-image-acceptance.zh-TW.md'])
+        english = ids['golden-image-acceptance.md']
+        self.assertEqual(len(english), len(set(english)))
+        for item in ('B9', 'C5', 'D7', 'D8', 'F15', 'F16'):  # popularity-contest and SSH off
+            self.assertIn(item, english)
 
 
 if __name__ == '__main__':

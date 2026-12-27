@@ -61,8 +61,8 @@ INTERNAL_ONLY = ('Contains woowtechbot with Google Antigravity: internal use onl
 CAPTURE_METHOD = 'filesystem-aware: e2image -ra for ext4 (free blocks as zeros), zeros outside partitions, GPT copied'
 
 GPT_SIGNATURE = b'EFI PART'
-ESP_TYPE = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
-BIOS_BOOT_TYPE = '21686148-6449-6E6F-744E-656564454649'
+ESP_TYPE = lib.ESP_TYPE
+BIOS_BOOT_TYPE = lib.BIOS_BOOT_TYPE
 MAX_ESP_BYTES = 4 * 1024 ** 3
 MAX_BIOS_BOOT_BYTES = 16 * 1024 ** 2
 EXT_MAGIC = 0xEF53
@@ -353,11 +353,23 @@ def capture_plan(stream, size, sector=None):
                           'The golden image supports the Ubuntu default layout only: one EFI system partition and '
                           'one ext4 root partition, no separate /home, /var or /boot. Reinstall the build machine '
                           'with that layout. Nothing was written.')
+    heads = {part['number']: read_at(stream, part['start'], min(part['length'], 4096)) for part in gpt['partitions']}
+    fat = [part for part in gpt['partitions'] if supers[part['number']] is None and is_vfat(heads[part['number']])]
+    other_fat = [part for part in fat if part['type'] != ESP_TYPE]
+    if len(fat) > 1 or other_fat:
+        # A FAT partition is copied whole (raw), deleted files included: only the EFI system
+        # partition, which holds boot files and nothing else, may be copied that way.
+        names = ', '.join(f'partition {part["number"]} (type {part["type"]})' for part in (other_fat or fat))
+        raise lib.Refusal(f'The disk has {len(fat)} FAT {"partition" if len(fat) == 1 else "partitions"}; '
+                          f'not allowed: {names}. A FAT partition is copied whole, deleted files included, so the '
+                          'golden image allows exactly one: the EFI system partition (GPT type ' + ESP_TYPE + '). '
+                          'Use the Ubuntu default layout (EFI system partition and one ext4 root partition) or remove '
+                          'the other FAT partition. Nothing was written.')
     add('raw', 0, 2 * ss, what='protective MBR and primary GPT header')
     add('raw', primary['entries_lba'] * ss, primary['entries_lba'] * ss + table_bytes, what='primary GPT entries')
     for part in gpt['partitions']:
         start, end = part['start'], part['start'] + part['length']
-        head = read_at(stream, start, min(part['length'], 4096))
+        head = heads[part['number']]
         info = supers[part['number']]
         label = f'partition {part["number"]}'
         if info is not None:
@@ -368,7 +380,7 @@ def capture_plan(stream, size, sector=None):
                 raise lib.Refusal(f'{label}: the ext file system is {problem}. Run "sudo e2fsck -f -p" on that partition '
                                   'from the live USB, then capture again.')
             add('ext', start, end, what=label + ' ext4', partition=part['number'], fs_bytes=info['fs_bytes'])
-        elif is_vfat(head) and part['length'] <= MAX_ESP_BYTES:
+        elif is_vfat(head) and part['type'] == ESP_TYPE and part['length'] <= MAX_ESP_BYTES:
             add('raw', start, end, what=label + ' EFI system partition (FAT)', partition=part['number'])
         elif part['type'] == BIOS_BOOT_TYPE and part['length'] <= MAX_BIOS_BOOT_BYTES:
             add('raw', start, end, what=label + ' BIOS boot partition', partition=part['number'])
@@ -897,7 +909,8 @@ def main(argv=None):
                      help='Lab only: capture a seal record without a build canary (the manifest says so)')
     cap.add_argument('--dry-run', action='store_true',
                      help='Run every refusal check, plan the copy, check the file systems, the seal record and the '
-                          'traces of a start; write nothing')
+                          'traces of a start; write nothing. The canary check (searching the copied stream for the '
+                          'build canary) only runs during a real capture, so a dry run cannot prove the copy clean')
     ver = sub.add_parser('verify')
     ver.add_argument('--image', required=True, type=Path)
     ver.add_argument('--manifest', type=Path)
@@ -936,7 +949,9 @@ def main(argv=None):
                     print(json.dumps({'would_capture': facts['device'], 'size_bytes': plan['size'],
                                       'release': seal.get('release'), 'output': str(args.output),
                                       'seal_state': seal.get('state'), 'started_since_seal': False,
-                                      'canary_check': needle is not None, 'layout': plan_summary(plan)}, indent=2))
+                                      'canary_check': needle is not None,
+                                      'canary_search': 'runs only during a real capture (the copied stream is searched)',
+                                      'layout': plan_summary(plan)}, indent=2))
                     return 0
                 raw_sha, raw_bytes = capture(args.device, plan, args.output, args.level, needle)
             finally:

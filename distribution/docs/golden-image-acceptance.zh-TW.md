@@ -22,7 +22,7 @@
 | A5 | 體檢 | `python3 distribution/image/preflight.py` | 顯示 `Preflight passed` |
 | A6 | 映像檔材料 | 材料硬碟已接上；大小和校驗碼跟該版本的 `materials.json` 一致 | 全部一致 |
 | A7 | 程式版本 | `git rev-parse HEAD`、`git status` | 跟發佈說明寫的版本一樣，而且沒有未存的修改 |
-| A8 | 硬碟配置 | `findmnt -n -o SOURCE,FSTYPE /`、`ls /sys/firmware/efi`、`swapon --show`、`lsblk -f /dev/<硬碟>` | 系統分割區是 ext4、直接在分割區上（沒有 `/dev/mapper`）；UEFI 開機；交換空間是檔案（TYPE `file`）；硬碟上只有一個 EFI 分割區（vfat）和唯一一個 ext2/3/4 分割區，也就是系統分割區（沒有另外切 `/home`、`/var` 或 `/boot`）；體檢的 `uefi`、`root-ext4-partition`、`one-ext-partition`、`no-swap-partition` 都通過 |
+| A8 | 硬碟配置 | `findmnt -n -o SOURCE,FSTYPE /`、`ls /sys/firmware/efi`、`swapon --show`、`lsblk -f /dev/<硬碟>` | 系統分割區是 ext4、直接在分割區上（沒有 `/dev/mapper`）；UEFI 開機；交換空間是檔案（TYPE `file`）；硬碟上只有一個 EFI 分割區（vfat，也是唯一的 FAT 分割區）和唯一一個 ext2/3/4 分割區，也就是系統分割區（沒有另外切 `/home`、`/var` 或 `/boot`），除此之外最多只有一個 BIOS boot 分割區；體檢的 `uefi`、`root-ext4-partition`、`one-ext-partition`、`fat-only-efi-partition`、`no-other-partitions`、`no-swap-partition` 都通過 |
 | A9 | 體檢不能被跳過（反向測試，在任何體檢不過的機器上） | `python3 distribution/image/build.py --allow-pending --only mark-build-machine --temporary-sudo` | 顯示 `REFUSED: Preflight refused ...`；沒有產生 `/etc/woow-image/build-machine.json`，也沒有 `/etc/sudoers.d/woow-image-build` |
 
 ## B. 安裝
@@ -37,6 +37,7 @@
 | B6 | 第一次開機程式已裝但還沒啟用 | `systemctl is-enabled woow-first-boot.service` | 顯示 `disabled`；有 `/etc/woow-image/image.json` |
 | B7 | 安裝紀錄檔是私密的 | `ls -l ~/.local/state/woow-image/build/logs` | 只有服務帳號自己能讀 |
 | B8 | 暗號紙條已放好 | `plant-canary` 步驟完成；`sudo python3 -m json.tool /etc/woow-image/canary.json` | 檔案存在，有 `needle_reversed` 和五個位置（Podman 密鑰、設定檔、系統紀錄、刪掉的容器、root 的檔案） |
+| B9 | popularity-contest 已移除 | `purge-unneeded-packages` 步驟完成；`dpkg-query -W -f='${Status}\n' popularity-contest` | 步驟記錄為完成；dpkg 說沒有這個套件，或顯示 `not-installed`（不可以是 `installed` 或 `config-files`） |
 
 ## C. 清場（seal）
 
@@ -46,19 +47,22 @@
 | C2 | 先看要刪哪些東西 | `sudo python3 distribution/image/seal.py --dry-run` | 清單裡沒有不該刪的檔案，檢查人同意 |
 | C3 | 執行清場 | `sudo python3 distribution/image/seal.py --yes-seal-this-build-machine --poweroff` | 報告寫 `mode: build-machine`，`warnings` 是空的或已說明；自動關機 |
 | C4 | 在別台會拒絕（反向測試，在測試用虛擬機或燒錄前的第二號機） | 在沒有標記的機器上執行 `sudo python3 distribution/image/seal.py --user woow` | 顯示 `REFUSED`，什麼都沒改 |
+| C5 | 清場是最後一個用 SSH 的步驟 | 清場報告裡的 `ssh` 那一行；關機後只在備用機的螢幕或開機隨身碟上操作 | 報告寫著 `off: ssh.service and ssh.socket are masked ...`；清場後沒有再用 SSH 對備用機執行任何指令（D7 會確認封鎖） |
 
 ## D. 清場檢查和翻模（備用機用 Ubuntu 開機隨身碟開機）
 
 | 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
 | --- | --- | --- | --- |
-| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明（出貨前必須解決的項目見 D6）；其中包含 `netplan-reset`、`cloud-init-off`、`swap-cleared`、`no-password-hashes`、`removed:podman-database`、`canary-recorded`、`canary-not-in-kept-files`、`not-booted`、`journal-empty`、`no-allow-new-images`、`removed:installer-system-backups`、`secret-scan`（它的說明會寫有幾個保留的程式資料夾，也就是標成 `skip-program-files` 的保留項目，沒有做金鑰格式掃描；暗號檢查仍然涵蓋它們） |
+| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明（出貨前必須解決的項目見 D6）；其中包含 `netplan-reset`、`cloud-init-off`、`swap-cleared`、`no-password-hashes`、`removed:podman-database`、`canary-recorded`、`canary-not-in-kept-files`、`not-booted`、`journal-empty`、`no-allow-new-images`、`removed:installer-system-backups`、`removed:native-pi-update-history`、`ssh-masked`、`package-absent:popularity-contest`、`piweb-preview-key-rotation`、`secret-scan`（它的說明會寫有幾個保留的程式資料夾，也就是標成 `skip-program-files` 的保留項目，沒有做金鑰格式掃描；暗號檢查仍然涵蓋它們） |
 | D2 | 硬碟使用中時會拒絕（反向測試） | `/mnt` 還掛著時執行 `capture.py capture --dry-run` | 顯示 `REFUSED ... in use` |
-| D3 | 翻模計畫 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst --dry-run` | 列出的配置：分割表和 EFI 分割區是 `raw`（原樣複製）、系統分割區是唯一的 `ext`（只複製用到的資料），其餘是 `zero`；`canary_check: true` |
+| D3 | 翻模計畫 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst --dry-run` | 列出的配置：分割表和 EFI 分割區是 `raw`（原樣複製）、系統分割區是唯一的 `ext`（只複製用到的資料），其餘是 `zero`；`canary_check: true`（真正的暗號搜尋只在正式翻模時做，見 D3b） |
 | D3b | 翻模 | 同一個指令拿掉 `--dry-run` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json`；說明檔寫著 `canary_checked: true`、`canary_found: false`、`seal_state: "sealed"`、`started_since_seal_checked: true` |
 | D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>`（如果母片所在的硬碟放不下「硬碟用到的部分再加 1 GiB」的暫存副本，加上 `--work-dir <有空間的資料夾>`） | `passed: true`、`canary_absent: true`、`disk_checked: true`、`seal_state: "sealed"`、`started_since_seal: false`、`boot_traces: []`；母片資料夾和暫存資料夾裡沒有留下 `.woow-verify-*` 檔 |
 | D4b | 另外再找一次暗號 | 把說明檔裡 `canary.needle_reversed` 倒過來就是 `<暗號>`；`zstd -dc <母片檔> \| grep -c -a -F '<暗號>'` | 顯示 `0` |
 | D5 | 「只限內部」標記 | 打開說明檔（manifest） | 寫著 `internal_only: true`；檔案只放在公司內部 |
-| D6 | **出貨前必須解決：** snapd 的裝置身分、popularity-contest 的主機編號 | 看 D1 輸出裡的 `snapd-device-identity` 和 `popcon-host-id`（只列名稱，不顯示內容） | 只有在 `seal.py` 加上審核過、並在備用機上實測過的重設方法，而且兩項都顯示 `pass`，或老闆對這一版書面同意例外，才算通過。顯示 `warn` 又沒有書面例外，母片就不能出貨 |
+| D6 | **對外發佈前必須解決：** snapd 的裝置身分 | 看 D1 輸出裡的 `snapd-device-identity`（只列名稱，不顯示內容） | 公司內部用的母片：`warn` 可以接受，等在真正做母片的機器上實測過重設方法；請記錄下來。對外發佈：只有在 `seal.py` 加上審核過、並在備用機上實測過的重設方法，而且這項顯示 `pass`，或老闆書面同意例外，才算通過；顯示 `warn` 又沒有書面例外，就不能對外發佈 |
+| D7 | 母片裡的 SSH 已封鎖（版本設定 `ssh`，預設關閉） | 看 D1 輸出裡的 `ssh-masked`、`ssh-package-kept`、`ssh-host-keys-absent`；卸載前執行 `ls -l /mnt/etc/systemd/system/ssh.service /mnt/etc/systemd/system/ssh.socket` | 三項都 `pass`；兩個檔案都是指向 `/dev/null` 的捷徑 |
+| D8 | 母片裡沒有 popularity-contest | 看 D1 輸出裡的 `package-absent:popularity-contest` | `pass` |
 
 ## E. 燒到第二台 N100（`<A>` 用開機隨身碟開機）
 
@@ -86,13 +90,15 @@
 | F12 | 帳號設定好後，需要帳號的服務可以啟動 | 設定一個帳號，例如用這台自己的 ngrok 帳號設定 `headscale-ngrok`；用服務帳號執行：`mkdir -p ~/.config/woow-image/accounts && touch ~/.config/woow-image/accounts/headscale-ngrok.ready`、`systemctl --user start headscale-ngrok.service`、`systemctl --user show -p ConditionResult -p ActiveState headscale-ngrok.service`、`ls ~/.config/systemd/user/headscale-ngrok.service.d/`（系統服務：用 sudo 建立 `/etc/woow-image/accounts/<編號>.ready`，再 `sudo systemctl start <服務>`） | `ConditionResult=yes`、`ActiveState=active`；第一次開機的閘門檔 `05-woow-first-boot-gate.conf` 已經不在；只剩帳號閘門檔 `10-woow-account-gate.conf`（條件已經滿足） |
 | F13 | 清場紀錄顯示「已開機」 | `sudo python3 /usr/local/lib/woow-image/first-boot.py status`；F7 | `seal_state: "booted"`；F7 的 `seal-state-booted` 通過 |
 | F14 | 開過機的硬碟不能翻模（反向測試，F2 之後做） | 正常關機後，`<A>` 改用開機隨身碟開機，插上放母片的硬碟；執行 `sudo python3 <隨身硬碟>/woow-image/capture.py capture --device /dev/<A 的硬碟> --output <隨身硬碟>/must-not-exist.img.zst --min-output-free-gib 0 --dry-run`，再拿掉 `--dry-run` 執行一次 | 兩次都顯示 `REFUSED: This disk has started since it was sealed (seal state 'booted'; found: ...)`，結束碼 2；`<隨身硬碟>/must-not-exist.img.zst` 和 `.partial` 都不存在 |
+| F15 | 交給客戶的機器沒有 SSH | `systemctl is-enabled ssh.socket ssh.service`；`ss -ltn 'sport = :22'`；`ls /etc/ssh/ssh_host_*`；F7 | 兩個服務都顯示 `masked`；沒有程式在 22 號連接埠等連線；剛完成第一次開機時沒有主機金鑰檔；F7 裡 `ssh-masked`、`no-ssh-listener`、`ssh-host-keys-absent` 都通過（之後更新 SSH 程式時，套件會產生主機金鑰，但 SSH 仍然封鎖；那時 `ssh-host-keys-absent` 會顯示警告；如果主機金鑰是做母片那台的金鑰，它會判定不合格） |
+| F16 | 可以替單一台機器打開 SSH（選做，用測試機，做完要重新燒錄） | 照說明文件「交給客戶的機器不開 SSH」那一節：`sudo systemctl unmask ssh.service ssh.socket`、`sudo ssh-keygen -A`（SSH 仍然關著：`ss -ltn 'sport = :22'` 看不到任何東西）、`sudo systemctl enable --now ssh.socket`；從另一台電腦連線 | 主機金鑰已產生（記下指紋），SSH 可以登入；`verify.py dynamic` 剛好是 `ssh-masked`、`no-ssh-listener` 兩項不合格、`ssh-host-keys-absent` 顯示警告；交給客戶前重新燒錄 |
 
 ## G. 身分和密碼（`<A>` 對 `<B>`、對備用機）
 
 | 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
 | --- | --- | --- | --- |
 | G1 | 機器身分編號 | A 和 B 都看 `cat /etc/machine-id` | 兩台不同；F7 的 `machine-id-new` 通過 |
-| G2 | SSH 主機金鑰 | `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` | A、B、備用機三者的指紋都不同 |
+| G2 | SSH 主機金鑰 | 在 A 和 B 上執行 `ls /etc/ssh/ssh_host_*`；只有保留 SSH 的版本才執行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` | 剛完成第一次開機時，A 和 B 都沒有主機金鑰檔（預設不開 SSH）；保留 SSH 的版本：A、B、備用機三者的指紋都不同 |
 | G3 | 主機名稱 | `hostname` | `woow-` 加六個字元；A、B 不同 |
 | G4 | RustDesk | `sudo rustdesk --get-id` | A、B 的 ID 不同；交機資料裡的密碼可以連線 |
 | G5 | 服務密碼 | `podman secret ls --format '{{.Name}} {{.ID}}'`、`sha256sum ~/.config/*/*.env` | 名稱一樣，但 ID 和指紋在 A、B 上都不同 |
