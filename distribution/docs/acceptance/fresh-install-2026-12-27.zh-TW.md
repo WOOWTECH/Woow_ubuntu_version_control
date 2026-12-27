@@ -12,7 +12,9 @@
 
 1. **準備**（`prepare-runner.sh`）：rootless Podman `4.9.3+ds1-1ubuntu0.2`（版本鎖記錄的版本）、
    netavark、aardvark-dns、`systemd --user` 底下的 Quadlet，開啟 linger。使用者的 systemd 沒在跑、
-   沒有 Quadlet、網路後端不是 netavark，或 runner 上已經有容器或 Quadlet 單元，job 就停下來。
+   沒有 Quadlet、網路後端不是 netavark，或 runner 上已經有容器或 Quadlet 單元，job 就停下來。從 head
+   `deebc1f891ea` 起，Podman 套件版本不完全等於版本鎖、容器儲存不在預設路徑，或 cgroup 不是 v2 加 systemd
+   管理，也會停下來；之前的 head 只把這三項記成事實，第 1 到 5 輪全部 29 個 job 記錄的三項都符合。
 2. **映像**（`seed-images.py`，必要步驟 `seed-images`）：版本鎖記錄的公開映像一律**用鎖定的
    digest** 拉取，映像 ID 必須和版本鎖相同。版本鎖記錄為「從公開 repo 在本機建置」的映像，由套件
    自己的安裝流程在 job 裡從鎖定的提交建置。私有映像一個都不拉。
@@ -41,6 +43,8 @@
 - 第 4 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315>（head `63fd1973441c`）：omnigent 再跑 4 台全新 runner，並在它的容器裡放
   名稱解析探測（診斷資料；結果仍由 install 步驟決定）。
 - 第 5 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52120121946>（head `817a4cf684ee`）：omnigent 發現背後的 bridge MAC 實驗；沒有重跑任何套件。
+- 第 6 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122509044>（head `deebc1f891ea`）：在另一台全新 runner 上再跑一次 bridge MAC 實驗，同時端到端檢查
+  更嚴格的 runner 準備步驟（通過：Podman = 版本鎖、預設儲存路徑、cgroup v2 加 systemd）。
 
 | 套件（job） | Repo | 提交 | 結果 | Job | 證明它的步驟 |
 | --- | --- | --- | --- | --- | --- |
@@ -110,10 +114,10 @@ install.sh 在跑 smoke 檢查之前就以結束碼 1 停止。
 **原因。** 分兩部分。
 
 - 觸發條件在平台（見下方「平台發現」；失敗的那幾輪沒有記錄 MAC，所以這個判斷依據的是時間點、失敗的
-  特徵、第 4 輪在 runner 加入時看到的 MAC 改變，以及第 5 輪每次都能重現的實驗）：`omnigent-runner`
+  特徵、第 4 輪在 runner 加入時看到的 MAC 改變，以及第 5、6 輪每次都能重現的實驗）：`omnigent-runner`
   最後加入 `omnigent` 網路。在 netavark 1.4.0 上，它的網卡可能變成網路 bridge 的 MAC 位址；
   `omnigent-server` 對閘道（aardvark-dns 回應名稱查詢的地方）的 ARP 項目仍記著舊的 MAC，於是它的名稱
-  查詢都得不到回應，直到 ARP 項目更新為止：第 5 輪刻意改變 MAC 時是 23 到 32 秒（4 次改變 4 次都發生，
+  查詢都得不到回應，直到 ARP 項目更新為止：第 5、6 輪刻意改變 MAC 時是 15 到 32 秒（8 次改變 8 次都發生，
   錯誤同樣是 `Temporary failure in name resolution`）。
   伺服器既有的資料庫連線是容器直接連容器，不經過閘道，所以 `/health` 照樣回 200。
 - 套件本身：`scripts/install.sh`（第 222 到 239 行）等到 `/health` 回 200 就執行一次 admin-sync；
@@ -133,12 +137,12 @@ install.sh 在跑 smoke 檢查之前就以結束碼 1 停止。
    結束碼 0 結束（smoke 17 項全過）。
 
 不含套件程式碼、每次都會發生的平台部分：在同一種 runner 上跑
-`distribution/ci/fresh-install/bridge-mac-experiment.sh`（第 5 輪）：bridge 的 MAC 每改變一次，
-執行中的容器就有 23 到 32 秒得不到名稱查詢的回應。
+`distribution/ci/fresh-install/bridge-mac-experiment.sh`（第 5、6 輪）：bridge 的 MAC 每改變一次，
+執行中的容器就有 15 到 32 秒得不到名稱查詢的回應。
 
 **建議修法（給套件負責人；這個 repo 沒有做任何修改）。** 在 admin-sync 裡，對暫時性的連線錯誤
 （SQLSTATE 為空、08001、08003 或 08006 的 OperationalError，也就是套件測試夾具已經在重試的那組）
-重試最多約 120 秒（遠超過 23 到 32 秒的那段時間）；或在 admin-sync 之前，先等到 `omnigent-server`
+重試最多約 120 秒（遠超過 15 到 32 秒的那段時間）；或在 admin-sync 之前，先等到 `omnigent-server`
 裡能解析 `omnigent-postgres` 並且連得上。
 
 **對新裝置的影響。** 只要 runner 加入時改變了 bridge 的 MAC（這裡 8 次全新安裝中有 3 次），第一次
@@ -172,7 +176,7 @@ install.sh 在跑 smoke 檢查之前就以結束碼 1 停止。
 ## 平台發現：容器加入網路時，可能讓其他容器約半分鐘查不到名稱
 
 這不是套件缺陷：來源是 Ubuntu 24.04 內附、參考機也在跑的 netavark `1.4.0-4`。它就是缺陷 1 的觸發
-條件。下面分三步列出證據（第 3 到 5 輪），最後說明它對 omnigent 以外的影響。
+條件。下面分三步列出證據（第 3 到 6 輪），最後說明它對 omnigent 以外的影響。
 
 ### 實驗：容器加入時的名稱解析（第 3 輪）
 
@@ -214,7 +218,7 @@ static mac on bridge interface」）：Linux 核心讓 bridge 使用它所有連
 更新為止（上游回報的情況大約 100 秒）。Ubuntu 24.04 內附的是 netavark `1.4.0-4`，也就是參考機在跑的
 版本。加入的容器會不會改變 MAC，取決於它網卡的隨機 MAC，這和「有些全新安裝會失敗、有些不會」相符。
 
-### 刻意改變 bridge 的 MAC（第 5 輪）
+### 刻意改變 bridge 的 MAC（第 5、6 輪）
 
 第 5 輪的 job [experiment-bridge-mac](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52120121946/job/161163070316)（`bridge-mac-experiment.sh`；用鎖定
 digest 的公開映像，不含套件程式碼；`azure` runner）：同樣的探測容器，同時在 rootless 網路命名空間裡改變
@@ -231,10 +235,15 @@ bridge 的 MAC（`ip link set dev <bridge> address`）：兩次改成沒有任�
 | `b1` 改成 `a2` | +0.2 秒 | +28.7 秒 | 57（27） |
 | `a2` 改成 `b2` | +0.5 秒 | +23.0 秒 | 45（15） |
 
-**結果：bridge 的 MAC 每改變一次（4 次中 4 次），執行中的容器就有 23 到 32 秒得不到名稱查詢的回應。**
-這段時間裡的查詢不是在 20 秒後以 `gaierror: [Errno -3] Temporary failure in name resolution` 失敗
-（和 omnigent 失敗時的錯誤相同），就是要等 5 到 15 秒才有回應。探測容器對閘道的 ARP 項目，是在回應恢復時
-才換成新的 MAC。
+第 6 輪的 job [experiment-bridge-mac](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122509044/job/161171174170)（同一個腳本，換一台全新 runner，`aws` 那一群；
+`arp_notify` 和鄰居設定相同）：每次改變都再次讓查詢中斷；第一次得到回應分別在 +16.0 秒（`a1`）、+15.2 秒
+（`b1`）、+16.7 秒（`a2`）和 +14.8 秒（`b2`）；有 4 次查詢以同樣的錯誤失敗，每次改變約 30 次查詢要等 5 到
+15 秒才有回應。
+
+**結果：bridge 的 MAC 每改變一次（兩台 runner 共 8 次中 8 次），執行中的容器就有 15 到 32 秒得不到名稱
+查詢的回應。** 這段時間裡的查詢不是在 20 秒後以 `gaierror: [Errno -3] Temporary failure in name
+resolution` 失敗（和 omnigent 失敗時的錯誤相同），就是要等 5 到 15 秒才有回應。探測容器對閘道的 ARP
+項目，是在回應恢復時才換成新的 MAC。
 
 ### 對 omnigent 以外的影響（給負責人參考；這裡沒有做任何決定或修改）
 

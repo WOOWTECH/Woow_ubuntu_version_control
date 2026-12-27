@@ -15,7 +15,10 @@ harness and the per-package entries: [`distribution/ci/fresh-install/`](../../ci
 1. **Prepare** (`prepare-runner.sh`): rootless Podman `4.9.3+ds1-1ubuntu0.2` (the version the lock
    records), netavark, aardvark-dns, Quadlet under `systemd --user`, linger on. The job stops
    unless the user manager runs, Quadlet is present, the network backend is netavark and the runner
-   has no container and no Quadlet unit.
+   has no container and no Quadlet unit. From head `deebc1f891ea` it also stops unless the Podman
+   package is exactly the lock's version, container storage is at the default path and cgroups are
+   v2 with the systemd manager; earlier heads recorded these as facts, and all 29 jobs of runs 1 to 5
+   recorded all three as met.
 2. **Images** (`seed-images.py`, required step `seed-images`): every public image the lock records
    for the package is pulled **by its locked digest**; the image ID must equal the lock's. Images
    the lock records as local builds of public repositories are built in the job by the package's
@@ -48,6 +51,9 @@ passes" in the [harness README](../../ci/fresh-install/README.md)).
   probes inside its containers (diagnostic data; the install step still decides).
 - Run 5: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52120121946> (head `817a4cf684ee`): the bridge MAC experiment behind the omnigent finding; no
   package re-run.
+- Run 6: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122509044> (head `deebc1f891ea`): the bridge MAC experiment again on another fresh runner,
+  and the end-to-end check of the stricter runner preparation (it passed: Podman = lock, default
+  storage, cgroups v2 with systemd).
 
 | Package (job) | Repository | Commit | Result | Job | Steps that prove it |
 | --- | --- | --- | --- | --- | --- |
@@ -123,11 +129,12 @@ and install.sh exited 1 before its smoke checks.
 
 - Trigger, in the platform (see "Platform finding" below; the failing runs recorded no MAC data,
   so this rests on the timing, the failure signature, the MAC change run 4 saw at the runner's
-  join and run 5's deterministic reproduction): `omnigent-runner` joins the `omnigent` network
+  join and the deterministic reproduction of runs 5 and 6): `omnigent-runner` joins the `omnigent` network
   last. With netavark 1.4.0 its interface can become the network bridge's MAC address;
   `omnigent-server` keeps the old MAC in its ARP entry of the gateway, where aardvark-dns answers,
-  and its name lookups get no answer until that entry is refreshed: 23 to 32 s when the change
-  was made on purpose in run 5 (4 changes of 4, the same `Temporary failure in name resolution`).
+  and its name lookups get no answer until that entry is refreshed: 15 to 32 s when the change
+  was made on purpose in runs 5 and 6 (8 changes of 8, the same `Temporary failure in name
+  resolution`).
   The server's existing database connections go from container to container, not through the
   gateway, so `/health` keeps answering 200.
 - In the package: `scripts/install.sh` (lines 222 to 239) waits for `/health` 200 and then runs
@@ -149,12 +156,12 @@ and install.sh exited 1 before its smoke checks.
    exits 0 (smoke 17 of 17).
 
 The platform part without package code, deterministic:
-`distribution/ci/fresh-install/bridge-mac-experiment.sh` on the same kind of runner (run 5): each
-change of the bridge MAC leaves a running container without name answers for 23 to 32 s.
+`distribution/ci/fresh-install/bridge-mac-experiment.sh` on the same kind of runner (runs 5 and 6):
+each change of the bridge MAC leaves a running container without name answers for 15 to 32 s.
 
 **Suggested fix (for the package owner; nothing was changed in that repository).** In admin-sync,
 retry transient connection errors (OperationalError with SQLSTATE none, 08001, 08003 or 08006: the
-set the package's test fixture already retries) for up to about 120 s, well beyond the 23 to 32 s
+set the package's test fixture already retries) for up to about 120 s, well beyond the 15 to 32 s
 window; or, before admin-sync, wait until `omnigent-postgres` resolves and accepts a connection from
 inside `omnigent-server`.
 
@@ -191,7 +198,7 @@ exit 1 on every run until a container exists.
 ## Platform finding: a joining container can cut name lookups for about half a minute
 
 Not a package defect: it comes from netavark `1.4.0-4`, the version Ubuntu 24.04 ships and the
-reference machine runs. It is the trigger of defect 1. Evidence in three steps (runs 3 to 5),
+reference machine runs. It is the trigger of defect 1. Evidence in three steps (runs 3 to 6),
 then what it means beyond omnigent.
 
 ### Experiment: name lookups while a container joins (run 3)
@@ -242,7 +249,7 @@ version the reference machine runs. Whether a join changes the MAC depends on th
 the joining container's interface, which fits a failure that hits some fresh installs and not
 others.
 
-### The bridge MAC change, made on purpose (run 5)
+### The bridge MAC change, made on purpose (runs 5 and 6)
 
 Run 5, job [experiment-bridge-mac](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52120121946/job/161163070316) (`bridge-mac-experiment.sh`; public
 images by the locked digests, no package code; `azure` runner): the same probe, while the bridge's
@@ -260,10 +267,16 @@ probe after 5 s, 3 unicast probes).
 | `b1` to `a2` | +0.2 s | +28.7 s | 57 (27) |
 | `a2` to `b2` | +0.5 s | +23.0 s | 45 (15) |
 
-**Result: every change of the bridge MAC (4 of 4) left the running container without name answers
-for 23 to 32 s.** Lookups in that window failed after 20 s with `gaierror: [Errno -3] Temporary
-failure in name resolution`, the error of the omnigent failures, or were answered only after 5 to
-15 s. The probe's ARP entry of the gateway switched to the new MAC when the answers came back.
+Run 6, job [experiment-bridge-mac](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122509044/job/161171174170) (the same script on another fresh runner,
+`aws` fleet; same `arp_notify` and neighbour settings): every change cut lookups again; the first
+answer came back at +16.0 s (`a1`), +15.2 s (`b1`), +16.7 s (`a2`) and +14.8 s (`b2`); 4 lookups
+failed with the same error, about 30 per change were answered only after 5 to 15 s.
+
+**Result: every change of the bridge MAC (8 of 8, on two runners) left the running container
+without name answers for 15 to 32 s.** Lookups in that window failed after 20 s with
+`gaierror: [Errno -3] Temporary failure in name resolution`, the error of the omnigent failures,
+or were answered only after 5 to 15 s. The probe's ARP entry of the gateway switched to the new
+MAC when the answers came back.
 
 ### What it means beyond omnigent (for the owner; nothing was decided or changed)
 
