@@ -44,8 +44,11 @@ Files:
 | `emqx-hand-edit.txt` | the reference machine's hand-made EMQX unit lines (resolved upstream by PR #18) |
 | `expected-cockpit-after.sha256` | the 5 installed files of release 2026.12.27.1 (public file hashes) |
 | `requirements-playwright.txt` | hash-pinned test tooling for the Nextcloud package's own Office browser test |
+| `office_edit.py` | the harness's own Office test: a new ODT opens in Collabora, typed text is saved back (waits for Collabora instead of reading the word count at once) |
 
 CI only: the scripts change the machine they run on (apt, sudo, users, systemd --user, podman). Nothing from a
 real device goes into this run: public repositories at pinned commits, public images by digest, Node.js by its
 published checksum, throwaway credentials generated in the job and masked. The artifact holds logs and JSON only
-(retention 7 days).
+(retention 7 days); Nextcloud's short-lived WOPI access tokens are redacted from the collected logs as well.
+
+Acceptance record of the green run: `distribution/docs/acceptance/update-path-2026-12-27.md` (and `.zh-TW.md`).

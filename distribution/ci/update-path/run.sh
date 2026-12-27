@@ -645,7 +645,6 @@ office_test() { # office_test <checkout> <label>: the package's own browser test
     if (cd "$1" && "$WORK/pw/bin/python" tests/office_browser.py) >"$RES/office-browser-$2-$n.log" 2>&1; then rc=0; else rc=$?; fi
     printf 'attempt %s: exit %s\n' "$n" "$rc"
     tail -n 6 "$RES/office-browser-$2-$n.log"
-    [[ ! -f /tmp/nextcloud-office-editor-missing.png ]] || cp /tmp/nextcloud-office-editor-missing.png "$RES/office-$2-$n.png"
     ((rc != 0)) || return 0
     sleep 5
   done
@@ -653,6 +652,20 @@ office_test() { # office_test <checkout> <label>: the package's own browser test
   podman logs --since 10m nextcloud-office 2>&1 | sed -E 's/(access_token(_ttl)?=)[^&" ]+/\1<redacted>/g' \
     | tail -n 300 >"$RES/office-collabora-$2.log" || true
   grep -iE 'wopi|error|fail' "$RES/office-collabora-$2.log" | tail -n 15 || true
+  return "$rc"
+}
+
+office_edit_test() { # office_edit_test <label>: the harness's own edit-and-save test (waits for Collabora; 2 attempts)
+  local rc n
+  for n in 1 2; do
+    if "$WORK/pw/bin/python" "$HERE/office_edit.py" "$1-$n" >"$RES/office-edit-$1-$n.json" 2>"$RES/office-edit-$1-$n.log"
+    then rc=0; else rc=$?; fi
+    printf 'attempt %s: exit %s\n' "$n" "$rc"
+    cat "$RES/office-edit-$1-$n.json"
+    ((rc != 0)) || return 0
+    tail -n 5 "$RES/office-edit-$1-$n.log"
+    sleep 5
+  done
   return "$rc"
 }
 
@@ -672,6 +685,15 @@ phase_office_before() {
   else
     # Not a gate: the update path itself does not depend on it; after the update the same test is then informational.
     info office-before 'Office browser baseline did not pass (the Office test after the update becomes informational)' "$out"
+  fi
+  if out=$(office_edit_test before 2>&1); then rc=0; else rc=$?; fi
+  printf '%s\n' "$out"
+  if ((rc == 0)); then
+    touch "$WORK/office-edit-baseline.ok"
+    rec add --phase office-before --name 'Office edit test (harness): a new ODT opens in Collabora, typed text is saved back to Nextcloud' \
+      --rc 0 --detail "$out"
+  else
+    info office-before 'Office edit test (harness) did not pass before the update (after the update it becomes informational)' "$out"
   fi
   gate office-before
 }
@@ -758,6 +780,16 @@ sys.exit(1 if bad else 0)
 PY
 }
 
+sudo_asks_password() { # sudo_asks_password <account>: sudo -n refuses because a password is required
+  local out
+  if out=$(sudo -u "$1" -H sudo -n true 2>&1); then
+    echo 'no password asked'
+    return 1
+  fi
+  printf '%s\n' "$out"
+  [[ $out == *'password is required'* ]]
+}
+
 phase_step1() {
   local script=$HERE/owner-sudo-step.sh sum rc paste=$WORK/owner-paste.txt
   read -r sum _ <"$HERE/owner-sudo-step.sha256"
@@ -766,6 +798,10 @@ phase_step1() {
   check step1-pre 'the owner block is paste-safe' paste_safe "$script"
   check step1-pre "$ADMIN still cannot read the owner's home" bash -c \
     "if sudo -u '$ADMIN' -H test -r '$HOME'; then echo readable; exit 1; fi; echo 'not readable'"
+  # From here on the second account's sudo asks for its password (sudo group, as on the reference machine); the
+  # terminal types it at the prompt.
+  sudo rm -f "/etc/sudoers.d/90-$ADMIN"
+  check step1-pre "$ADMIN's sudo now asks for its password" sudo_asks_password "$ADMIN"
   gate step1-pre || return 1
   sudo cat /etc/cockpit/cockpit.conf >"$WORK/cockpit.conf.before-step1"
   # Exactly what the owner pastes: the heredoc around the reviewed block (owner-sudo-step.md).
@@ -775,8 +811,8 @@ phase_step1() {
   say "step 1: the owner block pasted into an interactive shell of $ADMIN (a terminal, like Cockpit's)"
   # The paste reaches the second account's shell only through the terminal (ptypaste.py plays xterm.js: bracketed
   # paste, then Enter); that account reads no file of the owner's home. Its closing `exit $?` carries the status.
-  if sudo python3 -I "$HERE/ptypaste.py" --user "$ADMIN" --paste "$paste" --timeout 1100 \
-    >"$RES/owner-terminal.log" 2>"$WORK/ptypaste.err"; then
+  if sudo python3 -I "$HERE/ptypaste.py" --user "$ADMIN" --paste "$paste" --password-file "$PRIV/cockpit-login-password" \
+    --timeout 1100 >"$RES/owner-terminal.log" 2>"$WORK/ptypaste.err"; then
     rc=0
   else
     rc=$?
@@ -816,6 +852,10 @@ phase_check1() {
   check check1 "the pasted block exited 0 in $ADMIN's terminal" same_value 0 "$(cat "$WORK/step1.rc")"
   check check1 '1 log written to /var/log/woow-owner-step, root:adm mode 640' bash -c \
     "test -s '$log' && cat '$WORK/owner-log.path' && grep -qx '640 root adm' '$WORK/owner-log.stat' && cat '$WORK/owner-log.stat'"
+  check check1 "sudo asked for $ADMIN's password once and the terminal typed it" bash -c \
+    "grep -F 'sudo asked for the password; typed it once' '$RES/owner-terminal-driver.txt' && grep -F 'sudo password prompts: 1' '$RES/owner-terminal-driver.txt'"
+  check check1 'the typed password is not in the terminal transcript (sudo does not echo it)' bash -c \
+    "if grep -qF -f '$PRIV/cockpit-login-password' '$RES/owner-terminal.log'; then echo 'found'; exit 1; fi; echo 'not found'"
   check check1 'the terminal shows the same RESULT block' bash -c \
     "grep -F 'cockpit  installed 2026.12.27.1' '$RES/owner-terminal.txt' | tail -n 1"
   check check1 'RESULT cockpit: installed 2026.12.27.1, verified, no drift' owner_result "$log" 'cockpit  ' \
@@ -1053,6 +1093,13 @@ phase_check3() {
     local rc=0 out
     out=$(office_test "$dir" after 2>&1) || rc=$?
     info check3 "Office browser test after the update (rc $rc; the baseline did not pass, so informational)" "$out"
+  fi
+  if [[ -f $WORK/office-edit-baseline.ok ]]; then
+    check check3 'Office edit test (harness) after the update: a new ODT opens, typed text is saved back' office_edit_test after
+  else
+    local erc=0 eout
+    eout=$(office_edit_test after 2>&1) || erc=$?
+    info check3 "Office edit test (harness) after the update (rc $erc; its baseline did not pass, so informational)" "$eout"
   fi
   check check3 'Nextcloud file intact' nc_file_intact
   check check3 'Nextcloud user ci-user1 still exists' podman exec -u www-data nextcloud-app php occ user:info ci-user1

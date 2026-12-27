@@ -10,10 +10,17 @@ harness). They are never printed; the ::add-mask:: workflow command itself is no
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 
 MIN_LEN = 6  # shorter fragments (CSV headers, "false") would mangle the logs without protecting anything
+# Short-lived tokens the services make during the run (Nextcloud's WOPI access tokens in the access log lines):
+# useless once the runner is gone, redacted all the same.
+TOKEN_PATTERNS = (
+    (re.compile(rb'(access_token(?:_ttl)?=)[^&"\s]+'), rb'\1<redacted>'),
+    (re.compile(rb'("access_token"\s*:\s*")[^"]+'), rb'\1<redacted>'),
+)
 
 
 def podman_secret_values():
@@ -60,6 +67,8 @@ def scrub_tree(root, secrets):
             new = data
             for secret in secrets:
                 new = new.replace(secret.encode('utf-8'), b'***')
+            for pattern, replacement in TOKEN_PATTERNS:
+                new = pattern.sub(replacement, new)
             if new != data:
                 with open(path, 'wb') as handle:
                     handle.write(new)
