@@ -4,6 +4,9 @@
 #   - every podman secret value, the credential keys of the env files and the MCP admins'
 #     /data/config.json credentials are registered with ::add-mask:: and replaced by *** in
 #     the log files before anything is printed or uploaded;
+#   - IPv4 addresses other than 127.0.0.1 become <ip> in every log; journal and container logs
+#     also lose long mixed-case tokens (replaced by ***);
+#   - if any credential source cannot be read, no log is printed or kept (the step fails);
 #   - the environment is never printed, podman inspect is never dumped (env-type secrets).
 # CI only (throwaway runner).
 set -uo pipefail
@@ -13,18 +16,24 @@ LOGS=$OUT/logs
 VALUES=$RUNNER_TEMP/credential-values # outside the artifact directory; never printed
 mkdir -p "$LOGS" "$VALUES"
 chmod 700 "$VALUES"
+uid=$(id -u)
+unreadable=()
 
 # ---- 1. credential values ------------------------------------------------------------------------
 i=0
 while read -r name; do
   [[ -n $name ]] || continue
   i=$((i + 1))
-  podman secret inspect --showsecret --format '{{.SecretData}}' "$name" >"$VALUES/secret-$i" 2>/dev/null || true
-done < <(podman secret ls --format '{{.Name}}' 2>/dev/null)
+  if ! podman secret inspect --showsecret --format '{{.SecretData}}' "$name" >"$VALUES/secret-$i" 2>/dev/null; then
+    unreadable+=("podman secret $name")
+  fi
+done < <(podman secret ls --format '{{.Name}}')
 while read -r c; do
   [[ -n $c ]] || continue
-  podman exec "$c" cat /data/config.json >"$VALUES/config-$c.json" 2>/dev/null || true
-done < <(podman ps --format '{{.Names}}' 2>/dev/null | grep -- '-mcp-admin$')
+  if ! podman exec "$c" cat /data/config.json >"$VALUES/config-$c.json" 2>/dev/null; then
+    unreadable+=("/data/config.json of $c")
+  fi
+done < <(podman ps -a --format '{{.Names}}' | grep -- '-mcp-admin$')
 python3 -I - "$VALUES" "$HOME/.config" <<'EOF' >"$VALUES/list"
 import json, re, sys
 from pathlib import Path
@@ -78,12 +87,12 @@ echo "masked $(wc -l <"$VALUES/list") generated credential values"
   podman network ls --format '{{.Name}}'
   podman secret ls --format '{{.Name}}'
   echo '== Quadlet files'
-  ls -l "$HOME/.config/containers/systemd" 2>/dev/null
+  ls -l "$HOME/.config/containers/systemd"
   echo '== user units'
-  ls -l "$HOME/.config/systemd/user" 2>/dev/null
-  systemctl --user list-units --all --plain --no-legend --no-pager 2>/dev/null | grep -v -E '^(sys-|dev-|proc-)' | head -n 300
+  ls -l "$HOME/.config/systemd/user"
+  systemctl --user list-units --all --plain --no-legend --no-pager | grep -v -E '^(sys-|dev-|proc-)' | head -n 300
   echo '== disk'
-  df -h / /mnt 2>/dev/null
+  df -h / /mnt
   free -m
 } >"$LOGS/diagnostics.log" 2>&1
 units=()
@@ -93,15 +102,27 @@ done
 for f in "$HOME"/.config/systemd/user/*.service "$HOME"/.config/systemd/user/*.timer; do
   [[ -e $f ]] && units+=("$(basename "$f")")
 done
+# journalctl --user-unit run through sudo matches root's UID, not the runner user's: match the
+# user manager's unit field and the user's UID explicitly (container output included: conmon
+# runs in the unit's cgroup).
 for u in "${units[@]}"; do
-  sudo journalctl --no-pager -o short-iso -n 300 --user-unit "$u" >"$LOGS/journal-$u.log" 2>&1 || true
+  sudo journalctl --no-pager -o short-iso -n 300 "_UID=$uid" "_SYSTEMD_USER_UNIT=$u" >"$LOGS/journal-$u.log" 2>&1
 done
+while read -r c; do
+  [[ -n $c ]] || continue
+  podman logs --tail 300 "$c" >"$LOGS/container-$c.log" 2>&1
+done < <(podman ps -a --format '{{.Names}}')
+# Container networking messages of this user (netavark, aardvark-dns).
+sudo journalctl --no-pager -o short-iso "_UID=$uid" | grep -i -E 'aardvark|netavark' | tail -n 200 \
+  >"$LOGS/journal-container-network.log"
 
 # ---- 3. scrub, then print ----------------------------------------------------------------------
 python3 -I - "$VALUES/list" "$LOGS" <<'EOF'
-import json, sys
+import json, re, sys
 from pathlib import Path
 values = [json.loads(line) for line in open(sys.argv[1])]
+IPV4 = re.compile(r'(?<![0-9.])(?!127\.0\.0\.1(?![0-9]))(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])')
+TOKEN = re.compile(r'(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])')
 for path in Path(sys.argv[2]).rglob('*'):
     if not path.is_file():
         continue
@@ -109,9 +130,20 @@ for path in Path(sys.argv[2]).rglob('*'):
     clean = data
     for v in values:
         clean = clean.replace(v, '***')
+    clean = IPV4.sub('<ip>', clean)
+    if path.name.startswith(('journal-', 'container-')):
+        clean = TOKEN.sub('***', clean)
     if clean != data:
         path.write_text(clean)
 EOF
+if ((${#unreadable[@]})); then
+  # Something generated a credential this step could not read: its value might be in the logs
+  # unmasked. Keep only result.json and the step list; print no log.
+  mkdir -p "$RUNNER_TEMP/withheld-logs"
+  mv "$LOGS" "$RUNNER_TEMP/withheld-logs/"
+  printf 'cannot read %s: logs withheld (not printed, not kept)\n' "${unreadable[@]}" >&2
+  exit 1
+fi
 for f in "$LOGS"/*.log; do
   [[ -e $f ]] || continue
   echo "::group::$(basename "$f") (last 250 lines)"

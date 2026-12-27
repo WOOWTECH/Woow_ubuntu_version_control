@@ -15,7 +15,9 @@ state=$HOME/.local/state/podman-hc-watchdog
 img=docker.io/nginxinc/nginx-unprivileged:1.29.3-alpine
 fail=0
 probe() { python3 -I -c 'import socket, sys; s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(sys.argv[1])' "$sock" 2>/dev/null; }
-reexecs() { grep -c 'daemon-reexec: ok' "$state/actions.log" 2>/dev/null || true; }
+reexecs() { # how many successful daemon-reexec the watchdog has logged (0 before its first action)
+  if [[ -f $state/actions.log ]]; then grep -c 'daemon-reexec: ok' "$state/actions.log"; else echo 0; fi
+}
 has_timer() { # has_timer <container>: podman's transient healthcheck timer <id>.timer is active
   local id
   id=$(podman inspect --format '{{.Id}}' "$1") || return 1
@@ -23,7 +25,7 @@ has_timer() { # has_timer <container>: podman's transient healthcheck timer <id>
 }
 check() { if "${@:2}"; then echo "PASS $1"; else echo "FAIL $1"; fail=1; fi; }
 start_probe() {
-  podman run -d --name "$1" --health-cmd 'wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1' \
+  podman run -d --name "$1" --health-cmd 'wget -q -O /dev/null http://127.0.0.1:8080/' \
     --health-interval 15s "$img" >/dev/null
 }
 
@@ -37,7 +39,9 @@ check 'private socket answers before the break' probe
 
 before=$(reexecs)
 how='systemd-analyze --user verify with the live XDG_RUNTIME_DIR'
-systemd-analyze --user verify "$HOME/.config/systemd/user/podman-hc-watchdog.service" >/dev/null 2>&1 || true
+# The break attempt itself is not a check: only the socket state after it matters.
+systemd-analyze --user verify "$HOME/.config/systemd/user/podman-hc-watchdog.service" >/dev/null 2>&1
+echo "systemd-analyze exit status $? (break attempt, not a check)"
 healed=no
 for i in $(seq 1 150); do
   if (($(reexecs) > before)); then healed=yes; break; fi
@@ -74,6 +78,7 @@ sleep 5
 check 'healthcheck timer for a container started after the heal' has_timer hc-probe-after
 check 'earlier container still has its timer' has_timer hc-probe-before
 echo '--- actions.log'
-cat "$state/actions.log" 2>/dev/null || true
-podman rm -f hc-probe-before hc-probe-after >/dev/null 2>&1 || true
+if [[ -f $state/actions.log ]]; then cat "$state/actions.log"; else echo '(none)'; fi
+# Cleanup only (not a check); a failure here is printed and does not change the result.
+podman rm -f hc-probe-before hc-probe-after >/dev/null 2>&1 || echo 'cleanup: podman rm -f failed'
 exit "$fail"

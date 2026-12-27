@@ -31,7 +31,7 @@ def sh(args):
 
 
 def unit_state(unit):
-    out = sh(['systemctl', '--user', 'show', unit, '-p', 'ActiveState,SubState,Result,LoadState']).stdout
+    out = sh(['systemctl', '--user', 'show', unit, '-p', 'ActiveState,SubState,Result,LoadState,NRestarts']).stdout
     return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
 
 
@@ -101,7 +101,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     lock = json.loads((ROOT / 'distribution/releases/2026.12.27-rc1/lock.json').read_text())
     spec = json.loads((HERE / 'packages.json').read_text())['packages'][args.package]
-    result = {'package': args.package, 'repo': spec['repo'], 'images_note': spec.get('images', ''),
+    result = {'package': args.package, 'job': os.environ.get('JOB_NAME', args.package),
+              'repo': spec['repo'], 'images_note': spec.get('images', ''),
               'not_covered': spec.get('not_covered', []), 'checks': {}, 'problems': []}
     for name, key in (('package.json', 'source'), ('images.json', 'images')):
         path = out / name
@@ -139,7 +140,8 @@ def main():
         unit = unit_state(rec['unit'])
         lock_id = lock['containers'].get(name, {}).get('image_id')
         entry = {'unit': rec['unit'], 'unit_active': unit.get('ActiveState') == 'active',
-                 'unit_state': f"{unit.get('ActiveState')}/{unit.get('SubState')}", 'in_lock': lock_id is not None}
+                 'unit_state': f"{unit.get('ActiveState')}/{unit.get('SubState')}", 'in_lock': lock_id is not None,
+                 'unit_restarts': unit.get('NRestarts')}  # recorded, not judged (some wait for a peer)
         if st is None:
             entry['container'] = 'missing'
             result['problems'].append(f'{name}: container missing')
@@ -198,8 +200,8 @@ def main():
     for item in spec.get('http', []):
         code = http_status(item['url'])
         answers[item['url']] = code
-        expect = item['expect']
-        ok = isinstance(code, int) and (expect == 'any' or code in expect)
+        expect = item['expect']  # a list of accepted status codes
+        ok = isinstance(code, int) and code in expect
         if not ok:
             result['problems'].append(f'{item["url"]}: {code} (expected {expect})')
     result['checks']['http'] = answers
@@ -210,7 +212,7 @@ def main():
         result['problems'].append('no step ran')
     result['result'] = 'pass' if not required_failed and not result['problems'] and steps else 'fail'
     (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-    print(json.dumps({k: result[k] for k in ('package', 'result', 'required_steps_failed', 'problems')}, indent=2))
+    print(json.dumps({k: result[k] for k in ('package', 'job', 'result', 'required_steps_failed', 'problems')}, indent=2))
     for name, entry in units.items():
         print(f"{name}: unit {entry['unit_state']}, running={entry.get('running')}, health={entry.get('health')}, "
               f"image {entry.get('image_id')} lock {entry.get('lock_image_id', '-')} ({entry.get('image_source', 'not in lock')})")

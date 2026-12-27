@@ -33,12 +33,21 @@ print(value if isinstance(value, str) else json.dumps(value))
 EOF
 }
 
-step() { # step <name> <required yes|no> <command...>
+stamp() { # prefix every line with the UTC time (milliseconds), to line logs up with the watchers
+  python3 -I -u -c '
+import sys, datetime
+for raw in iter(sys.stdin.buffer.readline, b""):
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S.%f")[:-3]
+    sys.stdout.write(now + " " + raw.decode("utf-8", "replace"))
+    sys.stdout.flush()'
+}
+
+step() { # step <name> <required yes|no> <command...>: rc = the command's exit status
   local name=$1 required=$2 start rc
   shift 2
   start=$(date +%s)
-  "$@" >"$LOGS/$name.log" 2>&1 </dev/null
-  rc=$?
+  "$@" 2>&1 </dev/null | stamp >"$LOGS/$name.log"
+  rc=${PIPESTATUS[0]}
   python3 -I -c 'import json, sys; print(json.dumps({"step": sys.argv[1], "required": sys.argv[2] == "yes", "rc": int(sys.argv[3]), "seconds": int(sys.argv[4]), "command": sys.argv[5]}))' \
     "$name" "$required" "$rc" "$(($(date +%s) - start))" "$*" >>"$STEPS"
   printf 'step %-28s rc=%s (%ss)%s\n' "$name" "$rc" "$(($(date +%s) - start))" "$([[ $required == no ]] && echo ' [informational]')"
@@ -114,8 +123,8 @@ recipe_n8n() {
   # README: the first run creates ~/.config/n8n/n8n.env and stops; review it; run again.
   step install-first-run yes bash "$SRC/scripts/install.sh" || return
   # The reference machine runs queue mode with a webhook processor (release installer settings).
-  env_set "$HOME/.config/n8n/n8n.env" EXECUTIONS_MODE queue
-  env_set "$HOME/.config/n8n/n8n.env" N8N_QUEUE_WEBHOOK_PROCESSOR true
+  step env-queue-mode yes env_set "$HOME/.config/n8n/n8n.env" EXECUTIONS_MODE queue || return
+  step env-webhook-processor yes env_set "$HOME/.config/n8n/n8n.env" N8N_QUEUE_WEBHOOK_PROCESSOR true || return
   step install yes bash "$SRC/scripts/install.sh"
 }
 
@@ -128,8 +137,8 @@ recipe_emqx() {
 
 recipe_homeassistant() {
   step install-first-run yes bash "$SRC/scripts/install.sh" --with-matter --without-mcp || return
-  env_set "$HOME/.config/homeassistant/homeassistant.env" HA_PRIVILEGED false
-  env_set "$HOME/.config/homeassistant/homeassistant.env" HA_TZ Asia/Taipei
+  step env-unprivileged yes env_set "$HOME/.config/homeassistant/homeassistant.env" HA_PRIVILEGED false || return
+  step env-timezone yes env_set "$HOME/.config/homeassistant/homeassistant.env" HA_TZ Asia/Taipei || return
   step install yes bash "$SRC/scripts/install.sh" --with-matter --without-mcp
 }
 
@@ -155,8 +164,31 @@ recipe_odoo() {
   step install yes bash "$SRC/scripts/install.sh" --accept-defaults --set WOOW_ODOO_GATEWAY_ENABLED=True
 }
 
+omnigent_watch() { # omnigent_watch <log name>: probe DNS and new DB connections in the background
+  rm -f "$OUT/watch.stop"
+  python3 -I "$HERE/omnigent-db-watch.py" "$LOGS/$1.log" "$OUT/watch.stop" 1500 &
+  WATCH_PID=$!
+}
+omnigent_unwatch() {
+  touch "$OUT/watch.stop"
+  wait "$WATCH_PID"
+}
+
 recipe_omnigent() {
+  local rc
+  omnigent_watch watch-install
   step install yes bash "$SRC/scripts/install.sh" --yes
+  rc=$?
+  omnigent_unwatch
+  step diagnose no bash "$HERE/omnigent-diagnose.sh" "$SRC"
+  if ((rc != 0)); then
+    # The package's documented recovery: run install.sh again (it converges). Informational: the
+    # first run above decides the result; this shows whether a re-run on the same host completes.
+    omnigent_watch watch-install-rerun
+    step install-rerun no bash "$SRC/scripts/install.sh" --yes
+    omnigent_unwatch
+  fi
+  return "$rc"
 }
 
 recipe_opendesign() {
@@ -183,6 +215,11 @@ recipe_mcp-edge() {
 }
 
 recipe_hc-watchdog() {
+  # Reproduction (informational, expected rc=1): on a host without any container the watchdog
+  # refuses to decide ("podman ps -a listed no container"), so install.sh's own smoke fails there.
+  step empty-host-dry-run no python3 -I "$SRC/bin/podman-hc-watchdog" --dry-run
+  # A delivered device runs the watchdog next to its applications' containers.
+  step workload-container yes bash "$HERE/workload-container.sh" || return
   step install yes bash "$SRC/scripts/install.sh" || return
   step heal-test yes bash "$HERE/watchdog-heal-test.sh"
 }

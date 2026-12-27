@@ -13,12 +13,20 @@ c = json.load(sys.stdin).get("connection", {})
 print("yes" if not c.get("kubeconfig") and str(c.get("in_cluster", "false")).lower() != "true" else "no")')
 echo "cluster configured: $([[ $unconfigured == yes ]] && echo no || echo yes)"
 [[ $unconfigured == yes ]] || exit 1
+# Poll /healthz for up to about 60 s; an unreadable answer counts as "not yet", never as a pass.
 for _ in $(seq 1 30); do
-  mcp=$(curl -fsS --max-time 10 "http://127.0.0.1:$port/healthz" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("mcp", ""))' 2>/dev/null || true)
-  echo "healthz mcp=$mcp"
+  if mcp=$(curl -fsS --max-time 10 "http://127.0.0.1:$port/healthz" \
+    | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("mcp", ""))' 2>/dev/null); then
+    echo "healthz mcp=$mcp"
+  else
+    mcp=''
+    echo 'healthz: no readable answer yet'
+  fi
   if [[ $mcp == not_running ]]; then
-    bash "$src/products/deploy/manage.sh" k8s smoke && exit 0
+    bash "$src/products/deploy/manage.sh" k8s smoke
+    exit $?
   fi
   sleep 2
 done
+echo 'the k8s admin never reported mcp=not_running' >&2
 exit 1

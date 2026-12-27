@@ -32,14 +32,18 @@ want_podman=podman
 if apt-cache madison podman 2>/dev/null | awk -F'|' '{gsub(/ /,"",$2); print $2}' | grep -qxF "$lock_podman"; then
   want_podman="podman=$lock_podman"
 fi
+# netavark + aardvark-dns: containers of one package reach each other by name. Ubuntu 24.04 only
+# recommends aardvark-dns, so it is named explicitly (a delivered device has both).
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades \
-  "$want_podman" uidmap slirp4netns fuse-overlayfs dbus-user-session git curl jq openssl python3 \
-  iproute2 >>"$OUT/logs/prepare-apt.log" 2>&1
+  "$want_podman" netavark aardvark-dns uidmap slirp4netns fuse-overlayfs dbus-user-session git curl \
+  jq openssl python3 iproute2 >>"$OUT/logs/prepare-apt.log" 2>&1
 have_podman=$(dpkg-query -W -f='${Version}' podman)
 fact podman_package "$have_podman"
 fact podman_lock "$lock_podman"
 fact podman_matches_lock "$([[ $have_podman == "$lock_podman" ]] && echo yes || echo no)"
 fact podman_version "$(podman --version)"
+fact netavark_package "$(dpkg-query -W -f='${Version}' netavark)"
+fact aardvark_dns_package "$(dpkg-query -W -f='${Version}' aardvark-dns)"
 fact systemd_version "$(systemctl --version | head -n1)"
 fact cgroup_fs "$(stat -fc %T /sys/fs/cgroup)"
 
@@ -98,14 +102,18 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus
   echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"
   echo "DBUS_SESSION_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS"
 } >>"$GITHUB_ENV"
+# The user manager must settle within 30 s. "degraded" (a unit of the runner image failed) is let
+# through here; checks.py fails the job for any failed user unit afterwards.
+manager=''
 for _ in $(seq 1 30); do
-  systemctl --user is-system-running --quiet 2>/dev/null && break
-  [[ $(systemctl --user is-system-running 2>/dev/null || true) == degraded ]] && break
+  if manager=$(systemctl --user is-system-running 2>/dev/null); then break; fi
+  [[ $manager == degraded ]] && break
   sleep 1
 done
-systemctl --user start dbus.socket 2>/dev/null || true
+fact user_manager "$manager"
+[[ $manager == running || $manager == degraded ]] || { echo "the user manager is '$manager', not running" >&2; exit 1; }
+systemctl --user start dbus.socket
 fact linger "$(loginctl show-user "$user" -p Linger --value)"
-fact user_manager "$(systemctl --user is-system-running 2>/dev/null || true)"
 
 # ---- rootless user namespaces (Ubuntu 24.04 AppArmor restriction) ----------------------------
 if podman unshare true >"$OUT/logs/prepare-userns.log" 2>&1; then
@@ -115,11 +123,20 @@ else
   podman unshare true
   fact userns "apparmor_restrict_unprivileged_userns=0"
 fi
-systemctl --user enable --now podman.socket >/dev/null 2>&1 || true
-podman info --format '{{.Store.GraphRoot}} {{.Host.CgroupManager}} {{.Host.CgroupsVersion}} {{.Host.NetworkBackend}}' \
-  | { read -r graph manager cgv net; fact graphroot_default "$([[ $graph == "$store/storage" ]] && echo yes || echo "no:$graph")"; fact cgroup_manager "$manager"; fact cgroups "$cgv"; fact network_backend "$net"; } \
-  || fact podman_info failed
-fact quadlet "$( [[ -e /usr/lib/systemd/user-generators/podman-user-generator ]] && echo present || echo missing)"
-fact containers_before "$(podman ps -aq | wc -l)"
-fact quadlets_before "$(ls "$HOME/.config/containers/systemd" 2>/dev/null | wc -l)"
+systemctl --user enable --now podman.socket >/dev/null
+info=$(podman info --format '{{.Store.GraphRoot}} {{.Host.CgroupManager}} {{.Host.CgroupsVersion}} {{.Host.NetworkBackend}}')
+read -r graph cgmanager cgv net <<<"$info"
+fact graphroot_default "$([[ $graph == "$store/storage" ]] && echo yes || echo "no:$graph")"
+fact cgroup_manager "$cgmanager"
+fact cgroups "$cgv"
+fact network_backend "$net"
+[[ $net == netavark ]] || { echo "network backend is '$net', not netavark" >&2; exit 1; }
+[[ -e /usr/lib/systemd/user-generators/podman-user-generator ]] || { echo 'Quadlet generator missing' >&2; exit 1; }
+fact quadlet present
+containers=$(podman ps -aq)
+fact containers_before "$(grep -c . <<<"$containers")"
+[[ -z $containers ]] || { echo 'the runner already has containers; not a clean host' >&2; exit 1; }
+[[ ! -d $HOME/.config/containers/systemd || -z $(ls -A "$HOME/.config/containers/systemd") ]] \
+  || { echo 'the runner already has Quadlet units; not a clean host' >&2; exit 1; }
+fact quadlets_before 0
 echo 'runner prepared'

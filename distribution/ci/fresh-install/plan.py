@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print the GitHub Actions matrix of fresh-install jobs (one per package entry).
+"""Print the GitHub Actions matrix of fresh-install jobs (one per package entry and repeat).
 
 Which entries run: the --only list (workflow_dispatch input), else run-only.txt next to this
 file (one id per line, # comments; empty = every entry). Packages that already passed are not
@@ -29,8 +29,14 @@ def main():
     if unknown:
         raise SystemExit('unknown package ids: ' + ', '.join(unknown))
     ids = wanted or list(packages)
-    include = [{'id': i, 'disk': packages[i].get('disk', 'normal'),
-                'timeout': int(packages[i].get('timeout', 60))} for i in ids]
+    include = []
+    for i in ids:
+        # "repeat": n runs the entry on n separate fresh runners (jobs <id>-1 .. <id>-n), to tell a
+        # deterministic failure from an intermittent one.
+        repeat = int(packages[i].get('repeat', 1))
+        names = [i] if repeat == 1 else [f'{i}-{n}' for n in range(1, repeat + 1)]
+        include += [{'id': i, 'name': name, 'disk': packages[i].get('disk', 'normal'),
+                     'timeout': int(packages[i].get('timeout', 60))} for name in names]
     print('matrix=' + json.dumps({'include': include}, separators=(',', ':')))
     print('count=' + str(len(include)))
 

@@ -1,1 +1,4 @@
 # Package ids to run (one per line). Empty: every entry of packages.json.
+# Run 52105140803 (head 29afd835c142) passed the 16 other entries; they are not re-run.
+omnigent
+hc-watchdog
