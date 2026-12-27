@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -311,11 +312,37 @@ class RecordingRunner:
         return subprocess.CompletedProcess(args, 0, out, '')
 
 
+# /etc/pam.d/systemd-user as Ubuntu 24.04 ships it (Debian packaging: account checks from common-account)
+SYSTEMD_USER_PAM = '''# This file is part of systemd.
+#
+# Used by systemd --user instances.
+
+@include common-account
+
+session  required pam_selinux.so close
+session  required pam_selinux.so nottys open
+session  required pam_loginuid.so
+session  required pam_limits.so
+@include common-session-noninteractive
+session optional pam_systemd.so
+'''
+
+
+def hermetic_pam_source(test, module):
+    """install-first-boot reads the build machine's systemd-user PAM file: tests use a fixed copy."""
+    path = Path(test.tmp.name) / 'systemd-user.pam'
+    path.write_text(SYSTEMD_USER_PAM)
+    patcher = mock.patch.object(module, 'USER_MANAGER_PAM_SOURCE', str(path))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.release = build.load_release()
+        hermetic_pam_source(self, build)
 
     def make(self, identity=('c' * 40, False), facts=None, marked=True, runner=None, **kw):
         return build.Build(args(**kw), home=self.tmp.name, release=self.release, identity=identity, runner=runner,
@@ -397,6 +424,34 @@ class BuildTests(unittest.TestCase):
         # existing system folders keep their mode (no install -d on /var/tmp)
         self.assertNotIn(['sudo', 'install', '-d', '-m', '0755', '/var/tmp'], runner.calls)
         self.assertIn(['sudo', 'mkdir', '-p', '-m', '0755', '/var/tmp'], runner.calls)
+
+    def test_service_account_user_manager_starts_while_the_initial_password_must_change(self):
+        # Found by the VM end-to-end run: after first-boot.py's chage -d 0 (login option A), Ubuntu's
+        # systemd-user PAM stack refused user@1000.service on the next boot, so no account service ran.
+        runner = RecordingRunner()
+        with mock.patch.object(build.subprocess, 'run',
+                               return_value=subprocess.CompletedProcess([], 0, 'c' * 40 + '\n', '')):
+            self.make(runner=runner).install_first_boot()
+        pam = runner.inputs['sudo tee ' + build.USER_MANAGER_PAM]
+        self.assertNotIn('@include common-account', pam)
+        self.assertIn('\naccount required pam_unix.so no_pass_expiry\n', pam)
+        for line in SYSTEMD_USER_PAM.splitlines():
+            if line.startswith('session') or line == '@include common-session-noninteractive':
+                self.assertIn(line + '\n', pam)  # the session stack stays the distribution's
+        dropin = build.USER_MANAGER_DROPIN.format(uid=os.getuid())
+        self.assertEqual(dropin, f'/etc/systemd/system/user@{os.getuid()}.service.d/50-woow-service-account-pam.conf')
+        self.assertIn('\nPAMName=woow-service-account-manager\n', runner.inputs['sudo tee ' + dropin])
+        self.assertTrue(build.USER_MANAGER_PAM.endswith('/woow-service-account-manager'))
+        # both are written before the daemon-reload that makes systemd read the drop-in
+        order = [' '.join(c) for c in runner.calls]
+        reload = order.index('sudo systemctl daemon-reload')
+        self.assertLess(order.index('sudo tee ' + build.USER_MANAGER_PAM), reload)
+        self.assertLess(order.index('sudo tee ' + dropin), reload)
+        # anything but exactly one common-account include is refused, nothing guessed
+        for text in ('session optional pam_systemd.so\n', '@include common-account\n@include common-account\n',
+                     '# @include common-account\n'):
+            with self.assertRaises(build.lib.Refusal):
+                build.user_manager_pam(text)
 
     def test_plan_has_the_canary_before_verification(self):
         order = [row['id'] for row in self.make().view()['steps']]

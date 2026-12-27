@@ -61,6 +61,23 @@ CI_SCOPES = {
         'first_boot_release_actions': ('native', 'cockpit'),
     },
 }
+# The service account's user manager (user@<uid>.service, started by linger at boot) gets its own
+# PAM service. first-boot.py gives the account an initial password that must be changed at the first
+# desktop login (chage -d 0, login option A). Ubuntu's /etc/pam.d/systemd-user includes
+# common-account, where pam_unix then answers 'new password required', and systemd refuses to start
+# the user manager: after any reboot before that first login no account service runs (found by the
+# VM end-to-end run: user@1000.service failed on the device's second boot). Upstream systemd ships
+# systemd-user with 'pam_unix.so no_pass_expiry' for this reason; the copy below does the same for
+# the service account only. An expired account is still refused.
+USER_MANAGER_PAM_SOURCE = '/etc/pam.d/systemd-user'
+USER_MANAGER_PAM = '/etc/pam.d/woow-service-account-manager'
+USER_MANAGER_DROPIN = '/etc/systemd/system/user@{uid}.service.d/50-woow-service-account-pam.conf'
+USER_MANAGER_DROPIN_TEXT = ('[Service]\n'
+                            '# Written by build.py (install-first-boot); see ' + USER_MANAGER_PAM + '.\n'
+                            'PAMName=woow-service-account-manager\n')
+USER_MANAGER_ACCOUNT = ('# The initial password must be changed at the first desktop login (first-boot.py, chage -d 0).\n'
+                        '# The user manager is no login: it starts anyway. An expired account is still refused.\n'
+                        'account required pam_unix.so no_pass_expiry\n')
 CI_SCOPE_REFUSAL = ('--ci-scope is for throwaway CI virtual machines only (distribution/ci/vm-e2e); '
                     'it is refused unless --ci-throwaway-vm is also given. A scoped build is never shippable.')
 
@@ -106,6 +123,20 @@ def scoped_first_boot_plan(plan, scope):
     keep = CI_SCOPES[scope]['first_boot_release_actions']
     steps = [s for s in plan['user_steps'] if s.get('builtin') or s.get('release_action') in keep]
     return dict(plan, user_steps=steps, ci_scope=scope)
+
+
+def user_manager_pam(source_text):
+    """The PAM service of the service account's user manager: the distribution's systemd-user
+    with its one account include replaced by pam_unix no_pass_expiry (see USER_MANAGER_PAM_SOURCE)."""
+    lines = source_text.splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines) if line.split('#', 1)[0].split() == ['@include', 'common-account']]
+    if len(hits) != 1:
+        raise lib.Refusal(f'{USER_MANAGER_PAM_SOURCE} should include common-account exactly once (found {len(hits)}); '
+                          f'{USER_MANAGER_PAM} was not written.')
+    lines[hits[0]] = USER_MANAGER_ACCOUNT
+    head = (f'# Written by build.py (install-first-boot) from {USER_MANAGER_PAM_SOURCE} for the service account\'s\n'
+            '# user manager only (user@<uid>.service drop-in PAMName=woow-service-account-manager).\n')
+    return head + ''.join(lines)
 
 
 def marker_matches(root='/'):
@@ -383,6 +414,9 @@ class Build:
         for unit in UNITS:
             run(['sudo', 'install', '-m', '0644', lib.IMAGE_DIR / 'systemd' / unit, TOOLS_DIR + '/systemd/' + unit])
             run(['sudo', 'install', '-m', '0644', lib.IMAGE_DIR / 'systemd' / unit, '/etc/systemd/system/' + unit])
+        # The service account's user manager starts while the initial password still has to be changed.
+        self.sudo_write(USER_MANAGER_PAM, user_manager_pam(Path(USER_MANAGER_PAM_SOURCE).read_text()))
+        self.sudo_write(USER_MANAGER_DROPIN.format(uid=os.getuid()), USER_MANAGER_DROPIN_TEXT)
         # Installed, never enabled here: a reboot during the build must not run first boot.
         run(['sudo', 'systemctl', 'daemon-reload'])
         dest = self.home / USER_REPO
