@@ -24,12 +24,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     env:
-      UPDATE_PATH_WORK: ${{ runner.temp }}/update-path
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Scratch directory of the run
+        run: echo "UPDATE_PATH_WORK=$RUNNER_TEMP/update-path" >> "$GITHUB_ENV"
       - name: Prepare the runner (second sudo account, owner home 0750, LAN-like address, disk)
         run: bash distribution/ci/update-path/run.sh prep
       - name: Platform packages at the lock versions, Node.js for the Pi gateways
