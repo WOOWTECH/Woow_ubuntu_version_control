@@ -4,7 +4,7 @@
 # Runs 52105140803 to 52135114934 (iterations 1 to 7) hold the results; packages that passed are
 # not re-run. Run 7 (fix round after the non-author acceptance) ran experiment:mask and the new
 # entry emqx-backport; both passed; 52137742853 ran nothing (documentation and post-run tools).
-# This commit (polish, 2026-12-28) changes collect.sh and credentials.py: the file scrub fails
-# closed and a password inside a URL gets its own mask under any key. So the masking self-test runs
-# again, now with URL shapes and a failing file scrub; no package runs.
-experiment:mask
+# Run 52149627094 (iteration 8, polish of 2026-12-28) ran experiment:mask again after collect.sh
+# and credentials.py changed (fail-closed file scrub; URL passwords masked under any key); it
+# passed. This commit records it and changes documentation only, so nothing runs.
+none

@@ -30,7 +30,7 @@
    active；沒有失敗的使用者單元。
 5. 帳密由套件自己在 job 裡產生。從 head `666b035f6b23` 起，每個值的每一行都各有一個 `::add-mask::`
    （看起來像帳密的 `key = value` 的值和 CSV 欄位也是）；遮蔽登記完成之前，守門程式不讓其他任何內容出現在
-   主控台；`public-logs.sh` 是一輪結束後手動執行的工具（不會自動執行），用來檢查那一輪的公開 job 日誌；日誌檔在印出或保留之前先清掉這些值。到
+   主控台；`public-logs.sh` 是一輪結束後手動執行的工具（不會自動執行），用來檢查那一輪的公開 job 日誌；日誌檔在印出或保留之前先清掉這些值。從 `fb7658db9be5` 起，網址裡的密碼不論在哪個鍵底下都有自己的遮蔽；清除失敗（或沒有完成）時不印出、也不保留任何日誌。到
    `fea0b2c5630b` 為止，多行的值沒有正確遮蔽：見下方「第 1 輪有四份公開日誌含拋棄式帳密」。
 
 只有所有必要步驟都結束碼 0、而且檢查沒發現問題，job 才算通過（見
@@ -61,11 +61,12 @@ homeassistant）不是步驟，所以沒有檢查結果；沒有「必要的安�
   更嚴格的 runner 準備步驟（通過：Podman = 版本鎖、預設儲存路徑、cgroup v2 加 systemd）。
 - 第 7 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934>（head `666b035f6b23`），非作者驗收之後的修正輪：遮蔽自我測試（`experiment:mask`）和新的
   項目 emqx-backport。兩者都通過，summary job 也通過。這一輪是紅的，只是因為它的 [public-logs job](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161214363131)：它用自己的 token 拿不到這一輪自己、已經結束的 job 的日誌（每個 job 試 6 次、間隔 10 秒），所以找不到 collect 步驟。同樣的檢查在這一輪結束後手動執行（`public-logs.sh 52135114934`），兩份 job 日誌都通過；之後這個 job 從 workflow 移除，這項檢查改成一輪結束後手動執行的工具，不是自動的步驟（見測試工具說明）。
+- 第 8 輪：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52149627094>（head `fb7658db9be5`），2026-12-28 的細修輪：因為 `collect.sh` 和 `credentials.py` 改了（清除日誌檔失敗時一律不放行；網址裡的密碼不論在哪個鍵底下都有自己的遮蔽），所以再跑一次遮蔽自我測試（`experiment:mask`），這次加上網址形狀和一次會失敗的檔案清除。通過；沒有跑任何套件。
 
 有兩輪重跑了已經通過的項目，各用一台 runner：第 3 輪的 hc-watchdog，用來端到端檢查該 head 的測試工具修改
 （安裝步驟檢查、recipe 檢查和主機名稱清除會影響每個 job）；第 6 輪的 bridge MAC 實驗，用來在另一群 runner 上
 取得第二份樣本，並端到端檢查更嚴格的 runner 準備步驟。第 7 輪沒有重跑任何已通過的項目：遮蔽的修正由自我測試
-和一個新項目來檢查。
+和一個新項目來檢查。第 8 輪也沒有：它重跑的自我測試檢查的是第 7 輪之後改過的程式。
 
 | 套件（job） | Repo | 提交 | 結果 | Job | 證明它的步驟 |
 | --- | --- | --- | --- | --- | --- |
@@ -126,6 +127,10 @@ emqx-main（MQTT 初始 CSV 裡含 MQTT 密碼的那一行）、odoo（渲染後
 `distribution/tests/test_fresh_install_credentials.py`。
 
 **第 7 輪的檢查。** 自我測試七項檢查全部通過。EMQX、code-server、Odoo 三種形狀的多行 podman secret、一個 env 檔和 job 裡產生的五個值，共有 18 個必須遮蔽的字串；內層的 `collect.sh` 在「masked 21」那一行之前只印出 18 個單行遮蔽指令，沒有其他內容，也沒有缺少的遮蔽；印出 secret 的容器的日誌有收集並清除；收集到的 3 個檔案都不含 secret 的任何一行或值；守門程式擋下了舊遮蔽程式的輸出（反向對照）。公開日誌裡，這個 job 自己的 collect 步驟在日誌之前只顯示「masked 21 generated credential values (18 single-line masks)」，emqx-backport 只顯示「masked 6 generated credential values (5 single-line masks)」；這一輪結束後手動用 `public-logs.sh` 檢查這兩份 job 日誌：「masked N」之前沒有顯示任何內容。 Job：[experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252402)。
+
+**細修（head `fb7658db9be5`，2026-12-28）。** 檔案清除改成 `credentials.py scrub`，`collect.sh` 會檢查它的結束碼：日誌先移出artifact 目錄，只有清除結束碼為 0 才移回來；所以清除失敗，或這個步驟在清除完成之前就停了，都不印出任何日誌，也不留任何日誌給上傳步驟（結果檔保留）。網址裡的密碼不論在哪個鍵底下、甚至沒有鍵，都有自己的遮蔽（`db_uri = postgres://u:PW@db/x` 的鍵看起來不像帳密）：網址使用者資訊裡的密碼，以及看起來像帳密的查詢參數，原樣和百分比解碼後的兩種形式都遮。單元測試（值都是編的）用替身取代所有外部指令，直接跑 `collect.sh`：清除成功、清除失敗、清除途中步驟被停掉三種情況。
+
+**第 8 輪的檢查。** 自我測試 11 項檢查全部通過。四個 podman secret（上面三種形狀，加上一個放在普通鍵 `db_uri` 底下的連線字串）、一個在普通鍵底下放資料庫網址的 env 檔和 job 裡產生的七個值，共有 21 個必須遮蔽的字串；內層的 `collect.sh` 在「masked 24」那一行之前只印出 21 個單行遮蔽指令，沒有其他內容，也沒有缺少的遮蔽；兩個網址密碼都有自己的遮蔽；收集到的 4 個檔案（其中一個套件日誌含有兩個網址密碼）都不含 secret 的任何一行或值。第二次內層執行的檔案清除會失敗：結束碼不是 0，除了遮蔽指令只印出一行（它的失敗訊息），沒有印出任何日誌，它的 artifact 目錄裡也沒有留下任何檔案。這個 job 自己的 collect 步驟在日誌之前只顯示「masked 24 generated credential values (21 single-line masks)」。保留的 artifact 裡，印出 secret 的容器那行網址是`connecting to postgresql://other:***@elsewhere:5432/app?sslmode=disable`；公開日誌裡是`connecting to ***elsewhere:5432/app?sslmode=disable`（GitHub 的 runner 自己也把網址的 scheme、使用者和密碼遮掉了）。這一輪結束後手動執行 `public-logs.sh 52149627094`：「masked 24」之前沒有顯示任何內容。Job：[experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52149627094/job/161257302140)。
 
 ## 發現的套件缺陷
 

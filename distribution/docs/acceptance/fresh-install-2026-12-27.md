@@ -39,7 +39,8 @@ harness and the per-package entries: [`distribution/ci/fresh-install/`](../../ci
    values and CSV columns), a guard lets nothing else reach the console before the masks are
    registered, and `public-logs.sh`, a tool run by hand after a run (nothing runs it
    automatically), checks a run's public job logs; the log files are scrubbed before anything is
-   printed or kept. Up to `fea0b2c5630b` multi-line values were not
+   printed or kept. From `fb7658db9be5` a password inside a URL gets its own mask under any key,
+   and a scrub that fails (or does not finish) leaves no log printed or kept. Up to `fea0b2c5630b` multi-line values were not
    masked properly: see "Throwaway credentials in four public logs of run 1" below.
 
 A job passes only when every required step exits 0 and the checks find no problem (see "How a job
@@ -84,12 +85,17 @@ recorded). Nothing was re-run for this.
   s apart), so it found no collect step. The same check run by hand after the run (`public-logs.sh
   52135114934`) passed for both job logs; the job was then removed from the workflow, and the check
   is now a tool run by hand after a run, not an automatic step (see the harness README).
+- Run 8: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52149627094> (head `fb7658db9be5`), the polish round of
+  2026-12-28: the masking self-test (`experiment:mask`) again, because `collect.sh` and
+  `credentials.py` changed (the file scrub fails closed; a password inside a URL gets its own mask
+  under any key), now with URL shapes and a failing file scrub. It passed; no package ran.
 
 Two runs repeated work that had already passed, one runner each: hc-watchdog in run 3, as the
 end-to-end check of that head's harness changes (the install-step guard, the recipe guard and the
 host-name scrub change every job), and the bridge MAC experiment in run 6, as a second sample on the
 other runner fleet and the end-to-end check of the stricter runner preparation. Run 7 repeated no
-passed entry: the masking fix is checked by a self-test and by a new entry.
+passed entry: the masking fix is checked by a self-test and by a new entry. Run 8 repeated none
+either: the self-test it ran again checks code changed after run 7.
 
 | Package (job) | Repository | Commit | Result | Job | Steps that prove it |
 | --- | --- | --- | --- | --- | --- |
@@ -159,6 +165,30 @@ step and its "masked N" line (run 7 had this check as a job of the run; that job
 its own run, so it became a tool to run by hand after a run). Unit tests: `distribution/tests/test_fresh_install_credentials.py`.
 
 **Checked in run 7.** The self-test passed all seven checks. Three multi-line podman secrets of the EMQX, code-server and Odoo shapes, an env file and five values generated in the job gave 18 strings that must be masked; the inner `collect.sh` printed 18 single-line mask commands and nothing else before its "masked 21" line, with no mask missing; the log of a container that printed the secrets was collected and scrubbed; none of the 3 collected files held a secret line or value; and the guard stopped the output of the old masking code (negative control). In the public logs, the job's own collect step showed only "masked 21 generated credential values (18 single-line masks)" before its logs, and emqx-backport's only "masked 6 generated credential values (5 single-line masks)"; `public-logs.sh` over both job logs (run by hand after the run): nothing shown before "masked N". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52135114934/job/161213252402).
+
+**Polish (head `fb7658db9be5`, 2026-12-28).** The file scrub is now `credentials.py scrub`, and
+`collect.sh` checks its exit status: the logs leave the artifact directory before anything else and
+come back only when the scrub exited 0, so a failed scrub, or a step that stops before the scrub has
+finished, prints no log and leaves none for the upload (the result files stay). A password inside a
+URL gets its own mask under any key or none (`db_uri = postgres://u:PW@db/x` names no credential
+key): the password of the URL's user information and credential-like query parameters, as written
+and percent-decoded. Unit tests (made-up values) run `collect.sh` itself with stand-ins for every
+outside command: a passing scrub, a failing one, and a step stopped during the scrub.
+
+**Checked in run 8.** The self-test passed all 11 checks. Four podman secrets (the three shapes
+above and a connection string under the plain key `db_uri`), an env file with a database URL under
+a plain key and seven values generated in the job gave 21 strings that must be masked; the inner
+`collect.sh` printed 21 single-line mask commands and nothing else before its "masked 24" line,
+with no mask missing; both URL passwords had masks of their own; none of the 4 collected files (a
+package log holding both URL passwords among them) held a secret line or value. The second inner
+run, with a file scrub that fails, exited non-zero, printed one console line besides the masks (its
+failure message) and no log, and left no file in its artifact directory. The job's own collect step
+showed only "masked 24 generated credential values (21 single-line masks)" before its logs. In the
+kept artifact the printing container's URL line reads
+`connecting to postgresql://other:***@elsewhere:5432/app?sslmode=disable`; in the public log it
+reads `connecting to ***elsewhere:5432/app?sslmode=disable` (GitHub's runner masked the URL's
+scheme, user and password on its own as well). `public-logs.sh 52149627094`, run by hand after the
+run: nothing shown before "masked 24". Job: [experiment-mask](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52149627094/job/161257302140).
 
 ## Package defects found
 
