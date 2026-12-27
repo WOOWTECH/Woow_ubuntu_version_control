@@ -130,6 +130,41 @@ class Context:
         return self.runner.run(args, check=False, capture=True)
 
 
+# -- the service account's user manager and login option A (imagelib.py, PAM_SYSTEMD_USER) ------------------
+PAM_CHECK = 'service-account-manager-pam'
+PAM_DETAIL = {
+    'current': ("build.py's /{local}, equal to what build.py renders from /{vendor} now: the service account "
+                'alone gets pam_unix no_pass_expiry, so its user manager starts while the initial password must '
+                'still be changed; first-boot.py login-check removes the file once it has been changed'),
+    'drift': ("build.py's /{local} is no longer what build.py renders from /{vendor} (the vendor file was updated "
+              'after the build, or the local file was edited): PAM reads the local file, so that change is hidden. '
+              'Review the difference; on the build machine rerun build.py step install-first-boot'),
+    'foreign': '/{local} was not written by build.py; it replaces /{vendor} for every user manager',
+    'no-vendor': "build.py's /{local} is there, but /{vendor} is missing or has no single common-account include",
+    'absent': 'no /{local}: PAM reads /{vendor}',
+}
+
+
+def user_manager_pam_check(ctx, report, device=False):
+    """The local systemd-user PAM file of build.py: in the image it must be there and current (drift is a
+    warning); on a device it may be gone once the initial password has been changed (login-check)."""
+    state = lib.user_manager_pam_state(ctx.root, ctx.user)
+    detail = PAM_DETAIL[state].format(local=lib.PAM_SYSTEMD_USER, vendor=lib.PAM_SYSTEMD_USER_VENDOR)
+    if state == 'current':
+        report.add(PAM_CHECK, 'pass', detail)
+    elif state == 'drift' or (device and state in ('foreign', 'no-vendor')):
+        report.add(PAM_CHECK, 'warn', detail)
+    elif state == 'absent' and device:
+        pending = lib.password_change_pending(ctx.root, ctx.user)
+        report.ok(PAM_CHECK, pending is False, detail + ('; the initial password has been changed, so the vendor file '
+                                                          'applies again' if pending is False else
+                                                          '; the initial password must still be changed, so the '
+                                                          "service account's user manager will not start after a "
+                                                          'reboot'))
+    else:
+        report.add(PAM_CHECK, 'fail', detail + ('; the image needs the file for first boot' if state == 'absent' else ''))
+
+
 # -- static -----------------------------------------------------------------------
 def leftover(path, action, keep=()):
     path = Path(path)
@@ -459,6 +494,7 @@ def static_checks(ctx):
     entry = next((line.split(':') for line in shadow.read_text().splitlines() if line.split(':')[0] == ctx.user), None) if shadow.is_file() else None
     report.ok('service-account-locked', bool(entry) and len(entry) > 1 and entry[1].startswith(('!', '*')),
               'locked until first boot gives it a new password')
+    user_manager_pam_check(ctx, report)
     hostname = lib.under(ctx.root, 'etc/hostname')
     report.ok('placeholder-hostname', hostname.is_file() and hostname.read_text().strip() == ctx.manifest['placeholder_hostname'],
               'the build hostname must not travel')
@@ -692,6 +728,7 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
         report.ok('rustdesk-id-new', bool(rid) and lib.sha256_bytes(rid.encode()) not in build.get('rustdesk_id_sha256', []))
     handover = lib.under(ctx.root, lib.SYSTEM_STATE + '/handover/device-handover.json')
     report.ok('handover-private', handover.is_file() and (handover.stat().st_mode & 0o077) == 0, 'root-only handover record')
+    user_manager_pam_check(ctx, report, device=True)
     native_cli_versions(ctx, report)
 
     secrets = ctx.as_user(['podman', 'secret', 'ls', '--noheading', '--format', '{{.Name}}'])

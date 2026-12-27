@@ -77,22 +77,13 @@ CI_SCOPES = {
 }
 # woow-release.py actions that take --apps
 CI_SCOPE_APP_ACTIONS = ('images', 'apps')
-# The service account's user manager (user@<uid>.service, started by linger at boot) has to start
-# while the account's initial password must still be changed at the first desktop login (first-boot.py:
-# chage -d 0, login option A). Ubuntu's systemd-user PAM service (Debian's /usr/lib/pam.d/systemd-user)
-# includes common-account, where pam_unix answers 'new password required', and systemd then refuses to
-# start the user manager: after any reboot before that first login no account service runs (found by
-# the VM end-to-end run: user@1000.service failed on the device's second boot). Upstream systemd ships
-# systemd-user with 'pam_unix.so no_pass_expiry' for this reason. build.py writes a local
-# /etc/pam.d/systemd-user, which PAM reads instead of the vendor file: Debian's file with two lines in
-# front of the common-account include that give the service account alone pam_unix no_pass_expiry; an
-# expired account is still refused and every other account keeps Debian's checks. The service keeps its
-# name: pam_systemd knows the user manager by the PAM service name systemd-user, and under another name
-# it registers a login session for the manager itself, whose start then times out (VM end-to-end run,
-# iteration 5).
-USER_MANAGER_PAM_VENDOR = '/usr/lib/pam.d/systemd-user'
-USER_MANAGER_PAM = '/etc/pam.d/systemd-user'
-USER_MANAGER_PAM_HEAD = '# Written by build.py (install-first-boot) from ' + USER_MANAGER_PAM_VENDOR + '.\n'
+# The service account's user manager has to start while the initial password of login option A must
+# still be changed: build.py writes a local /etc/pam.d/systemd-user (the reasons, the rules and when
+# first-boot.py removes the file again are explained in imagelib.py, PAM_SYSTEMD_USER; the VM end-to-end
+# run found the problem, iteration 5 showed the service must keep the name systemd-user).
+USER_MANAGER_PAM_VENDOR = '/' + lib.PAM_SYSTEMD_USER_VENDOR
+USER_MANAGER_PAM = '/' + lib.PAM_SYSTEMD_USER
+USER_MANAGER_PAM_HEAD = lib.USER_MANAGER_PAM_HEAD
 CI_SCOPE_REFUSAL = ('--ci-scope is for throwaway CI virtual machines only (distribution/ci/vm-e2e); '
                     'it is refused unless --ci-throwaway-vm is also given. A scoped build is never shippable.')
 
@@ -154,22 +145,8 @@ def scoped_first_boot_plan(plan, scope):
     return dict(plan, user_steps=steps, ci_scope=scope)
 
 
-def user_manager_pam(vendor_text, account):
-    """/etc/pam.d/systemd-user: Debian's systemd-user, where pam_unix no_pass_expiry alone decides the
-    account check of the service account (see USER_MANAGER_PAM); every other account keeps common-account."""
-    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', account or ''):
-        raise lib.Refusal(f'unexpected service account name {account!r}; {USER_MANAGER_PAM} was not written.')
-    lines = vendor_text.splitlines(keepends=True)
-    hits = [i for i, line in enumerate(lines) if line.split('#', 1)[0].split() == ['@include', 'common-account']]
-    if len(hits) != 1:
-        raise lib.Refusal(f'{USER_MANAGER_PAM_VENDOR} should include common-account exactly once (found '
-                          f'{len(hits)}); {USER_MANAGER_PAM} was not written.')
-    lines.insert(hits[0], (
-        f'# {account}: the initial password must be changed at the first desktop login (chage -d 0). The user\n'
-        '# manager is no login and starts anyway; an expired account is still refused. Others: common-account.\n'
-        f'account [success=ignore default=1] pam_succeed_if.so quiet user = {account}\n'
-        'account [success=done default=die] pam_unix.so no_pass_expiry\n'))
-    return USER_MANAGER_PAM_HEAD + ''.join(lines)
+# the renderer is shared with verify.py (drift check) and first-boot.py (removal after the password change)
+user_manager_pam = lib.user_manager_pam
 
 
 def user_manager_pam_files(account):

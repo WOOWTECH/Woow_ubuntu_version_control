@@ -33,6 +33,17 @@ VENDOR_EXAMPLE = ''.join(['cert and key options take PEM text, for example "----
                           'PRIVATE KEY-----\\nXXXX..." (example only)\n'])
 
 
+# Debian's systemd-user PAM service, as Ubuntu 24.04 ships it in /usr/lib/pam.d
+VENDOR_SYSTEMD_USER_PAM = ('# This file is part of systemd.\n'
+                           '@include common-account\n\n'
+                           'session  required pam_selinux.so close\n'
+                           'session  required pam_loginuid.so\n'
+                           'session  required pam_limits.so\n'
+                           '@include common-session-noninteractive\n'
+                           'session  optional pam_keyinit.so force revoke\n'
+                           'session  optional pam_systemd.so\n')
+
+
 def write(root, rel, text='', mode=None):
     path = Path(root) / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +90,9 @@ def build_tree(root):
     for unit in ('woow-first-boot-identity.service', 'woow-first-boot.service', 'woow-first-login-check.timer'):
         write(root, 'etc/systemd/system/' + unit, (IMAGE / 'systemd' / unit).read_text())
     write(root, 'usr/local/lib/woow-image/first-boot.py', '# installed copy\n')
+    # build.py's local systemd-user PAM file for login option A, rendered from the vendor file
+    write(root, lib.PAM_SYSTEMD_USER_VENDOR, VENDOR_SYSTEMD_USER_PAM)
+    write(root, lib.PAM_SYSTEMD_USER, lib.user_manager_pam(VENDOR_SYSTEMD_USER_PAM, 'woow'))
     write(root, 'var/lib/tailscale/tailscaled.state', '{"private": "node key"}')
     write(root, 'root/.config/rustdesk/RustDesk.toml', "id = '123456789'\npassword = 'x'\n")
     write(root, 'var/log/syslog', 'build log line\n' * 50)
@@ -225,6 +239,34 @@ class SealTests(unittest.TestCase):
         for name in ('not-booted', 'no-allow-new-images', 'journal-empty', 'snapd-device-identity',
                      'package-absent:popularity-contest', 'ssh-masked', 'ssh-package-kept', 'removed:native-pi-update-history'):
             self.assertEqual(checks[name]['status'], 'pass', name)
+
+    def test_verify_static_checks_the_user_manager_pam_file_against_the_vendor_file(self):
+        # The local /etc/pam.d/systemd-user of build.py (login option A) must be in the image and equal to
+        # what build.py renders from the vendor file; a vendor update after the build is a warning, because
+        # the local file hides it on every device until the initial password is changed.
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+
+        def pam():
+            return next(c for c in verify.static_checks(context())['checks'] if c['name'] == verify.PAM_CHECK)
+
+        self.assertEqual(pam()['status'], 'pass')
+        vendor = self.root / lib.PAM_SYSTEMD_USER_VENDOR
+        vendor.write_text(VENDOR_SYSTEMD_USER_PAM + 'session  optional pam_umask.so\n')  # a later vendor update
+        check = pam()
+        self.assertEqual(check['status'], 'warn')
+        self.assertIn('no longer what build.py renders', check['detail'])
+        self.assertTrue(verify.static_checks(context())['passed'])  # a warning, not a failure
+        vendor.write_text(VENDOR_SYSTEMD_USER_PAM)
+        local = self.root / lib.PAM_SYSTEMD_USER
+        local.write_text(local.read_text().replace('no_pass_expiry', 'no_pass_expiry debug'))  # edited by hand
+        self.assertEqual(pam()['status'], 'warn')
+        local.write_text('account required pam_permit.so\n')  # not build.py's
+        self.assertEqual(pam()['status'], 'fail')
+        local.unlink()
+        check = pam()
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('the image needs the file for first boot', check['detail'])
 
     def test_seal_removes_new_scope_items(self):
         self.sealer().run()
@@ -971,6 +1013,40 @@ class DynamicSshTests(unittest.TestCase):
             self.assertNotIn(name, checks)
         write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAABUILD build\n')
         self.assertEqual(self.checks()['ssh-host-keys-new']['status'], 'fail')  # still the build machine key
+
+
+class DynamicUserManagerPamTests(unittest.TestCase):
+    """verify.py dynamic: build.py's local systemd-user PAM file until the initial password is changed."""
+
+    setUp = DynamicSshTests.setUp  # the same flashed device after its first boot
+    checks = DynamicSshTests.checks
+
+    def device(self, last_change, local=True):
+        write(self.root, 'etc/shadow', f'root:*:20000:0:99999:7:::\nwoow:$y$j9T$salt$hash:{last_change}:0:99999:7:::\n')
+        write(self.root, lib.PAM_SYSTEMD_USER_VENDOR, VENDOR_SYSTEMD_USER_PAM)
+        path = self.root / lib.PAM_SYSTEMD_USER
+        if local:
+            write(self.root, lib.PAM_SYSTEMD_USER, lib.user_manager_pam(VENDOR_SYSTEMD_USER_PAM, 'woow'))
+        elif path.exists():
+            path.unlink()
+        return self.checks()[verify.PAM_CHECK]
+
+    def test_the_file_is_needed_until_the_initial_password_is_changed(self):
+        self.assertEqual(self.device('0')['status'], 'pass')
+        check = self.device('0', local=False)
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('will not start after a reboot', check['detail'])
+        check = self.device('20500', local=False)  # login-check removed it after the change
+        self.assertEqual(check['status'], 'pass')
+        self.assertIn('vendor file applies again', check['detail'])
+        self.assertEqual(self.device('20500')['status'], 'pass')  # removal pending: the timer runs every 2 minutes
+
+    def test_drift_and_foreign_files_warn_on_the_device(self):
+        self.device('0')
+        (self.root / lib.PAM_SYSTEMD_USER_VENDOR).write_text(VENDOR_SYSTEMD_USER_PAM + 'session optional pam_env.so\n')
+        self.assertEqual(self.checks()[verify.PAM_CHECK]['status'], 'warn')
+        (self.root / lib.PAM_SYSTEMD_USER).write_text('account required pam_permit.so\n')
+        self.assertEqual(self.checks()[verify.PAM_CHECK]['status'], 'warn')
 
 
 class AcceptanceChecklistTests(unittest.TestCase):
