@@ -93,6 +93,11 @@ def cmd_ui(user, password_file):
             cookies = [v.split(';', 1)[0] for k, v in response.headers.items() if k.lower() == 'set-cookie']
     except urllib.error.HTTPError as error:
         result['login'] = error.code
+        try:
+            body = error.read(600).decode('utf-8', 'replace')
+        except OSError:
+            body = ''
+        result['login_error'] = ' '.join(body.split())[:300]  # Cockpit's own error text (never the password)
         print(json.dumps(result, sort_keys=True))
         return 1
     cookie = '; '.join(cookies)

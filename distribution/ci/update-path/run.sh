@@ -39,6 +39,7 @@ COCKPIT_AFTER_TREE=74f6515661970aa9872733d83fa00e23c4dc6d97
 # public origin is a placeholder (the entrance only answers on loopback here).
 COCKPIT_APPORO=6cb2ca08b58e2d4d27f44c7518c0da51796421b4
 APPORO_CONFIG=/etc/cockpit/parallel-ingress-config/apporo.json
+NC_APP_IMAGE=localhost/woow-nextcloud:35.0.1-office2
 APPORO_URL=http://127.0.0.1:29092
 APPORO_IMAGE=docker.io/nginxinc/nginx-unprivileged@sha256:5aea7cc516b419e3526f47dd1531be31a56a046cfe44754d94f9383e13e2ee99
 # Node.js for the two Pi gateway units of that entrance (the reference machine runs Node 20.20.2 at /usr/bin/node).
@@ -388,11 +389,41 @@ phase_cockpit_before() {
   newtoken >"$PRIV/cockpit-login-password"
   mask
   printf '%s:%s\n' "$ADMIN" "$(cat "$PRIV/cockpit-login-password")" | sudo chpasswd
-  check cockpit-before "Cockpit serves the Services, Backup and Apps pages to $ADMIN" \
-    helper_call ui "$ADMIN" "$PRIV/cockpit-login-password"
+  local ui_out ui_rc=0
+  ui_out=$(helper_call ui "$ADMIN" "$PRIV/cockpit-login-password" 2>&1) || ui_rc=$?
+  if ((ui_rc != 0)); then # the first login of a new account: show why, then try once more
+    printf '%s\n' "$ui_out"
+    cockpit_diag first-login
+    sleep 10
+    ui_rc=0
+    ui_out=$(helper_call ui "$ADMIN" "$PRIV/cockpit-login-password" 2>&1) || ui_rc=$?
+    ((ui_rc == 0)) || cockpit_diag second-login
+  fi
+  rec add --phase cockpit-before --name "Cockpit serves the Services, Backup and Apps pages to $ADMIN" \
+    --rc "$ui_rc" --detail "$ui_out"
   check cockpit-before 'Cockpit refuses the main account (disallowed-users)' bash -c \
     "grep -qx '$OWNER' /etc/cockpit/disallowed-users && echo 'listed in /etc/cockpit/disallowed-users'"
   gate cockpit-before
+}
+
+cockpit_diag() { # cockpit_diag <label>: why a Cockpit login failed (units, the session helper, PAM, the journal)
+  {
+    printf '## %s\n## units\n' "$1"
+    systemctl list-units --all --no-legend --plain 'cockpit*' 2>&1
+    printf '## sockets\n'
+    systemctl list-sockets --all --no-legend 'cockpit*' 2>&1
+    printf '## session helper\n'
+    ls -l /usr/lib/cockpit/ 2>&1
+    printf '## account (status only)\n'
+    getent passwd "$ADMIN"
+    sudo passwd -S "$ADMIN"
+    id "$ADMIN"
+    printf '## pam\n'
+    grep -v '^#' /etc/pam.d/cockpit 2>&1 | grep .
+    printf '## journal of the last 3 minutes (cockpit, pam, logind, user sessions)\n'
+    sudo journalctl --no-pager -o short-iso --since '-3min' 2>&1 | grep -iE 'cockpit|pam|logind|session|bridge|user@' | tail -n 120
+  } >"$RES/cockpit-diag-$1.txt" 2>&1
+  cat "$RES/cockpit-diag-$1.txt"
 }
 
 write_apporo_config() { # the reference machine's entrance configuration, with a placeholder public origin
@@ -940,6 +971,8 @@ phase_settings_save() {
 phase_step3() {
   local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} rc
   check step3-pre 'gateway answers before step 3 (200 200 302 401 401 403)' gateway_codes 200 200 302 401 401 403
+  check step3-pre "the app image $NC_APP_IMAGE is in local storage (install.sh calls build-app.sh: a no-op only then)" \
+    podman image exists "$NC_APP_IMAGE"
   python3 "$HERE/snapshot.py" take "$WORK/snap-step3-before.json"
   rec marker --step step3 --event start
   say "step 3: Nextcloud maint/image-v1 $NC_AFTER"
@@ -969,6 +1002,8 @@ phase_check3() {
   check check3 'install.sh exited 0' same_value 0 "$(cat "$WORK/step3.rc")"
   check check3 'install.sh ends healthy (smoke passed)' log_has "$RES/nextcloud-install.log" 'is installed and healthy'
   check check3 'smoke test: no FAIL line' no_fail_lines "$RES/nextcloud-install.log"
+  check check3 'install.sh ran build-app.sh, which built nothing because the app image was cached' bash -c \
+    "grep -F '$NC_APP_IMAGE is cached' '$RES/nextcloud-install.log' && ! grep -F 'building $NC_APP_IMAGE' '$RES/nextcloud-install.log'"
   check check3 'nextcloud-office.container pins hexify_embedded_urls=false' bash -c \
     "grep -F -- '--o:hexify_embedded_urls=false' '$QDIR/nextcloud-office.container'"
   check check3 'gateway.conf is the one of 284266a' cmp "$HOME/.config/nextcloud/gateway.conf" "$dir/config/gateway.conf"
@@ -1022,6 +1057,8 @@ phase_final() {
     >"$RES/journal-user.log" 2>&1 || true
   sudo journalctl --no-pager -o short-iso -u cockpit.socket -u cockpit.service -u 'woowtech-cockpit-backup-schedule*' \
     -u 'cockpit-apporo-pi-*' >"$RES/journal-system.log" 2>&1 || true
+  sudo journalctl --no-pager -o short-iso -t cockpit-session -t cockpit-ws -t cockpit-tls -t cockpit-bridge \
+    -t systemd-logind >"$RES/journal-cockpit-auth.log" 2>&1 || true
   cp "$WORK"/snap-*.json "$RES/" 2>/dev/null || true
   python3 "$HERE/scrub.py" files "$RES" --secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/nc-ci-user-password" \
     --secret-file "$PRIV/cockpit-login-password"
