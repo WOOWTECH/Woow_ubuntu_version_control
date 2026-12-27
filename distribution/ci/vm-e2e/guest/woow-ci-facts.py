@@ -645,6 +645,21 @@ def scoped_apps(plan_path=TOOLS / 'first-boot-plan.json'):
     return []
 
 
+# check lines of the packages' smoke tests: 'PASS x' (EMQX), '  PASS  x' (code-server),
+# 'smoke: ok   x' and 'smoke: WARNING: FAIL x' (n8n, through quadlet-lib's ql_info/ql_warn)
+SMOKE_LINE = re.compile(r'\s*(?:[\w.-]+:\s+)?(?:WARNING:\s+)?(PASS|FAIL|WARN|ok|not ok)\b')
+
+
+def smoke_check_lines(text):
+    """The check lines of a smoke log, each starting with its verdict (PASS, ok, FAIL, not ok, WARN)."""
+    lines = []
+    for line in text.splitlines():
+        match = SMOKE_LINE.match(line)
+        if match:
+            lines.append(' '.join(line[match.start(1):].split()))
+    return lines
+
+
 def app_smoke(user, apps, scrub):
     """Each package's own tests/smoke.sh through the release installer's smoke.py, as the service account.
     Images a smoke test pulls (EMQX's pinned MQTT client) are removed again afterwards and named, so the
@@ -666,8 +681,7 @@ def app_smoke(user, apps, scrub):
         out['checks'] = {}
         for app in apps:
             log = states[-1].parent / f'smoke-{app}.log'
-            lines = [line.strip() for line in read(log).splitlines() if re.match(r'\s*(PASS|FAIL|ok|not ok)\b', line)]
-            out['checks'][app] = scrub('\n'.join(lines[-80:]))
+            out['checks'][app] = scrub('\n'.join(smoke_check_lines(read(log))[-80:]))
     after = run(['podman', 'images', '--no-trunc', '--format', '{{.ID}}'], user=user)[1].split()
     pulled = sorted(set(after) - set(before))
     for image in pulled:

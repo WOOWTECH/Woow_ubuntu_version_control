@@ -626,15 +626,16 @@ def package_row(c, ident, title, app, spec, boot1, boot2):
         return
     code = ((smoke.get('results') or {}).get(app) or {}).get('exit_code')
     lines = ((smoke.get('checks') or {}).get(app) or '').splitlines()
-    fails = [line for line in lines if re.match(r'\s*(FAIL|not ok)\b', line)]
+    fails = [line for line in lines if re.match(r'(FAIL|not ok)\b', line)]
+    warnings = [line for line in lines if line.startswith('WARN')]
     down = []
     for boot, report in (('boot 1', boot1), ('boot 2', boot2)):
         containers = {x['name']: x for x in ((report or {}).get('facts') or {}).get('containers') or []}
         down += [f'{n} ({boot})' for n in names if n not in containers or not container_healthy(containers[n])]
     good = code == 0 and not down
     c.add(ident, title, 'partial' if good else 'fail', 'device',
-          f"smoke.py --apps {app}: exit {code}, {len(lines) - len(fails)} PASS, {len(fails)} FAIL"
-          + (f" ({'; '.join(fails[:5])})" if fails else '')
+          f"smoke.py --apps {app}: exit {code}, {len(lines) - len(fails) - len(warnings)} PASS, {len(fails)} FAIL, "
+          f"{len(warnings)} WARN" + (f" ({'; '.join((fails + warnings)[:5])})" if fails or warnings else '')
           + f"; containers not up and healthy: {', '.join(down) or 'none'} of {len(names)} on two boots; {browser}")
 
 

@@ -270,6 +270,21 @@ class Stage2Test(unittest.TestCase):
                 self.assertFalse(image(container)['private_material'], container)
                 self.assertIn('@sha256:', image(container)['reference'], container)
 
+    def test_smoke_check_lines_of_all_three_packages(self):
+        text = ('PASS A1 emqx.service is active\n'
+                'WARN B2 ngrok is off\n'
+                '== podman deployment at http://127.0.0.1:8443\n'
+                '  PASS  GET /healthz -> 200\n'
+                '  FAIL  POST /login with the password from the podman secret -> 302\n'
+                'smoke: waiting for n8n.service\n'
+                'smoke: ok   n8n.service is active\n'
+                'smoke: WARNING: FAIL /healthz/readiness\n'
+                '== 5 passed, 1 failed\n')
+        self.assertEqual(facts.smoke_check_lines(text), [
+            'PASS A1 emqx.service is active', 'WARN B2 ngrok is off', 'PASS GET /healthz -> 200',
+            'FAIL POST /login with the password from the podman secret -> 302', 'ok n8n.service is active',
+            'FAIL /healthz/readiness'])
+
     def test_scoped_apps_reads_the_first_boot_plan(self):
         with tempfile.TemporaryDirectory() as folder:
             plan = Path(folder) / 'plan.json'
