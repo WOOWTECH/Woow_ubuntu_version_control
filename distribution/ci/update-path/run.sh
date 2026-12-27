@@ -10,7 +10,8 @@
 #   prep platform userenv cockpit-before apporo-before emqx-before nextcloud-before office-before testdata
 #   probes-start step1 check1 step2 check2 settings-save step3 check3 final
 # Jobs of their own: repro-emqx (the EMQX password-in-log finding), measure-nextcloud (the Nextcloud app stall after
-# install.sh restarts nextcloud-office and nextcloud-gateway: install.sh run many times, probes inside the app).
+# install.sh restarts nextcloud-office and nextcloud-gateway: install.sh run many times, probes inside the app, and
+# the silent stop forced once by stopping the network's name server, then install.sh again).
 #
 # The before state is what the release lock 2026.12.27-rc1 (and its provenance) records for the reference machine.
 # The steps are the commands of the written procedure (rehearse apply-plan.md and owner-sudo-step.md), with the
@@ -1386,8 +1387,72 @@ phase_repro_emqx() {
 # same before state (Nextcloud 19a76095), then install.sh NC_MEASURE_RUNS times, alternately at 284266aa (= step 3)
 # and back at 19a76095: the scripts are the same in both commits and each run restarts the same two units, so each
 # run is a sample of step 3's window. An install.sh that stops is run once more, as the owner would.
-NC_MEASURE_RUNS=12
+NC_MEASURE_RUNS=16
 NC_MEASURE_PAUSE=37 # seconds between runs (not a multiple of the app's 30 s health check interval)
+NC_FORCED_FREEZE=30 # forced stop: seconds the network's name server is stopped, from install.sh's status line on
+
+nc_resolver_settings() { # the app container's resolver settings: search list (first entry), options, name server count
+  podman exec nextcloud-app sh -c 'awk '"'"'/^search/ {print "search: " $2 " (+" NF-2 " more)"} /^options/ {print}'"'"' /etc/resolv.conf; echo "nameserver lines: $(grep -c "^nameserver" /etc/resolv.conf)"' 2>&1 || true
+}
+nc_logfile_state() { # whether Nextcloud's log file exists and how many lines it has (nothing of its content)
+  local f
+  f=$(nc_logfile)
+  podman exec nextcloud-app sh -c 'if [ -f "$1" ]; then echo "$1: $(wc -l <"$1") line(s)"; else echo "$1: no such file"; fi' sh "$f" 2>&1 || true
+}
+nc_forced_watch() { # nc_forced_watch <install log> <pid>: stop the name server once install.sh printed its status line
+  local log=$1 pid=$2 i found=''
+  for i in $(seq 1 1800); do # up to about 90 s
+    if grep -q '^install.sh: status.php: version' "$log" 2>/dev/null; then found=1; break; fi
+    sleep 0.05
+  done
+  if [[ -z $found ]]; then echo 'no status line' >"$WORK/forced-freeze.t"; return 0; fi
+  kill -STOP "$pid" || return 0
+  date +%s.%N >"$WORK/forced-freeze.t"
+  # what an occ call says while the names do not resolve (install.sh sends this output to /dev/null)
+  (sleep 1; timeout 60 podman exec -u www-data nextcloud-app php /var/www/html/occ status >"$WORK/forced-occ-status.txt" 2>&1) &
+  sleep "$NC_FORCED_FREEZE"
+  kill -CONT "$pid" || true
+  date +%s.%N >"$WORK/forced-thaw.t"
+  wait || true
+}
+nc_forced_stop() { # the stop of run 52161599630 on purpose, then the same install.sh once more
+  local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} pid rc arc watcher phrases t0 when
+  pid=$(aardvark_pids)
+  pid=${pid%%,*}
+  if [[ $pid == none ]]; then
+    info measure 'forced stop: skipped, no aardvark-dns process found' "$pid"
+    return 0
+  fi
+  say "forced: the names in the app container do not resolve for ${NC_FORCED_FREEZE}s right after install.sh's status check"
+  rm -f "$WORK/forced-freeze.t" "$WORK/forced-thaw.t" "$WORK/forced-occ-status.txt"
+  t0=$(date +%s.%N)
+  rec marker --step ncforced --event start
+  nc_forced_watch "$RES/measure-forced.log" "$pid" &
+  watcher=$!
+  if (cd "$dir" && scripts/install.sh) >"$RES/measure-forced.log" 2>&1; then rc=0; else rc=$?; fi
+  wait "$watcher" || true
+  kill -CONT "$pid" 2>/dev/null || true
+  sleep 30
+  if (cd "$dir" && scripts/install.sh) >"$RES/measure-forced-again.log" 2>&1; then arc=0; else arc=$?; fi
+  rec marker --step ncforced --event end
+  when=$(awk -v t0="$t0" 'NR == 1 { if ($1 ~ /^[0-9.]+$/) printf "+%.1f s after install.sh started", $1 - t0; else print }' \
+    "$WORK/forced-freeze.t" 2>/dev/null || true)
+  phrases=$(grep -ohE 'could not translate host name "[a-z-]+" to address: [A-Za-z ]+|getaddrinfo for [a-z-]+ failed: [A-Za-z ]+|Temporary failure in name resolution|Name or service not known' \
+    "$WORK/forced-occ-status.txt" 2>/dev/null | sort | uniq -c || true)
+  info measure "forced stop: install.sh at ${NC_AFTER:0:12} with the network's name server stopped for ${NC_FORCED_FREEZE}s from its status line on: exit $rc" \
+    "$(printf 'name server stopped: %s\nlast lines:\n%s\n' "${when:-not stopped}" "$(tail -n 3 "$RES/measure-forced.log")")"
+  info measure 'forced stop: what occ status said while the names did not resolve (matched phrases only)' "${phrases:-no matching phrase}"
+  info measure 'forced stop: the Nextcloud app around it (status.php through the gateway, probes inside the app container)' \
+    "$(python3 "$HERE/ncstall.py" window --res "$RES" --step ncforced --settle 0 2>&1 || true)"
+  if ((rc != 0)); then
+    check measure "after the forced stop (exit $rc), the same install.sh run again exits 0" same_value 0 "$arc"
+    check measure 'after the forced stop, the same install.sh run again ends healthy (smoke passed)' \
+      log_has "$RES/measure-forced-again.log" 'is installed and healthy'
+  else
+    info measure "forced stop: install.sh did not stop (it got through the stopped name server); run again: exit $arc" \
+      "$(tail -n 2 "$RES/measure-forced-again.log")"
+  fi
+}
 phase_measure_nextcloud() {
   local old=$HOME/woow-nextcloud-${NC_BEFORE:0:12} new=$HOME/woow-nextcloud-${NC_AFTER:0:12} stop=$WORK/measure.stop
   local n dir commit label rc arc='' t0 before app_before summary again=()
@@ -1407,6 +1472,8 @@ phase_measure_nextcloud() {
   sleep 15
   check measure 'status.php probe succeeds before the runs' probe_baseline_ok "$RES/probe-nextcloud-status.jsonl"
   info measure 'the probes inside the app container write samples (ncprobe.php)' "$(ncprobe_lines 2>&1)"
+  info measure "the app container's resolver settings (search list, options)" "$(nc_resolver_settings)"
+  info measure "Nextcloud's log file before the runs (exists? lines)" "$(nc_logfile_state)"
   app_before=$(unit_started_at nextcloud-app.service)
   for n in $(seq 1 "$NC_MEASURE_RUNS"); do
     if ((n % 2)); then dir=$new commit=$NC_AFTER label=forward; else dir=$old commit=$NC_BEFORE label=back; fi
@@ -1430,6 +1497,8 @@ phase_measure_nextcloud() {
     arc=''
     sleep "$NC_MEASURE_PAUSE"
   done
+  nc_forced_stop
+  info measure "Nextcloud's log file after the runs (exists? lines)" "$(nc_logfile_state)"
   touch "$stop"
   ncprobe_stop
   sleep 3

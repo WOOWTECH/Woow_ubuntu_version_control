@@ -7,7 +7,9 @@ name: Update path run (Cockpit, EMQX, Nextcloud)
 # Nextcloud maint/image-v1 284266aa. Downtime probes run the whole time. Public sources only (repos at pinned
 # commits, images by digest, Node.js by checksum); generated throwaway credentials are masked; the artifact holds
 # logs and JSON results only. Two more jobs reproduce or measure findings of earlier runs (EMQX password in the log;
-# the Nextcloud app stall after the Office and gateway restart). See distribution/ci/update-path/README.md.
+# the Nextcloud app stall after the Office and gateway restart). A push whose head commit message contains
+# [measure-only] runs only the measurement job (for a change to the measurement alone; the main job's last full run
+# stays the reference). See distribution/ci/update-path/README.md.
 on:
   push:
     branches: [feat/update-path-e2e-20261227]
@@ -22,6 +24,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   update-path:
+    if: ${{ !contains(github.event.head_commit.message, '[measure-only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     env:
@@ -90,6 +93,7 @@ jobs:
   # upgrade.sh rolls the EMQX update back. Same before state as above for EMQX (937ab4b1), then restarts with
   # clients connecting, the installed smoke test, and upgrade.sh at main HEAD twice.
   repro-emqx-password-log:
+    if: ${{ !contains(github.event.head_commit.message, '[measure-only]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -126,9 +130,11 @@ jobs:
   # Measurement of a finding of runs 52161599630 and 52164090132: right after install.sh restarted nextcloud-office
   # and nextcloud-gateway, the Nextcloud app did not answer for 38 s and 20 s, and in the first run install.sh exited 1
   # without a message (an occ call in that window failed). Same Nextcloud before state as above (19a76095), then
-  # install.sh 12 times, alternately at 284266aa (= step 3) and back at 19a76095 (the scripts are the same; each run
+  # install.sh 16 times, alternately at 284266aa (= step 3) and back at 19a76095 (the scripts are the same; each run
   # restarts the same two units), with probes through the gateway and from inside the app container (database and
-  # Redis by name, by address, name lookups). An install.sh that stops is run once more, as the owner would.
+  # Redis by name, by address, name lookups). An install.sh that stops is run once more, as the owner would. Last, the
+  # stop of run 52161599630 on purpose: the network's name server is stopped for 30 s right after install.sh's status
+  # line, then the same install.sh runs once more.
   measure-nextcloud-stall:
     runs-on: ubuntu-24.04
     timeout-minutes: 120

@@ -39,13 +39,17 @@ twice.
 A third job, `measure-nextcloud-stall`, measures a finding of runs 52161599630 and 52164090132: right after
 `install.sh` restarted `nextcloud-office` and `nextcloud-gateway`, the Nextcloud app did not answer for 38 s and 20 s,
 and in the first run `install.sh` exited 1 without a message (its next `occ` call failed in that window and its
-output goes to `/dev/null`). The job builds the same Nextcloud before state (19a76095) and runs `install.sh` 12 times,
+output goes to `/dev/null`). The job builds the same Nextcloud before state (19a76095) and runs `install.sh` 16 times,
 alternately at 284266aa (step 3) and back at 19a76095: the scripts are identical in both commits, and every run
 restarts the same two units, so every run is a sample of step 3's window. Probes: `status.php` through the gateway
 every 0.25 s, and `ncprobe.php` inside the app container (PostgreSQL and Redis by name, by address, and the name
 lookups alone, every second). After each run it keeps Nextcloud's own log entries of the run; an `install.sh` that
-stops is run once more, as the owner would. The main job's step 3 records the same probes and log entries, and runs
-`install.sh` once more if the first run stops (the first exit code still decides the step).
+stops is run once more, as the owner would. Last, the stop of run 52161599630 on purpose: the network's name server
+(`aardvark-dns`) is stopped (SIGSTOP) for 30 s as soon as `install.sh` prints its status line, an `occ status` in
+that window shows what the silent call meets, and after the name server runs again the same `install.sh` runs once
+more. The main job's step 3 records the same probes and log entries, and runs `install.sh` once more if the first
+run stops (the first exit code still decides the step). A push whose head commit message contains `[measure-only]`
+runs only this job.
 
 Files:
 
