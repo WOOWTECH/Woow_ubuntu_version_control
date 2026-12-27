@@ -40,8 +40,8 @@
 還沒決定（等負責人）：
 
 - 預設的 Cockpit 品牌：woowtech 或 apporo。兩種都會繼續支援，建置時用 `--brand` 指定。
-- 建置之前，參考機要不要先裝 Cockpit 2026.12.27.1、EMQX `a28604d21cd9` 和 Nextcloud `284266aa33c1`
-  （見[待換的版本](#待換的版本)）。
+- 建置之前，參考機要不要先裝當時最新的 Cockpit 版本、EMQX `a28604d21cd9` 和 Nextcloud `284266aa33c1`
+  （見[待換的版本](#待換的版本)：Cockpit 用負責人核准當時的最新版本，並先經過更新流程的測試；至少要 2026.12.27.1）。
 - 交出去的機器要不要像參考機一樣，讓 RustDesk 跑在一個沒有螢幕的虛擬畫面上
   （見[遠端維護](#遠端維護rustdesk-和-tailscale)）。
 
@@ -101,8 +101,10 @@ EMQX 和 Nextcloud 固定在參考機現在跑的版本，參考機更新之前�
   換版之前，建置時會把 PR #18 上游那一行原封不動補上，並記錄成補丁（見[補丁](#補丁)）。
   預定換成 `a28604d21cd9`，也就是 main 上合併 PR #18 的 commit。PR #18 把那一行清理指令正式做進套件；
   這個 commit 也包含 PR #19（設定引擎 2.0.8），而設定引擎 2.0.8 需要先裝好 Cockpit 2026.12.27.1
-  （`f6f74cd53efb`）。順序：先換 Cockpit 2026.12.27.1，再換 EMQX。EMQX 的 main 現在是
-  `25a2352d24a7`（PR #20，只有設定）。
+  （`f6f74cd53efb`）或之後的版本。順序：先換 Cockpit，再換 EMQX。這裡不寫死 Cockpit 的版本：
+  換版時用負責人核准當時 Woow_cockpit 的最新版本，而且那個版本要先經過更新流程的工作流程
+  （`update-path-e2e.yml`，草稿 PR #14）測試；2026.12.27.1 以後的版本都符合設定引擎的需求。
+  EMQX 的 main 現在是 `25a2352d24a7`（PR #20，只有設定）。
 - **Nextcloud 固定在 `19a76095e00f`**：這個 commit 在 `maint/image-v1` 上
   （PR #13 合併前的那個 commit），會一直留在那條分支上。它也剛好是草稿 PR #7 的最新版，
   但 PR #7 是要合進 main，而 main 已經比兩者的共同起點多了 13 個 commit，裡面有參考機沒在跑的變更。
@@ -185,10 +187,16 @@ Xvfb 畫面上；交出去的機器要不要也這樣，還沒決定（等負責
 沒有這個套件時（不是照 `build-plan.json` 建的機器），系統套件步驟照舊裝 Ubuntu 的 nodejs 18，並提示這台裝不了
 `cloudflare` 模式的 Pi 入口；`cockpit` 也會在改任何東西之前就拒絕裝這種入口。
 
-關於更新流程：從母片做出來的設備會一直算是母片建置（封裝時保留 `/etc/woow-image/image.json`），而 `apply`
-（最後會跑 `verify`）不會安裝任何供應商套件（只有建置步驟 `vendor-nodejs` 會）。所以之後的版本如果換掉這個
-固定版本，在新套件送到這些設備之前，`verify` 都會判定失敗；那個版本要先在 `apply` 或它的更新流程裡加上安裝
-供應商套件的步驟（`provenance.json` 的 `vendor_packages.update_path`）。這個版本不受影響：母片裝的就是這個版本。
+關於更新流程：從母片做出來的設備會一直算是母片建置（封裝時保留 `/etc/woow-image/image.json`），所以 `verify`
+會一直要求它檢查的那個版本所記錄的供應商套件版本。因此 `apply` 的第一步是 `vendor`（也可以單獨跑
+`woow-release.py vendor`）：在母片建置上，以及已經裝了同一家供應商較舊版本的機器上，它用建置步驟
+`vendor-nodejs` 的同一套方式安裝這個版本記錄的套件：`fetch-verified.py` 下載固定的 `.deb`，大小和 SHA-256
+要和 `provenance.json` 從供應商簽章索引記下的一樣才留下，再用 `apt-get install` 安裝那個檔案。所有套件都先
+檢查、先下載完，才開始第一個安裝；下載失敗、大小或 SHA-256 不同，或母片建置上已經是更新的版本（`apply`
+從不降版），`apply` 都會停下來並說明「Nothing was changed」（什麼都沒改）。直接用 `apply` 裝的機器（Ubuntu 的
+nodejs，或沒有裝）這一步只列在報告裡，和 `verify` 一樣。`build-lock-vendor-pins.yml` 的 `apply-vendor-update`
+工作在 GitHub 的機器上先裝一個較舊的 NodeSource 20.x，把機器設成像從母片做出來的設備，再實際跑這一步
+（`provenance.json` 的 `vendor_packages.update_path`）。這個版本的母片本身就裝這個版本。
 
 母片只裝套件本身，設備上不加 NodeSource 的 apt 來源或金鑰。Node.js 20 已在 2026-04-30 停止支援，
 20.20.2 是最後一版，那個套件庫不會再有更新；第二片母片應該換成仍在支援的 Node.js 版本。

@@ -33,18 +33,31 @@ PROVENANCE = json.loads(_provenance_file.read_text()) if _provenance_file.is_fil
 # Claude Code and Codex at the release's versions, installed over the native
 # installer's own pins (see install_native_clis). Empty: keep the installer's pins.
 NATIVE_CLIS = PROVENANCE.get('native', {}).get('cli_pins', {}).get('packages', {})
+# The release's vendor packages (provenance.json vendor_packages), by Debian package name.
+VENDOR_PACKAGES = PROVENANCE.get('vendor_packages', {}).get('packages', {})
 # The release's Node.js (provenance.json vendor_packages): the golden-image build installs it from its
-# vendor (build-plan step vendor-nodejs) before the platform step. It provides node and npm and conflicts
-# with Ubuntu's npm, so platform_install leaves Ubuntu's nodejs and npm out once it is installed.
-VENDOR_NODEJS = PROVENANCE.get('vendor_packages', {}).get('packages', {}).get('nodejs')
+# vendor (build-plan step vendor-nodejs) before the platform step, and so does apply (step vendor) where
+# verify requires it or the vendor's package is already installed (vendor_action). It provides node and npm
+# and conflicts with Ubuntu's npm, so platform_install leaves Ubuntu's nodejs and npm out once it is installed.
+VENDOR_NODEJS = VENDOR_PACKAGES.get('nodejs')
 UBUNTU_NODE_PACKAGES = ('nodejs', 'npm')
+# apply's vendor step uses the build's own download check, and stages each file where build.py does
+# (build.DOWNLOADS, under the account's home); the staged file is removed after its install.
+FETCH_VERIFIED = ROOT / 'image/fetch-verified.py'
+VENDOR_DOWNLOADS = '.cache/woow-image/downloads'
 # An image build: the golden-image build marks its machine (build.py mark-build-machine, imagelib.BUILD_MARKER)
 # and writes the image record (build.py install-first-boot), which a device made from the image keeps. There
-# verify requires the vendor packages the build installs; after a direct apply it only reports them.
+# verify requires the vendor packages the build installs, and apply's vendor step installs the release's pin;
+# after a direct apply verify only reports them, and apply updates one only where the vendor's own package is
+# already installed (vendor_action).
 IMAGE_BUILD_FILES = (Path('/etc/woow-image/build-machine.json'), Path('/etc/woow-image/image.json'))
 PLATFORM_APT_PACKAGES = ('podman', 'uidmap', 'slirp4netns', 'fuse-overlayfs', 'dbus-user-session', 'git', 'curl', 'jq',
                          'openssl', 'zstd', 'age', 'rsync', 'python3', 'python3-venv', 'nodejs', 'npm', 'build-essential',
                          'tmux', 'xz-utils', 'unzip', 'iproute2')
+# The steps of apply, in order. vendor comes first: the platform step leaves Ubuntu's nodejs and npm out only
+# when the release's Node.js is the installed one.
+APPLY_STEPS = ['vendor', 'platform', 'sources', 'images', 'apps', 'office', 'native', 'cockpit', 'mcp', 'local-links',
+               'backup-catalog', 'verify']
 STATE = Path.home() / '.local/state/woow-release' / RELEASE
 SOURCES = STATE / 'sources'
 QDIR = Path.home() / '.config/containers/systemd'
@@ -205,6 +218,118 @@ def image_build_file(files=None):
     """The file that makes this machine an image build (IMAGE_BUILD_FILES), or None after a direct apply."""
     return next((path for path in (IMAGE_BUILD_FILES if files is None else files)
                  if path.exists() or path.is_symlink()), None)
+
+def vendor_tag(version):
+    """The letters of a Debian revision, which name whose build a package is: '20.20.2-1nodesource1' gives
+    'nodesource', Ubuntu's '18.19.1+dfsg-6ubuntu5' gives 'ubuntu'; '' for no version or no revision."""
+    revision = version.rpartition('-')[2] if isinstance(version, str) and '-' in version else ''
+    return re.sub('[^a-z]', '', revision.lower())
+
+def version_older(version, than):
+    """True when dpkg orders version before than."""
+    return subprocess.run(['dpkg', '--compare-versions', version, 'lt', than]).returncode == 0
+
+def vendor_action(pin, installed, image_build, older):
+    """What apply does with one vendor package (older: nothing or an older version than the pin is installed).
+
+    'current': the release's version is the installed one. 'install': on an image build (verify requires the pin
+    there) and where the vendor's own package is installed (the same vendor_tag), when the installed version is
+    older. 'refuse': an image build with a newer version (verify requires the pin, apply never downgrades).
+    'report': otherwise; a direct apply install keeps what it has (Ubuntu's nodejs 18, nothing, or a newer
+    vendor package) and verify only reports the pin."""
+    if installed == pin['version']:
+        return 'current'
+    if image_build is not None:
+        return 'install' if older else 'refuse'
+    tag = vendor_tag(pin['version'])
+    if tag and vendor_tag(installed) == tag and older:
+        return 'install'
+    return 'report'
+
+def vendor_pin_problem(name, pin):
+    """Why apply cannot install this vendor pin the way the build does (a pinned .deb, checked by size and
+    SHA-256), or None. A vendor package with its own apt repository is installed by the build only."""
+    if not (isinstance(pin, dict) and isinstance(pin.get('version'), str) and pin['version']
+            and str(pin.get('url', '')).startswith('https://') and str(pin['url']).endswith('.deb')
+            and re.fullmatch('[0-9a-f]{64}', str(pin.get('sha256', ''))) and type(pin.get('size')) is int
+            and pin['size'] > 0):
+        return f'{name}: provenance.json vendor_packages needs its version, an https .deb URL, a SHA-256 and a size'
+    if pin.get('apt_repository'):
+        return f'{name}: a vendor package with its own apt repository is installed by the golden-image build only'
+    return None
+
+def vendor_commands(pin, stage):
+    """The commands of build.py's vendor step for a package without an apt repository (Build.remote_commands):
+    fetch-verified.py keeps the pinned .deb only when its size and SHA-256 are the ones provenance.json records
+    from the vendor's signed index, apt-get installs that file, the staged file is removed."""
+    staged = Path(stage) / Path(pin['url']).name
+    return [['python3', FETCH_VERIFIED, '--url', pin['url'], '--sha256', pin['sha256'], '--size', str(pin['size']),
+             '--output', staged],
+            ['sudo', 'apt-get', 'install', '-y', staged],
+            ['rm', '-f', staged]]
+
+def vendor_install(packages=None, home=None):
+    """apply step vendor: the release's vendor packages (provenance.json vendor_packages), before the platform step.
+
+    Installed the way the golden-image build step vendor-nodejs installs them (vendor_commands) on an image build
+    and where the vendor's package is installed at an older version (vendor_action); a direct apply install is left
+    as it is (report only, as in verify). Every pin is checked and every download verified before the first
+    apt-get run: a bad pin, a newer version on an image build, a failed download or a size or SHA-256 that differs
+    stops apply with nothing changed.
+    """
+    packages = VENDOR_PACKAGES if packages is None else packages
+    stage = (Path.home() if home is None else Path(home)) / VENDOR_DOWNLOADS
+    image_build = image_build_file()
+    decided = []
+    for name, pin in sorted(packages.items()):
+        problem = vendor_pin_problem(name, pin)
+        if problem:
+            raise SystemExit(problem + '. Nothing was changed.')
+        installed = installed_version(name)
+        older = installed is None or (installed != pin['version'] and version_older(installed, pin['version']))
+        action = vendor_action(pin, installed, image_build, older)
+        if action == 'refuse':
+            raise SystemExit(f'{name} {installed} is newer than the release package {pin["version"]}: verify requires '
+                             f'the release version on an image build ({image_build}) and apply never downgrades a '
+                             'package. Nothing was changed.')
+        decided.append((name, pin, installed, action))
+    todo = []
+    for name, pin, installed, action in decided:
+        if action == 'current':
+            print(f'{name} {pin["version"]} (provenance.json vendor_packages) is the installed one.', flush=True)
+        elif action == 'report':
+            print(f'{name}: the release package {pin["version"]} is not installed (found {installed or "none"}); '
+                  'a direct apply install keeps what it has and verify only reports it.', flush=True)
+        else:
+            why = f'image build {image_build}' if image_build is not None else "the vendor's package is installed"
+            print(f'{name}: installing the release package {pin["version"]} from its vendor (found '
+                  f'{installed or "none"}; {why}).', flush=True)
+            todo.append((name, pin, vendor_commands(pin, stage)))
+    for number, (name, pin, (fetch, _install, _remove)) in enumerate(todo):
+        if run(fetch, check=False).returncode:
+            for _name, _pin, (_fetch, _install, remove) in todo[:number]:
+                run(remove, check=False)  # the files already verified; the failed one was not kept
+            raise SystemExit(f'{name} {pin["version"]}: the vendor package could not be downloaded, or its size or '
+                             'SHA-256 differs from provenance.json (fetch-verified.py, above). Nothing was changed.')
+    for number, (name, pin, (_fetch, install, remove)) in enumerate(todo):
+        done = run(install, check=False).returncode == 0
+        run(remove, check=False)
+        if not done or installed_version(name) != pin['version']:
+            for _name, _pin, (_fetch, _install, left) in todo[number + 1:]:
+                run(left, check=False)
+            raise SystemExit(f'{name}: apt-get did not install the verified release package {pin["version"]} '
+                             "(see apt's messages above).")
+
+def vendor_status(image_build, packages=None):
+    """verify's vendor_packages entries: each release vendor package's installed version, whether it is the
+    release's, and whether verify requires it (on an image build; after a direct apply it is only reported)."""
+    packages = VENDOR_PACKAGES if packages is None else packages
+    status = {}
+    for name, pin in sorted(packages.items()):
+        found = installed_version(name)
+        status[name] = {'version': found, 'release': pin['version'], 'matches': found == pin['version'],
+                        'required': image_build is not None}
+    return status
 
 def mcp_checkouts(lock=None):
     """Each MCP product's checkout: the commit its locked admin image was built from.
@@ -946,18 +1071,14 @@ def verify(selection=None, allow_development=False):
     overlay_record = json.loads(overlay.read_text()) if overlay.is_file() else {}
     result['native_startup_overlay_matches'] = plugin_installer.is_file() and overlay_record.get('probe_timeout_ms') == 30000 and overlay_record.get('installed_sha256') == digest(plugin_installer)
     result['platform_packages'], platform_held = platform_status()
-    # The release's Node.js (vendor_packages). Required on an image build (build-plan step vendor-nodejs installs
-    # it): missing or another version fails. Only reported after a direct apply: such a machine keeps Ubuntu's
-    # nodejs 18 and still passes; only a cloudflare Pi entrance needs Node.js 20, and cockpit refuses that
-    # entrance before any change (public_node_problem).
+    # The release's vendor packages (vendor_packages: its Node.js). Required on an image build (build-plan step
+    # vendor-nodejs installs it, and apply's vendor step installs a later release's pin there): missing or another
+    # version fails. Only reported after a direct apply: such a machine keeps Ubuntu's nodejs 18 and still passes;
+    # only a cloudflare Pi entrance needs Node.js 20, and cockpit refuses that entrance before any change
+    # (public_node_problem).
     image_build = image_build_file()
     result['image_build'] = str(image_build) if image_build else None
-    result['vendor_packages'] = {}
-    if VENDOR_NODEJS:
-        found = installed_version('nodejs')
-        result['vendor_packages']['nodejs'] = {'version': found, 'release': VENDOR_NODEJS['version'],
-                                               'matches': found == VENDOR_NODEJS['version'],
-                                               'required': image_build is not None}
+    result['vendor_packages'] = vendor_status(image_build)
     policy = Path('/etc/needrestart/conf.d/woow-release.conf')
     result['maintenance'] = {
         'release_packages_held': platform_held,
@@ -1005,7 +1126,7 @@ def verify(selection=None, allow_development=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['plan', 'brand', 'platform', 'sources', 'images', 'apps', 'office', 'native', 'cockpit', 'mcp', 'local-links', 'backup-catalog', 'verify', 'apply'])
+    p.add_argument('action', choices=['plan', 'brand', *APPLY_STEPS, 'apply'])
     p.add_argument('--materials', type=Path, default=Path('/mnt/materials/images'))
     p.add_argument('--address', help='LAN IPv4 address; detected automatically for a fresh device')
     p.add_argument('--apps', nargs='+', choices=APPS)
@@ -1051,9 +1172,10 @@ def main():
         if args.action in ('apply', 'cockpit', 'brand') and selection['mode'] in ('production', 'development'):
             # Validate source provenance before any platform/application changes.
             brands.prepare_source(STATE, selection)
-        steps = ['platform', 'sources', 'images', 'apps', 'office', 'native', 'cockpit', 'mcp', 'local-links', 'backup-catalog', 'verify'] if args.action == 'apply' else [args.action]
+        steps = APPLY_STEPS if args.action == 'apply' else [args.action]
         for step in steps:
-            if step == 'platform': platform_install()
+            if step == 'vendor': vendor_install()
+            elif step == 'platform': platform_install()
             elif step == 'sources': fetch_sources(args.materials); source_modes()
             elif step == 'images': import_images(args.materials, args.apps); patch_images(); patch_first_boot()
             elif step == 'apps': patch_first_boot(); configure(args.address); install_apps(args.apps or list(APPS))
