@@ -25,6 +25,11 @@ import sys
 # verify.py http-entry-points names of the applications outside each stage
 APPS_OUT_OF_SCOPE = {1: ('ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'),
                      2: ('ha', 'nextcloud', 'odoo', 'litellm')}
+# What verify.py dynamic leaves out on a device flashed from the image of each stage (the checks that carry
+# outside_ci_scope), no more and no less: the entry points of the applications outside the stage, and in
+# stage 1, which installs no application, the service secrets.
+OUTSIDE_CI_SCOPE = {1: {'http-entry-points': list(APPS_OUT_OF_SCOPE[1]), 'podman-secrets-created': ['every application']},
+                    2: {'http-entry-points': list(APPS_OUT_OF_SCOPE[2])}}
 # stage 2 (build.py --ci-scope stage2): packages whose images are all public, with their checklist row
 STAGE_PACKAGES = {
     2: {'emqx': ('H3', 'EMQX', ('woow-emqx', 'woow-emqx-entrance'),
@@ -126,45 +131,50 @@ class Checklist:
         return [r for r in self.rows if r['result'] in ('fail', 'not-run') and not r.get('known_lock_gap')]
 
 
-def verify_report_rows(checklist, ident, title, step, code, report, mode):
-    """One row for a verify.py report: failures explained by the stage or a known lock gap are named, not hidden."""
+def verify_summary(checklist, code, report, mode):
+    """(result, detail, known lock gap) of a verify.py report. verify.py exits 1 when a check failed, so a
+    non-zero exit fails the row unless every failed check is a known lock gap of the release (then the row
+    fails as that gap). On a device of a CI-scoped image, verify.py dynamic names what the scope does not
+    install (outside_ci_scope) instead of failing it: that must be exactly what the stage leaves out
+    (OUTSIDE_CI_SCOPE), and the row is partial then."""
     if report is None:
-        checklist.ok(ident, title, None, step, f'no verify.py {mode} output (exit {code})')
-        return
-    fails = [c for c in report.get('checks', []) if c['status'] == 'fail']
-    warns = [c['name'] for c in report.get('checks', []) if c['status'] == 'warn']
-    unexplained, stage1, gaps = [], [], []
-    for check in fails:
-        name = check['name']
-        if name in checklist.gaps:
-            gaps.append(name)
-        elif checklist.stage == 1 and name == 'podman-secrets-created':
-            stage1.append(name + ' (stage 1 installs no application, so no service secret exists)')
-        elif checklist.stage in APPS_OUT_OF_SCOPE and name == 'http-entry-points':
-            bad = [item.split('=')[0] for item in check.get('detail', '').split(', ') if '=' in item]
-            if bad and all(b in APPS_OUT_OF_SCOPE[checklist.stage] for b in bad):
-                stage1.append(name + f' (only entry points of applications outside stage {checklist.stage}: '
-                              + ', '.join(bad) + ')')
-            else:
-                unexplained.append(name + ': ' + check.get('detail', ''))
-        else:
-            unexplained.append(name + (': ' + check['detail'] if check.get('detail') else ''))
-    passed = sum(1 for c in report.get('checks', []) if c['status'] == 'pass')
-    detail = f'{passed} pass, {len(fails)} fail, {len(warns)} warn'
+        return 'not-run', f'no verify.py {mode} output (exit {code})', None
+    checks = report.get('checks', [])
+    fails = [c for c in checks if c['status'] == 'fail']
+    warns = [c['name'] for c in checks if c['status'] == 'warn']
+    gaps = [c['name'] for c in fails if c['name'] in checklist.gaps]
+    unexplained = [c['name'] + (': ' + c['detail'] if c.get('detail') else '') for c in fails if c['name'] not in gaps]
+    outside = {c['name']: list(c['outside_ci_scope']) for c in checks if c.get('outside_ci_scope')}
+    expected = OUTSIDE_CI_SCOPE.get(checklist.stage, {}) if mode == 'dynamic' else {}
+    if outside != expected:
+        unexplained.append(f'left out for the CI scope: {outside or "nothing"}; stage {checklist.stage} leaves out '
+                           f'{expected or "nothing"}')
+    if code != 0 and not fails:
+        unexplained.append(f'exit {code} without a failed check')
+    elif code == 0 and fails:
+        unexplained.append('exit 0 with a failed check')
+    passed = sum(1 for c in checks if c['status'] == 'pass')
+    detail = f'exit {code}; {passed} pass, {len(fails)} fail, {len(warns)} warn'
     if warns:
         detail += '; warn: ' + ', '.join(warns)
-    if stage1:
-        detail += f'; not applicable to stage {checklist.stage}: ' + '; '.join(stage1)
+    if outside:
+        detail += f'; not checked on this stage {checklist.stage} device (outside its CI scope): ' + \
+            '; '.join(f'{name} ({", ".join(items)})' for name, items in outside.items())
     if unexplained:
         detail += '; FAIL: ' + '; '.join(unexplained)
     if gaps:
         detail += '; known lock gap: ' + ', '.join(gaps)
     if unexplained:
-        checklist.add(ident, title, 'fail', step, detail)
-    elif gaps:
-        checklist.add(ident, title, 'fail', step, detail, known_gap='; '.join(checklist.gaps[g] for g in gaps))
-    else:
-        checklist.add(ident, title, 'pass' if not stage1 else 'partial', step, detail)
+        return 'fail', detail, None
+    if gaps:
+        return 'fail', detail, '; '.join(checklist.gaps[g] for g in gaps)
+    return ('partial' if outside else 'pass'), detail, None
+
+
+def verify_report_rows(checklist, ident, title, step, code, report, mode):
+    """One row for a verify.py report: what the stage leaves out and known lock gaps are named, never hidden."""
+    result, detail, gap = verify_summary(checklist, code, report, mode)
+    checklist.add(ident, title, result, step, detail, known_gap=gap)
 
 
 GPT_PARTS = ('protective MBR and primary GPT header', 'primary GPT entries', 'backup GPT entries', 'backup GPT header')
@@ -289,7 +299,8 @@ def evaluate(folder, commit=None, stage=1):
         c.add('B4', 'Build record', 'pass' if eligible is False and record.get('ci_scope') else
               ('pass' if eligible else 'fail'), 'build',
               f"release_eligible {eligible}; lab build: CI scope {record.get('ci_scope')} is never release eligible")
-    c.not_covered('B3', 'Release verification', f'release-verify needs every application; outside the stage {stage} scope')
+    c.not_covered('B3', 'Release verification', f'release-verify needs every application; outside the stage {stage} scope '
+                  '(the Node.js 20 pin it also checks on an image build: B10)')
     vmc = res.load('build-checks-vm.json')
     if vmc is None:
         for ident, title in (('B5', 'All containers healthy'), ('B6', 'First-boot tools installed, not enabled'),
@@ -306,18 +317,19 @@ def evaluate(folder, commit=None, stage=1):
         c.ok('B7', 'Logs private', vmc.get('B7_logs_private'), 'build', json.dumps(vmc.get('B7_logs')))
         canary = vmc.get('B8_canary') or {}
         locations = canary.get('locations') or []
-        # the five locations the checklist names; build.py may record more (the build log)
+        # the six places the checklist names; any other recorded place is listed
         kinds = {'Podman secret': 'podman-secret:', 'env file': '.env', 'journal': 'journal:',
-                 'removed container': 'podman-database:', 'root file': '/var/tmp/'}
+                 'removed container': 'podman-database:', 'build log': 'build-log', 'root file': '/var/tmp/'}
 
         def kind_of(location):
             return next((k for k, mark in kinds.items()
-                         if (location.endswith(mark) if mark == '.env' else location.startswith(mark))), None)
+                         if (location.endswith(mark) if mark == '.env' else
+                             location == mark if mark == 'build-log' else location.startswith(mark))), None)
 
-        missing = sorted(set(kinds) - {kind_of(loc) for loc in locations})
+        missing = [k for k in kinds if k not in {kind_of(loc) for loc in locations}]
         extra = [loc for loc in locations if kind_of(loc) is None]
         c.ok('B8', 'Canary planted', bool(canary.get('recorded')) and not missing, 'build',
-             f'recorded {canary.get("recorded")}, {len(locations)} locations; the five of the checklist: '
+             f'recorded {canary.get("recorded")}, {len(locations)} locations; the six of the checklist: '
              + (('missing ' + ', '.join(missing)) if missing else 'all present')
              + (('; also ' + ', '.join(extra)) if extra else ''))
         popcon = vmc.get('B9_popularity_contest') or ''
@@ -328,6 +340,8 @@ def evaluate(folder, commit=None, stage=1):
         f11 = vmc.get('F11_first_boot_on_build_machine') or {}
         c.ok('F11', 'First boot refuses the build machine', f11.get('exit_code') == 1 and f11.get('refused') and
              'build machine' in f11.get('message', '') and f11.get('unchanged'), 'build', f11.get('message', ''))
+
+    nodejs_row(c, release, record, res.load('build-facts.json'), boot1)
 
     # -- C. seal -----------------------------------------------------------------------------------
     code, sdry, _ = res.wrapped('seal-dry-run.json')
@@ -706,7 +720,7 @@ def stand_in_problems(gate, boot2_gate):
 def f12_row(c, stage, boot1, boot2, harness):
     """F12: no CI scope installs an account-gated package, so device.sh adds two CI-only stand-ins under the names
     of gated units whose packages no scope installs (one user, one system unit); the account gate drop-ins that
-    seal.py wrote into the image decide whether they start."""
+    seal.py wrote into the image decide whether they start. Without the stand-ins F12 is untested: a failure."""
     gates = (boot1.get('gates') or {}).get('gates') or []
     later = {g['unit']: g for g in (boot2.get('gates') or {}).get('gates') or []}
     stand_ins = (harness.get('ci_hook') or {}).get('gate_stand_ins') or {}
@@ -724,9 +738,11 @@ def f12_row(c, stage, boot1, boot2, harness):
     problems += [f'{unit}: stand-in not in the plan' for unit in missing]
     scopes = {stand_ins.get(g['unit']) for g in gates if g['unit'] in stand_ins}
     if not stand_ins:
-        c.add('F12', F12_TITLE, 'not-covered' if not problems else 'fail', 'device',
-              f"none of the {len(gates)} account-gated units is installed in stage {stage}; their gate drop-ins name the "
-              f".ready marker: {not problems}")
+        problems.append('the harness record names no CI stand-in (harness.json ci_hook.gate_stand_ins), so no account '
+                        'gate was tested')
+        c.add('F12', F12_TITLE, 'fail', 'device',
+              'FAIL: ' + '; '.join(problems) + f"; none of the {len(gates)} account-gated units is installed in stage "
+              f"{stage}")
         return
     if scopes != {'user', 'system'}:
         problems.append(f'stand-ins tested for {sorted(map(str, scopes))}, not for a user and a system unit')
@@ -735,6 +751,9 @@ def f12_row(c, stage, boot1, boot2, harness):
               "refused again once it is gone, skipped again at boot 2; the other account-gated units: drop-in present "
               f"and naming the marker; no account-gated package is in stage {stage}")
     c.ok('F12', F12_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '') + detail)
+
+
+VERIFY_AFTER_TITLE = 'verify.py dynamic passes after the password change and the first-login check'
 
 
 def pam_rows(c, boot2):
@@ -767,6 +786,7 @@ def pam_rows(c, boot2):
         c.ok('F5', 'Banner removed after change', None, 'device', 'no password change results from boot 2')
         c.ok('VM-PAM-RESTORED', 'After the password change the vendor systemd-user PAM file applies again', None,
              'device', 'no password change results from boot 2')
+        c.ok('VM-VERIFY-AFTER-CHANGE', VERIFY_AFTER_TITLE, None, 'device', 'no password change results from boot 2')
         return
     before, after = change.get('before') or {}, change.get('after') or {}
     changed = (change.get('chpasswd') or {}).get('exit_code') == 0 and (change.get('chpasswd') or {}).get('last_change') \
@@ -782,7 +802,8 @@ def pam_rows(c, boot2):
           f"initial password {after.get('compiled_database_shows_old_password')}, hand-over initial password "
           f"{after.get('handover_initial_password_present')}, must change {after.get('handover_must_change')}")
     check = (change.get('login_check') or {})
-    pam = ((change.get('verify_after') or {}).get('checks') or {}).get('service-account-manager-pam') or {}
+    after_verify = change.get('verify_after') or {}
+    pam = checks_by_name(after_verify.get('output')).get('service-account-manager-pam') or {}
     restored = (changed and before.get('local_file') is True and after.get('local_file') is False and after.get('vendor_file')
                 and after.get('service_account') == 'PAM_SUCCESS' and check.get('Result') == 'success'
                 and check.get('timer_unit_file_state') == 'disabled' and pam.get('status') == 'pass')
@@ -791,6 +812,9 @@ def pam_rows(c, boot2):
          f"{after.get('vendor_file')}; service account through the vendor file {after.get('service_account')}; "
          f"woow-first-login-check.service {check.get('Result')} (start exit {check.get('start_exit')}), timer "
          f"{check.get('timer_unit_file_state')}; verify.py dynamic afterwards: {pam.get('status')} {pam.get('detail', '')[:160]}")
+    # the whole verify.py dynamic run after the change: its exit code counts (VM-VERIFY-AFTER-CHANGE)
+    verify_report_rows(c, 'VM-VERIFY-AFTER-CHANGE', VERIFY_AFTER_TITLE, 'device', after_verify.get('exit_code'),
+                       after_verify.get('output'), 'dynamic')
 
 
 START_LIMIT = re.compile(r'Start request repeated too quickly|Failed with result|Failed to start')
@@ -875,6 +899,56 @@ def g5_row(c, stage, facts1, build):
     if problems:
         detail = 'FAIL: ' + '; '.join(problems) + '; ' + detail
     c.add('G5', 'Service secrets', 'fail' if problems else 'partial', 'device', detail)
+
+
+def release_provenance(release):
+    """provenance.json of the release in this checkout ({} when the release has none)."""
+    try:
+        return json.loads((Path(__file__).resolve().parents[2] / 'releases' / str(release) / 'provenance.json')
+                          .read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+NODEJS_TITLE = 'Node.js 20 from the release pin (build VM and device)'
+
+
+def nodejs_row(c, release, record, build, boot1):
+    """B10: the build step vendor-nodejs installs the release's Node.js (provenance.json vendor_packages)
+    before release-platform, which then leaves Ubuntu's nodejs and npm out; the image carries it to the device.
+    The build installs the package file only, so no NodeSource apt source or key may be configured."""
+    pin = ((release_provenance(release).get('vendor_packages') or {}).get('packages') or {}).get('nodejs')
+    if not pin:
+        c.not_covered('B10', NODEJS_TITLE, f'release {release} pins no Node.js (provenance.json vendor_packages)')
+        return
+    step = ((record or {}).get('steps') or {}).get('vendor-nodejs')
+    machines = (('build VM', (build or {}).get('nodejs')), ('device', ((boot1 or {}).get('facts') or {}).get('nodejs')))
+    if record is None or any(facts is None for _, facts in machines):
+        c.ok('B10', NODEJS_TITLE, None, 'device', f'build step vendor-nodejs {step}; Node.js facts missing for: '
+             + ', '.join(where for where, facts in machines if facts is None))
+        return
+    problems = [] if step == 'done' else [f'build step vendor-nodejs {step}']
+    seen = []
+    for where, facts in machines:
+        packages = facts.get('packages') or {}
+        nodejs = packages.get('nodejs') or {}
+        if nodejs.get('status') != 'installed' or nodejs.get('version') != pin['version']:
+            problems.append(f"{where}: nodejs {nodejs.get('version')} ({nodejs.get('status') or 'unknown to dpkg'})")
+        if facts.get('node_version') != pin.get('node_version'):
+            problems.append(f"{where}: node --version {facts.get('node_version')}")
+        for name in ('npm', 'libnode109'):  # Ubuntu's npm, and the library of Ubuntu's nodejs 18
+            entry = packages.get(name) or {}
+            if entry.get('status') not in (None, 'not-installed'):
+                problems.append(f"{where}: Ubuntu's {name} {entry.get('version')} ({entry.get('status')})")
+        if facts.get('nodesource_apt'):
+            problems.append(f"{where}: NodeSource apt files {facts['nodesource_apt']}")
+        seen.append(f"{where}: nodejs {nodejs.get('version')} ({nodejs.get('status')}), node {facts.get('node_version')}, "
+                    + ', '.join(f"{name} {(packages.get(name) or {}).get('status') or 'unknown to dpkg'}"
+                                for name in ('npm', 'libnode109'))
+                    + f", NodeSource apt files: {', '.join(facts.get('nodesource_apt') or []) or 'none'}")
+    c.ok('B10', NODEJS_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '')
+         + f"pin {pin['version']}, node {pin.get('node_version')} (provenance.json vendor_packages); build step "
+         f"vendor-nodejs {step}; " + '; '.join(seen))
 
 
 def container_healthy(container):

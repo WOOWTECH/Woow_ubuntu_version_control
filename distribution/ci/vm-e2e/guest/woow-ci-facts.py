@@ -307,6 +307,7 @@ def facts(user=SERVICE_USER):
             out['podman_secret_sha256'][name] = sha256(value.strip())
     out['tailscale'] = tailscale_state()
     out['rustdesk'] = rustdesk_state()
+    out['nodejs'] = nodejs_facts()
     cloud = Path('/var/lib/cloud')
     out['cloud_init'] = {'disabled_file': Path('/etc/cloud/cloud-init.disabled').is_file(),
                          'var_lib_cloud_entries': len(os.listdir(cloud)) if cloud.is_dir() else 0}
@@ -349,6 +350,29 @@ def facts(user=SERVICE_USER):
     history = home / '.bash_history'
     out['bash_history_bytes'] = history.stat().st_size if history.is_file() else 0
     return out
+
+
+NODE_PACKAGES = ('nodejs', 'npm', 'libnode109')  # Ubuntu 24.04's nodejs 18 depends on libnode109
+NODE_BINARY = Path('/usr/bin/node')
+APT_SOURCES_LIST = Path('/etc/apt/sources.list')
+APT_SOURCE_PLACES = (Path('/etc/apt/sources.list.d'), Path('/etc/apt/keyrings'), Path('/usr/share/keyrings'))
+
+
+def nodejs_facts():
+    """Node.js (checklist B10): the dpkg state of nodejs, npm and Ubuntu's libnode, the version of the system
+    node, and any NodeSource apt source or key (the build installs the vendor package file only)."""
+    packages = {}
+    for name in NODE_PACKAGES:
+        code, text, _ = run(['dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', name])
+        status, _, version = text.strip().partition(' ')
+        packages[name] = {'status': status or None, 'version': version or None} if code == 0 else None
+    code, text, _ = run([NODE_BINARY, '--version']) if NODE_BINARY.exists() else (127, '', '')
+    sources = [str(path) for place in APT_SOURCE_PLACES for path in sorted(place.glob('*'))
+               if 'nodesource' in path.name.lower() or (path.is_file() and path.suffix in ('.list', '.sources')
+                                                        and 'nodesource' in read(path).lower())]
+    if 'nodesource' in read(APT_SOURCES_LIST).lower():
+        sources.append(str(APT_SOURCES_LIST))
+    return {'packages': packages, 'node_version': text.strip() if code == 0 else None, 'nodesource_apt': sources}
 
 
 def tailscale_state():
@@ -799,15 +823,15 @@ def password_change_tests(user, scrub):
                     else None,
                     'handover_initial_password_present': bool(data.get('initial_password')),
                     'handover_must_change': data.get('must_change_at_first_login')}
+    # the whole report, as verify-dynamic.json of each boot (details masked): the evaluation fails on a non-zero exit
     code, text, err = run(['python3', '-I', TOOLS / 'verify.py', 'dynamic'], timeout=900)
     try:
         report = json.loads(text[text.find('{'):])
-        out['verify_after'] = {'exit_code': code, 'checks': {c['name']: {'status': c['status'], 'detail': scrub(c['detail'])}
-                                                             for c in report.get('checks', [])
-                                                             if c['name'] in ('service-account-manager-pam',
-                                                                              'no-failed-system-units')}}
+        for item in report.get('checks', []):
+            item['detail'] = scrub(str(item.get('detail', '')))
+        out['verify_after'] = {'exit_code': code, 'output': report}
     except ValueError:
-        out['verify_after'] = {'exit_code': code, 'error': scrub(err)[-500:]}
+        out['verify_after'] = {'exit_code': code, 'output': None, 'error': scrub(err)[-500:]}
     return out
 
 

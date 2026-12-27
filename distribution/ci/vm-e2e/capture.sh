@@ -48,11 +48,23 @@ cat "$WORK2/out.txt" "$WORK2/err.txt"
 [ "$code" = 0 ] || die "capture --dry-run refused the sealed build disk"
 endgroup
 
+# The image manifest carries the canary (reversed) so that capture.py verify can search for it again;
+# capture.py prints the manifest. Logs and uploaded results get copies without it.
+without_canary() {
+  python3 -I - "$1" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors='replace').read()
+sys.stdout.write(re.sub(r'("needle_reversed"\s*:\s*)"[^"]*"', r'\1"(not printed)"', text))
+PY
+}
+
 group 'D3b capture.py capture'
 code=0
 start=$SECONDS
 sudo python3 -I "$tools/capture.py" capture --device "$loop" --output "$GOLDEN_IMAGE" --min-output-free-gib "$min_free" \
-  > "$WORK2/out.txt" 2> "$WORK2/err.txt" || code=$?
+  > "$WORK2/out-full.txt" 2> "$WORK2/err.txt" || code=$?
+without_canary "$WORK2/out-full.txt" > "$WORK2/out.txt"
+rm -f "$WORK2/out-full.txt"
 save_json capture.json "$code" "$WORK2/out.txt" "$WORK2/err.txt"
 record harness.json capture_seconds "$((SECONDS - start))"
 cat "$WORK2/out.txt"
@@ -67,7 +79,7 @@ record harness.json image_bytes "$(stat -c %s "$GOLDEN_IMAGE")"
 cp "$GOLDEN_IMAGE.sha256" "$RESULTS/"
 manifest="${GOLDEN_IMAGE%.img.zst}.manifest.json"
 [ -f "$manifest" ] || manifest=$(ls "$GOLDEN_DIR"/*.manifest.json)
-cp "$manifest" "$RESULTS/image-manifest.json"
+without_canary "$manifest" > "$RESULTS/image-manifest.json"
 echo "image sha256: $image_sha"
 endgroup
 
@@ -110,10 +122,10 @@ tail -n 5 "$WORK2/err.txt"
 endgroup
 
 group 'D4b independent canary search in the decompressed image'
-reversed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["canary"]["needle_reversed"])' "$RESULTS/image-manifest.json")
+# The canary comes from the manifest next to the image (not uploaded); it is never printed.
+reversed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["canary"]["needle_reversed"])' "$manifest")
 canary=$(printf '%s' "$reversed" | rev)
-# Not masked: the canary is a random marker made for this throwaway build only, and the image manifest
-# carries it (reversed) by design so capture.py verify can search for it again. It is no secret.
+[ -n "$canary" ] && [ "$reversed" != '(not printed)' ] || die "no canary in the image manifest"
 # count-needle.py reads in bounded memory: grep -a holds a whole line, and the image has
 # gigabytes of zero bytes without a newline (that took all the runner's memory once).
 if hits=$(zstd -dc -q "$GOLDEN_IMAGE" | NEEDLE="$canary" python3 -I "$HARNESS_DIR/count-needle.py"); then

@@ -91,7 +91,30 @@ def gate_rows(boot):
     return {'gates': rows}
 
 
-def pam_results():
+OUTSIDE = {1: ['ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'], 2: ['ha', 'nextcloud', 'odoo', 'litellm']}
+
+
+def dynamic_checks(stage=1):
+    """verify.py dynamic on a correct device of each stage: what the CI scope does not install is named
+    (outside_ci_scope), not failed; exit 0."""
+    secrets = (dict(check('podman-secrets-created', 'pass', '0 secrets; CI scope stage1 installs no application, so '
+                                                            'first boot creates no service secret'),
+                    outside_ci_scope=['every application']) if stage == 1 else
+               check('podman-secrets-created', 'pass', '2 secrets'))
+    return [check('ci-scoped-image', 'warn', f'flashed from an image built with build.py --ci-scope stage{stage} ...'),
+            check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
+            check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'), secrets,
+            dict(check('http-entry-points', 'pass', f'not asked, outside CI scope stage{stage}: ' + ', '.join(OUTSIDE[stage])),
+                 outside_ci_scope=list(OUTSIDE[stage]))]
+
+
+def nodejs_facts(version='20.20.2-1nodesource1', node='v20.20.2'):
+    """nodejs_facts of a machine with the release's Node.js: no Ubuntu nodejs, npm or libnode."""
+    return {'packages': {'nodejs': {'status': 'installed', 'version': version}, 'npm': None, 'libnode109': None},
+            'node_version': node, 'nodesource_apt': []}
+
+
+def pam_results(stage=1):
     """boot 2: pam_scope_tests and password_change_tests of a correct device."""
     scope = {'local_file_before': True, 'service_account': 'PAM_SUCCESS', 'service_account_last_change': '0',
              'vendor_only_service_account': 'PAM_NEW_AUTHTOK_REQD', 'other_account_created': True,
@@ -106,8 +129,9 @@ def pam_results():
               'after': {'local_file': False, 'vendor_file': True, 'service_account': 'PAM_SUCCESS',
                         'banner_source': False, 'banner_marker': False, 'compiled_database_shows_old_password': False,
                         'handover_initial_password_present': False, 'handover_must_change': False},
-              'verify_after': {'exit_code': 1, 'checks': {'service-account-manager-pam': {
-                  'status': 'pass', 'detail': 'no /etc/pam.d/systemd-user: PAM reads /usr/lib/pam.d/systemd-user'}}}}
+              'verify_after': {'exit_code': 0, 'output': {'passed': True, 'checks': dynamic_checks(stage) + [
+                  check('service-account-manager-pam', 'pass',
+                        'no /etc/pam.d/systemd-user: PAM reads /usr/lib/pam.d/systemd-user')]}}}
     return scope, change
 
 
@@ -137,7 +161,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     put('build-dry-run.json', wrapped({'plan': {'repo_commit': 'c0ffee', 'repo_dirty': False}, 'preflight': {'passed': True}}))
     put('build-checks.json', {'ci_scope_without_flag': {'exit_code': 2, 'refused': True}})
     put('build-record.json', {'release': release, 'ci_scope': 'stage1', 'release_eligible': False,
-                              'steps': {'preflight': 'done', 'release-native': 'done', 'release-apps': 'outside-ci-scope'}})
+                              'steps': {'preflight': 'done', 'vendor-nodejs': 'done', 'release-native': 'done',
+                                        'release-apps': 'outside-ci-scope'}})
     put('build-checks-vm.json', {
         'B5_containers': [['woow-cockpit-pwa', 'Up 3 minutes']], 'B6_first_boot_enabled': 'disabled', 'B6_image_json': True,
         'B7_logs': {'01.log': '0o600'}, 'B7_logs_private': True,
@@ -154,7 +179,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                       {'previewModeId_sha256': 'aaa' if preview_shared else 'bbb'}}
     put('build-facts.json', {'machine_id_sha256': 'm-build', 'ssh_host_keys_sha256': ['k-build'], 'hostname': 'woow-build',
                              'secret_files_sha256': {'.config/woow-release/piweb.env': 's-build'},
-                             'env_values': env_facts('build'), 'piweb_preview': preview_build})
+                             'env_values': env_facts('build'), 'piweb_preview': preview_build,
+                             'nodejs': nodejs_facts()})
     put('seal-dry-run.json', wrapped({'actions': {'ssh-access': []}}))
     put('seal.json', wrapped({'mode': 'build-machine', 'warnings': [], 'ssh': 'off: ssh.service and ssh.socket are masked'}))
     put('sealed-tree.json', {'throwaway_key_in_ssh_dirs': False, 'ssh_dir_files': [], 'throwaway_key_elsewhere': [],
@@ -193,11 +219,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     put('negative-f14-dry.json', wrapped(None, 2, 'REFUSED: the disk has started since it was sealed'))
     put('negative-f14-real.json', dict(wrapped(None, 2, 'REFUSED: the disk has started since it was sealed'),
                                        output_written=False))
-    dynamic = [check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
-               check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'),
-               check('podman-secrets-created', 'fail', '0 secrets'),
-               check('http-entry-points', 'fail', 'ha=URLError, emqx=URLError, n8n=URLError, nextcloud=URLError, '
-                                                  'odoo=URLError, litellm=URLError')]
+    dynamic = dynamic_checks(1)
     device_facts = {'sudoers_d': ['README'], 'sudoers_nopasswd_files': [], 'ssh_units': {'ssh.service': 'masked', 'ssh.socket': 'masked'},
                     'tcp_listen_ports': [9090, 30141], 'ssh_host_key_files': [], 'ssh_host_keys_sha256': [],
                     'machine_id_sha256': 'm-device', 'hostname': 'woow-a1b2c3',
@@ -209,7 +231,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                     'passwd_status': ['P', '01/01/1970'], 'swap': ['/var/lib/woow-release/swapfile file'],
                     'pi_version': json.loads((ROOT / 'distribution/releases' / release / 'lock.json').read_text())
                     ['native_pi_version'], 'piweb_preview': preview_device,
-                    'containers': [{'name': 'woow-cockpit-pwa', 'state': 'running', 'status': 'Up 2 minutes'}]}
+                    'containers': [{'name': 'woow-cockpit-pwa', 'state': 'running', 'status': 'Up 2 minutes'}],
+                    'nodejs': nodejs_facts()}
     boot1 = {'first_boot': {'status': {'first_boot_done': True, 'user_done': True, 'seal_state': 'booted'},
                             'system_step_records': {'grow-root': {'grown': True, 'unused_mib_before': 20480, 'problems': []}}},
              'units': {'gdm.service': 'active', 'woowtech-piweb-gateway-vpn.service': 'inactive',
@@ -225,7 +248,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
              'gates': gate_rows(1),
              'canary': {'searched': True, 'files_searched': 1000, 'files_with_canary': []}}
     put('device/boot1/device.json', boot1)
-    put('device/boot1/verify-dynamic.json', {'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}})
+    put('device/boot1/verify-dynamic.json', {'exit_code': 0, 'output': {'passed': True, 'checks': dynamic}})
     boot2 = {'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200}, 'user_units': {},
              'first_boot': {'woow-first-boot.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'},
                             'woow-first-boot-identity.service': {'ActiveState': 'inactive', 'UnitFileState': 'disabled'}},
@@ -233,7 +256,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
              'facts': {'containers': [{'name': 'woow-cockpit-pwa', 'state': 'running', 'status': 'Up 1 minute'}]}}
     boot2['pam_scope'], boot2['password_change'] = pam_results()
     put('device/boot2/device.json', boot2)
-    put('device/boot2/verify-dynamic.json', {'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}})
+    put('device/boot2/verify-dynamic.json', {'exit_code': 0, 'output': {'passed': True, 'checks': dynamic}})
     (folder / 'ssh-probes-boot1.tsv').write_text('10\t255\tConnection closed by remote host\n'
                                                  '70\t255\tConnection closed by remote host\n')
     for boot in ('boot1', 'boot2'):
@@ -280,13 +303,13 @@ def stage2_results(folder):
                       'checks': {'emqx': 'PASS A1 emqx.service is active\nPASS A4 dashboard login',
                                  'n8n': 'ok n8n.service is active', 'woow-code-server': 'PASS  GET /healthz -> 200'}}
     edit('device/boot1/device.json', device1)
-    edit('device/boot2/device.json', lambda d: d['facts'].update(containers=running(STAGE2_CONTAINERS)))
-    dynamic = [check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
-               check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'),
-               check('podman-secrets-created', 'pass', '2 secrets'),
-               check('http-entry-points', 'fail', 'ha=URLError, nextcloud=URLError, odoo=URLError, litellm=URLError')]
+    def device2(d):
+        d['facts'].update(containers=running(STAGE2_CONTAINERS))
+        d['pam_scope'], d['password_change'] = pam_results(2)
+    edit('device/boot2/device.json', device2)
     for boot in ('boot1', 'boot2'):
-        (folder / f'device/{boot}/verify-dynamic.json').write_text(json.dumps({'exit_code': 1, 'output': {'passed': False, 'checks': dynamic}}))
+        (folder / f'device/{boot}/verify-dynamic.json').write_text(
+            json.dumps({'exit_code': 0, 'output': {'passed': True, 'checks': dynamic_checks(2)}}))
     return folder
 
 
@@ -304,8 +327,11 @@ class Stage2Test(unittest.TestCase):
                 self.assertEqual(rows[ident]['result'], 'partial', rows[ident]['detail'])
             self.assertIn('need a browser', rows['H4']['detail'])
             self.assertEqual(rows['G5']['result'], 'partial')
-            self.assertEqual(rows['F7']['result'], 'partial')  # only the entry points of private-image apps fail
-            self.assertIn('outside stage 2: ha, nextcloud, odoo, litellm', rows['F7']['detail'])
+            self.assertEqual(rows['F7']['result'], 'partial')  # the entry points of private-image apps are not asked
+            self.assertIn('outside its CI scope): http-entry-points (ha, nextcloud, odoo, litellm)', rows['F7']['detail'])
+            for ident in ('VM-VERIFY-AFTER-CHANGE', 'I3'):
+                self.assertEqual(rows[ident]['result'], 'partial', rows[ident]['detail'])
+            self.assertEqual(rows['B10']['result'], 'pass', rows['B10']['detail'])
             self.assertEqual(rows['I1']['result'], 'pass')
             for ident in ('H2', 'H9', 'H10', 'H17'):
                 self.assertEqual(rows[ident]['result'], 'not-covered')
@@ -334,14 +360,23 @@ class Stage2Test(unittest.TestCase):
             self.assertEqual(rows['H3']['result'], 'partial')
 
     def test_an_entry_point_of_a_stage2_package_is_not_excused(self):
-        with tempfile.TemporaryDirectory() as folder:
-            stage2_results(folder)
-            path = Path(folder) / 'device/boot1/verify-dynamic.json'
-            data = json.loads(path.read_text())
-            data['output']['checks'][-1]['detail'] = 'ha=URLError, n8n=URLError'
-            path.write_text(json.dumps(data))
-            _, rows = self.rows(folder)
-            self.assertEqual(rows['F7']['result'], 'fail')
+        def n8n_down(data):
+            data['exit_code'], data['output']['passed'] = 1, False
+            data['output']['checks'][-1].update(status='fail', detail='n8n=URLError; not asked, outside CI scope '
+                                                                      'stage2: ha, nextcloud, odoo, litellm')
+
+        def emqx_left_out(data):  # verify.py leaving out an application of the stage is no excuse either
+            data['output']['checks'][-1]['outside_ci_scope'] = ['ha', 'emqx', 'nextcloud', 'odoo', 'litellm']
+
+        for change in (n8n_down, emqx_left_out):
+            with self.subTest(change.__name__), tempfile.TemporaryDirectory() as folder:
+                stage2_results(folder)
+                path = Path(folder) / 'device/boot1/verify-dynamic.json'
+                data = json.loads(path.read_text())
+                change(data)
+                path.write_text(json.dumps(data))
+                _, rows = self.rows(folder)
+                self.assertEqual(rows['F7']['result'], 'fail', rows['F7']['detail'])
 
     def test_env_settings_the_same_on_every_device_are_reported_not_failed(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -442,6 +477,42 @@ class Stage2Test(unittest.TestCase):
             'FAIL POST /login with the password from the podman secret -> 302', 'ok n8n.service is active',
             'FAIL /healthz/readiness'])
 
+    def test_nodejs_facts_read_dpkg_node_and_apt_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            lists, keyrings = folder / 'sources.list.d', folder / 'keyrings'
+            lists.mkdir()
+            keyrings.mkdir()
+            (lists / 'ubuntu.sources').write_text('Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\n')
+            (folder / 'sources.list').write_text('# empty\n')
+            node = folder / 'node'
+            node.write_text('')
+            answers = {'nodejs': (0, 'installed 20.20.2-1nodesource1', ''), 'npm': (0, 'not-installed ', ''),
+                       'libnode109': (1, '', 'dpkg-query: no packages found matching libnode109')}
+
+            def fake_run(args, timeout=120, user=None, input=None):
+                args = [str(a) for a in args]
+                if args[0] == 'dpkg-query':
+                    return answers[args[-1]]
+                if args == [str(node), '--version']:
+                    return 0, 'v20.20.2\n', ''
+                raise AssertionError(args)
+
+            with mock.patch.object(facts, 'run', fake_run), mock.patch.object(facts, 'NODE_BINARY', node), \
+                    mock.patch.object(facts, 'APT_SOURCES_LIST', folder / 'sources.list'), \
+                    mock.patch.object(facts, 'APT_SOURCE_PLACES', (lists, keyrings)):
+                got = facts.nodejs_facts()
+                self.assertEqual(got, {'packages': {'nodejs': {'status': 'installed', 'version': '20.20.2-1nodesource1'},
+                                                    'npm': {'status': 'not-installed', 'version': None},
+                                                    'libnode109': None},
+                                       'node_version': 'v20.20.2', 'nodesource_apt': []})
+                (keyrings / 'nodesource.gpg').write_bytes(b'key')
+                (lists / 'node.list').write_text('deb [signed-by=/x] https://deb.nodesource.com/node_20.x nodistro main\n')
+                node.unlink()
+                got = facts.nodejs_facts()
+                self.assertEqual(got['nodesource_apt'], [str(lists / 'node.list'), str(keyrings / 'nodesource.gpg')])
+                self.assertIsNone(got['node_version'])
+
     def test_scoped_apps_reads_the_first_boot_plan(self):
         with tempfile.TemporaryDirectory() as folder:
             plan = Path(folder) / 'plan.json'
@@ -472,9 +543,13 @@ class EvaluateTest(unittest.TestCase):
                           'F11', 'F13', 'F14', 'F15', 'G1', 'G2', 'G3', 'I2', 'VM-ACCESS-SEALED', 'VM-ACCESS-DEVICE',
                           'VM-CI-SCOPE', 'VM-IMAGE-UNCHANGED'):
                 self.assertEqual(rows[ident]['result'], 'pass', ident + ': ' + rows[ident]['detail'])
-            # application checks of stage 1 are named as not applicable, never as passed
+            # application checks of stage 1 are named as not checked, never as passed
             self.assertEqual(rows['F7']['result'], 'partial')
-            self.assertIn('not applicable to stage 1', rows['F7']['detail'])
+            self.assertIn('not checked on this stage 1 device (outside its CI scope): ', rows['F7']['detail'])
+            self.assertIn('http-entry-points (ha, emqx, n8n, nextcloud, odoo, litellm)', rows['F7']['detail'])
+            self.assertIn('podman-secrets-created (every application)', rows['F7']['detail'])
+            self.assertEqual(rows['VM-VERIFY-AFTER-CHANGE']['result'], 'partial')
+            self.assertEqual(rows['B10']['result'], 'not-covered')  # release 2026.11.15-rc1 pins no Node.js
             self.assertEqual(rows['H2']['result'], 'not-covered')
             self.assertEqual(rows['A1']['result'], 'not-covered')
             for ident in ('F12', 'VM-PAM-SCOPE', 'VM-PAM-RESTORED', 'VM-CI-SCOPE-MARKED', 'VM-BOOTS-FINISH',
@@ -500,13 +575,77 @@ class EvaluateTest(unittest.TestCase):
             good_results(folder)
             path = Path(folder) / 'device/boot1/verify-dynamic.json'
             data = json.loads(path.read_text())
+            data['exit_code'], data['output']['passed'] = 1, False
             for item in data['output']['checks']:
                 if item['name'] == 'http-entry-points':
-                    item['detail'] = 'cockpit=URLError, ha=URLError'
+                    item.update(status='fail', detail='cockpit=URLError; not asked, outside CI scope stage1: ha, emqx, '
+                                                      'n8n, nextcloud, odoo, litellm')
             path.write_text(json.dumps(data))
             checklist, rows = self.rows(folder)
             self.assertEqual(rows['F7']['result'], 'fail')
             self.assertIn('F7', [r['id'] for r in checklist.failing()])
+
+    def test_a_non_zero_verify_exit_fails_its_row(self):
+        """verify.py dynamic exits 1 when a check failed; the rows fail on that exit, on every boot and after the
+        password change, and a report that leaves out other checks than its stage does fails too."""
+        def exit_one(data):
+            data['exit_code'] = 1
+
+        def failed_check(data):
+            data['exit_code'], data['output']['passed'] = 1, False
+            data['output']['checks'].append(check('containers-healthy', 'fail', 'woow-cockpit-pwa'))
+
+        def less_left_out(data):
+            data['output']['checks'] = [c for c in data['output']['checks'] if c['name'] != 'podman-secrets-created']
+            data['output']['checks'].append(check('podman-secrets-created', 'pass', '0 secrets'))
+
+        for change in (exit_one, failed_check, less_left_out):
+            for ident, name, where in (('F7', 'device/boot1/verify-dynamic.json', None),
+                                       ('I3', 'device/boot2/verify-dynamic.json', None),
+                                       ('VM-VERIFY-AFTER-CHANGE', 'device/boot2/device.json', 'verify_after')):
+                with self.subTest(change=change.__name__, row=ident), tempfile.TemporaryDirectory() as folder:
+                    good_results(folder)
+                    path = Path(folder) / name
+                    data = json.loads(path.read_text())
+                    change(data['password_change'][where] if where else data)
+                    path.write_text(json.dumps(data))
+                    checklist, rows = self.rows(folder)
+                    self.assertEqual(rows[ident]['result'], 'fail', rows[ident]['detail'])
+                    self.assertIn(ident, [r['id'] for r in checklist.failing()])
+
+    def test_nodejs_from_the_release_pin_on_the_build_vm_and_the_device(self):
+        def device(change):
+            return 'device/boot1/device.json', lambda d: change(d['facts']['nodejs'])
+
+        cases = {
+            'Ubuntu nodejs on the device': device(lambda n: n['packages'].update(
+                nodejs={'status': 'installed', 'version': '18.19.1+dfsg-6ubuntu5'})),
+            'Ubuntu npm on the device': device(lambda n: n['packages'].update(
+                npm={'status': 'installed', 'version': '9.2.0~ds1-2'})),
+            'libnode of Ubuntu nodejs left': device(lambda n: n['packages'].update(
+                libnode109={'status': 'config-files', 'version': '18.19.1+dfsg-6ubuntu5'})),
+            'another node binary': device(lambda n: n.update(node_version='v18.19.1')),
+            'a NodeSource apt source': device(lambda n: n.update(nodesource_apt=['/etc/apt/sources.list.d/nodesource.list'])),
+            'Ubuntu nodejs on the build VM': ('build-facts.json', lambda d: d['nodejs']['packages'].update(
+                nodejs={'status': 'installed', 'version': '18.19.1+dfsg-6ubuntu5'})),
+            'step not run': ('build-record.json', lambda d: d['steps'].update({'vendor-nodejs': 'outside-ci-scope'})),
+            'no device facts': ('device/boot1/device.json', lambda d: d['facts'].pop('nodejs')),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['B10']['result'], 'pass', rows['B10']['detail'])
+            self.assertIn('pin 20.20.2-1nodesource1, node v20.20.2', rows['B10']['detail'])
+        for name, (where, change) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+                path = Path(folder) / where
+                data = json.loads(path.read_text())
+                change(data)
+                path.write_text(json.dumps(data))
+                checklist, rows = self.rows(folder)
+                self.assertIn(rows['B10']['result'], ('fail', 'not-run'), rows['B10']['detail'])
+                self.assertIn('B10', [r['id'] for r in checklist.failing()])
 
     def test_build_access_left_in_the_sealed_tree_fails(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -539,19 +678,22 @@ class EvaluateTest(unittest.TestCase):
                 _, rows = self.rows(folder)
                 self.assertEqual(rows['D4b']['result'], result, hits)
 
-    def test_canary_needs_the_five_checklist_locations(self):
+    def test_canary_needs_the_six_checklist_locations(self):
         with tempfile.TemporaryDirectory() as folder:
             good_results(folder)
             _, rows = self.rows(folder)
             self.assertEqual(rows['B8']['result'], 'pass')
-            self.assertIn('also build-log', rows['B8']['detail'])
+            self.assertIn('the six of the checklist: all present', rows['B8']['detail'])
+            self.assertNotIn('also', rows['B8']['detail'])
             path = Path(folder) / 'build-checks-vm.json'
             data = json.loads(path.read_text())
-            data['B8_canary']['locations'] = [loc for loc in data['B8_canary']['locations'] if not loc.startswith('journal:')]
-            path.write_text(json.dumps(data))
-            _, rows = self.rows(folder)
-            self.assertEqual(rows['B8']['result'], 'fail')
-            self.assertIn('missing journal', rows['B8']['detail'])
+            locations = data['B8_canary']['locations']
+            for gone, name in (('journal:woow-image-canary', 'journal'), ('build-log', 'build log')):
+                data['B8_canary']['locations'] = [loc for loc in locations if loc != gone]
+                path.write_text(json.dumps(data))
+                _, rows = self.rows(folder)
+                self.assertEqual(rows['B8']['result'], 'fail', gone)
+                self.assertIn('missing ' + name, rows['B8']['detail'])
 
     def test_agent_folders_made_on_the_device_pass_but_a_login_fails(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -681,12 +823,15 @@ class AcceptanceFindingsTest(unittest.TestCase):
                 self.assertEqual(rows['F12']['result'], 'fail', rows['F12']['detail'])
                 self.assertIn('F12', [r['id'] for r in checklist.failing()])
 
-    def test_f12_without_stand_ins_stays_not_covered(self):
-        with tempfile.TemporaryDirectory() as folder:
-            good_results(folder, release='2026.12.27-rc1', preview_shared=False)
-            self.edit(folder, 'harness.json', lambda d: d['ci_hook'].pop('gate_stand_ins'))
-            _, rows = self.rows(folder)
-            self.assertEqual(rows['F12']['result'], 'not-covered')
+    def test_f12_without_stand_ins_fails(self):
+        for change in (lambda d: d['ci_hook'].pop('gate_stand_ins'), lambda d: d.pop('ci_hook')):
+            with tempfile.TemporaryDirectory() as folder:
+                good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+                self.edit(folder, 'harness.json', change)
+                checklist, rows = self.rows(folder)
+                self.assertEqual(rows['F12']['result'], 'fail', rows['F12']['detail'])
+                self.assertIn('names no CI stand-in', rows['F12']['detail'])
+                self.assertIn('F12', [r['id'] for r in checklist.failing()])
 
     def test_pam_exception_scope_and_removal_can_fail(self):
         cases = {
@@ -698,8 +843,11 @@ class AcceptanceFindingsTest(unittest.TestCase):
             'local file kept': ('password_change', lambda d: d['after'].update(local_file=True), 'VM-PAM-RESTORED'),
             'vendor file refuses afterwards': ('password_change', lambda d: d['after'].update(service_account='PAM_AUTH_ERR'),
                                                'VM-PAM-RESTORED'),
-            'verify does not pass': ('password_change', lambda d: d['verify_after']['checks']
-                                     ['service-account-manager-pam'].update(status='fail'), 'VM-PAM-RESTORED'),
+            'verify does not pass': ('password_change', lambda d: next(
+                c for c in d['verify_after']['output']['checks'] if c['name'] == 'service-account-manager-pam'
+            ).update(status='fail'), 'VM-PAM-RESTORED'),
+            'verify exits 1 after the change': ('password_change', lambda d: d['verify_after'].update(exit_code=1),
+                                                'VM-VERIFY-AFTER-CHANGE'),
             'timer left on': ('password_change', lambda d: d['login_check'].update(timer_unit_file_state='enabled'),
                               'VM-PAM-RESTORED'),
             'banner kept': ('password_change', lambda d: d['after'].update(banner_source=True), 'F5'),
@@ -722,7 +870,7 @@ class AcceptanceFindingsTest(unittest.TestCase):
             good_results(folder)
             self.edit(folder, 'device/boot2/device.json', lambda d: (d.pop('pam_scope'), d.pop('password_change')))
             _, rows = self.rows(folder)
-            for ident in ('VM-PAM-SCOPE', 'VM-PAM-RESTORED', 'F5'):
+            for ident in ('VM-PAM-SCOPE', 'VM-PAM-RESTORED', 'F5', 'VM-VERIFY-AFTER-CHANGE'):
                 self.assertEqual(rows[ident]['result'], 'not-run', ident)
 
     def test_capture_plan_needs_the_whole_layout(self):
@@ -972,7 +1120,8 @@ class GuestGateAndPamTest(unittest.TestCase):
                 elif 'verify.py' in ' '.join(args):
                     return 1, json.dumps({'checks': [{'name': 'service-account-manager-pam', 'status': 'pass',
                                                       'detail': 'no local file'},
-                                                     {'name': 'other', 'status': 'fail', 'detail': 'x'}]}), ''
+                                                     {'name': 'other', 'status': 'fail',
+                                                      'detail': 'saw ' + initial}]}), ''
                 return 0, '', ''
 
             scrub = facts.Scrubber.__new__(facts.Scrubber)
@@ -991,7 +1140,11 @@ class GuestGateAndPamTest(unittest.TestCase):
                                             'compiled_database_shows_old_password': False,
                                             'handover_initial_password_present': False, 'handover_must_change': False})
             self.assertEqual(out['login_check']['Result'], 'success')
-            self.assertEqual(list(out['verify_after']['checks']), ['service-account-manager-pam'])
+            # the whole report and its exit code (the evaluation fails on exit 1), every detail masked
+            self.assertEqual(out['verify_after']['exit_code'], 1)
+            self.assertEqual([c['name'] for c in out['verify_after']['output']['checks']],
+                             ['service-account-manager-pam', 'other'])
+            self.assertNotIn(initial, json.dumps(out['verify_after']))
             chpasswd = next((args, stdin) for args, stdin in ran if args[0] == 'chpasswd')
             self.assertEqual(chpasswd[0], ['chpasswd'])
             new_password = chpasswd[1].strip().split(':', 1)[1]
