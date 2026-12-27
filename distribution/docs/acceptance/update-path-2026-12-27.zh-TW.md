@@ -4,25 +4,28 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 
 參考機器的下一次維護步驟，已在用完即丟的 GitHub 託管機器上從頭到尾真的跑過。每一次執行的起點都是參考機器現在的
 版本（發行版本鎖定 `distribution/releases/2026.12.27-rc1` 和它的來源紀錄），每一步都用書面程序裡的同一組指令，
-一次做一步。2026-12-28 擁有者那段改成當時最新的 Cockpit 附加元件發行版 2026.12.27.2，整條路徑再跑了一次（見
-[Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)）。
+一次做一步。2026-12-28 擁有者那段改成當時最新的 Cockpit 附加元件發行版 2026.12.27.2，同一天稍晚再換成 2026.12.28.1
+（這次用新的一行指令更新固定版本），每次都把整條路徑再跑一次（見
+[Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28) 和 [Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)）。
 
-**結論：程序可行，但 EMQX 那一步有一個產品問題。** 四次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後
-一次是在測試工具的修正回合之後，見[修正回合](#修正回合2026-12-28)），最新一次用 Cockpit 2026.12.27.2（見
-[Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)）。另一次執行發現：舊的 broker 正在停止時如果剛好有 MQTT 用戶端連進來，EMQX
-更新會自己回退；另外一個專門的 job 在三次執行裡都是第一次重新啟動就重現了這個問題（見
-[EMQX 的發現](#emqx-的發現連線用戶端的密碼寫進日誌更新因此回退)）。
+**結論：程序可行，但 EMQX 那一步有一個產品問題。** 五次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後
+一次是在測試工具的修正回合之後，見[修正回合](#修正回合2026-12-28)），一次用 Cockpit 2026.12.27.2（見
+[Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)），最新一次用 Cockpit 2026.12.28.1（見
+[Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)；用這一版的第一次執行停在 Nextcloud 那一步，說明也在那一節）。另一次執行發現：舊的
+broker 正在停止時如果剛好有 MQTT 用戶端連進來，EMQX 更新會自己回退；另外一個專門的 job 在五次執行裡都是第一次重新啟動
+就重現了這個問題（見[EMQX 的發現](#emqx-的發現連線用戶端的密碼寫進日誌更新因此回退)）。
 
 | | |
 | --- | --- |
-| 最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489>，commit `f30452a6b621b2da2dafe0c04fd0025a0332d26a`（Cockpit 2026.12.27.2）：213 項檢查，203 項通過、0 項失敗、10 項只記錄不判定 |
+| 最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>，commit `b69a7c4fd491df6c7c8e647d22a2beca7a1c0e98`（Cockpit 2026.12.28.1）：215 項檢查，204 項通過、0 項失敗、11 項只記錄不判定 |
+| 先前的完整執行（Cockpit 2026.12.27.2） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489>，commit `f30452a`：213 項檢查，203 項通過、0 項失敗、10 項只記錄 |
 | 先前的完整執行（Cockpit 2026.12.27.1） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532>，commit `2de0203`（[修正回合](#修正回合2026-12-28)）：211 項檢查，201 項通過、0 項失敗、10 項只記錄；<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>，commit `faa83cc`：209 項檢查，199 項通過、0 項失敗、10 項只記錄；<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>，commit `35be033`：204 項檢查，194 項通過、0 項失敗、10 項只記錄 |
-| EMQX 的發現 | 執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081>（commit `72179e3`）在第 2 步失敗；由執行 52130839828、52137807532 和 52145126489 的 `repro-emqx-password-log` job 重現 |
+| EMQX 的發現 | 執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081>（commit `72179e3`）在第 2 步失敗；由執行 52130839828、52137807532、52145126489、52161599630 和 52164090132 的 `repro-emqx-password-log` job 重現 |
 | Workflow | `.github/workflows/update-path-e2e.yml`，測試工具在 `distribution/ci/update-path/`（分支 `feat/update-path-e2e-20261227`） |
-| 執行機器 | GitHub 託管 `ubuntu-24.04`：Ubuntu 24.04.5、4 顆 CPU、16 GB、systemd 255、podman 4.9.3；kernel 7.0.0-1020-azure（執行 52130839828 和 52145126489）、7.0.0-1018-aws（執行 52137807532） |
+| 執行機器 | GitHub 託管 `ubuntu-24.04`：Ubuntu 24.04.5、4 顆 CPU、16 GB、systemd 255、podman 4.9.3；kernel 7.0.0-1020-azure（執行 52130839828、52145126489 和 52164090132）、7.0.0-1018-aws（執行 52137807532 和 52161599630） |
 | 執行當下的 EMQX main | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5`（每一次都是） |
-| 擁有者那段指令 | `distribution/ci/update-path/owner-sudo-step.sh`，從 `f30452a` 起 sha256 是 `d87dcb1764a624d92c11c04e3ac313862d6f77cc383c4a762bf57a3205f9c932`（Cockpit 2026.12.27.2，和給擁有者的說明裡那段一模一樣）；之前的執行是 `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8`（Cockpit 2026.12.27.1） |
-| 擁有者那段用的 Cockpit 發行版 | 從執行 52145126489 起是 2026.12.27.2：commit `f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e`（main 合併 Woow_cockpit PR #57 的那個 commit），tree `7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a`；之前的執行是 2026.12.27.1（`f6f74cd53efb1f6603b0c501944d1bd17eb8c0df`，tree `74f6515661970aa9872733d83fa00e23c4dc6d97`） |
+| 擁有者那段指令 | `distribution/ci/update-path/owner-sudo-step.sh`，從 `1e93348` 起 sha256 是 `845cd08909ec3cd93757d1c5e9e186228fe8df6c50e350e0dcbf02051c10cc44`（Cockpit 2026.12.28.1，和給擁有者的說明裡那段一模一樣）；執行 52145126489 是 `d87dcb1764a624d92c11c04e3ac313862d6f77cc383c4a762bf57a3205f9c932`（Cockpit 2026.12.27.2）；更早的執行是 `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8`（Cockpit 2026.12.27.1） |
+| 擁有者那段用的 Cockpit 發行版 | 從執行 52161599630 起是 2026.12.28.1：commit `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45`（main 合併 Woow_cockpit PR #60 的那個 commit），tree `902bcf94deb8a1aa1659a903dbed33319f508887`；執行 52145126489 是 2026.12.27.2（`f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e`，tree `7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a`）；更早的執行是 2026.12.27.1（`f6f74cd53efb1f6603b0c501944d1bd17eb8c0df`，tree `74f6515661970aa9872733d83fa00e23c4dc6d97`） |
 
 ## 起點（和參考機器相同）
 
@@ -41,6 +44,8 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 執行 52137807532 通過了同樣的檢查，另外多了兩項遮蔽檢查，中斷時間差不多；它的數字在[修正回合](#修正回合2026-12-28)那一節。
 最新一次執行 52145126489 用 Cockpit 2026.12.27.2，通過了同樣的檢查（commit、tree、VERSION 換成那一版的），另外多了兩項
 檢查，確認那一版唯一改了內容的安裝檔案；它的數字在[Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)那一節。
+執行 52164090132 用 Cockpit 2026.12.28.1 也通過了這些檢查，另外多一項確認測試工具和擁有者那段固定的是同一個發行版；它的
+數字在[Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)那一節。
 
 | # | 步驟 | 結果 | 實測中斷時間 | 重新啟動的項目（= 預測） |
 | --- | --- | --- | --- | --- |
@@ -224,7 +229,7 @@ Woow_cockpit 的 main 又出了 2026.12.27.2，所以擁有者那段和測試工
 | # | 結果（執行 52145126489） | 實測中斷時間 | 重新啟動的項目（= 預測） |
 | --- | --- | --- | --- |
 | 1 | 通過（48 項檢查，含新加的 2 項）；密碼提示 1 次、只輸入 1 次；這段 10.2 秒跑完，結束碼 0；RESULT 是 `cockpit installed 2026.12.27.2; verify=verified; drift=[]`、來源 `f26173a7...` / `7ad2f133...` / `2026.12.27.2`、`parallel from 2026.12.27.2 (f26173a7...), verify=verified: apporo:reinstalled`、設定引擎 2.0.8 已綁定、計時器 `enabled/active`、9 個套件已鎖版 | Apporo 入口：只有 1 次連線被拒（探測間隔 0.25 秒，所以不到 0.5 秒）。主 Cockpit、EMQX、Nextcloud、Collabora：沒有中斷 | 備份計時器（停止、enable --now）、`cockpit-apporo-pi-public`、`cockpit-apporo-pi-local`、`apporo-cockpit-pwa`（容器換新）。主 Cockpit 沒有重新啟動 |
-| 2 | 通過（35 項檢查）；`upgrade complete` 之前最後一次完整 smoke 總結是 `16 passed, 0 failed, 1 warnings`；Cockpit 2026.12.27.2 讀得到 EMQX 設定（設定引擎 2.0.8），指定作業重新套用被接受，2026.12.12.2 的 helper 則拒絕 | MQTT 連線探測 4.75 秒、常駐 MQTT 用戶端 4.26 秒、EMQX 管理頁 5.25 秒。其他：沒有中斷 | `emqx.service`、`emqx-entrance.service` |
+| 2 | 通過（35 項檢查）；`upgrade complete` 之前最後一次完整 smoke 總結是 `16 passed, 0 failed, 1 warnings`；Cockpit 2026.12.27.2 讀得到 EMQX 設定（設定引擎 2.0.8）；綁定的重新套用：新版 helper 接受這個引擎版本（捏造的作業 id 本身以 `stale-run` 被拒絕），2026.12.12.2 的 helper 則以 `replay-unsupported` 拒絕同一個請求 | MQTT 連線探測 4.75 秒、常駐 MQTT 用戶端 4.26 秒、EMQX 管理頁 5.25 秒。其他：沒有中斷 | `emqx.service`、`emqx-entrance.service` |
 | 2b | 通過（10 項檢查） | MQTT 連線探測 4.25 秒、常駐 MQTT 用戶端 4.4 秒、EMQX 管理頁 5.5 秒。其他：沒有中斷 | `emqx.service`、`emqx-entrance.service` |
 | 3 | 通過（31 項檢查）；app 映像檔已在本機，什麼都沒有建置；Office 編輯測試在更新前後都通過 | Nextcloud status.php 2.0 秒、Collabora discovery 5.5 秒。其他：沒有中斷 | `nextcloud-office`、`nextcloud-gateway` |
 
@@ -237,7 +242,79 @@ commit 的來源跑 `verify` 結果是 `verified`。
 A8 失敗；main 的 `upgrade.sh` 兩次都在 A8 失敗並回退；broker 一直是健康的。主要 job 的第 2 步這次沒有回退。
 
 這次執行的遮蔽：EMQX 安裝後遮蔽步驟印了 6 行、Nextcloud 安裝後 9 行，全部都是遮蔽指令（重現 job：5 行）；兩個公開的
-job 紀錄裡都沒有任何一行 EMQX 初始密鑰以明文出現（只計數、不印出：各 0 行）。
+job 紀錄裡都沒有任何一行 EMQX 初始密鑰以明文出現（用它使用者那一行 `<使用者>,<密碼>,false` 的樣式計數、不印出：各 0 行）。
+
+## Cockpit 發行版 2026.12.28.1（2026-12-28）
+
+執行 52145126489 之後，Woow_cockpit 的 main 又出了 2026.12.28.1，所以擁有者那段和測試工具都換成這一版；這次用一個
+一行指令就能更新固定版本的工具，然後整條路徑再跑一次。
+
+- **用哪一個 commit。** 執行當下（2026-12-27 19:43 UTC）最新的發行版是 2026.12.28.1：main 合併 PR #60 的 commit
+  `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45`，tree 和發行分支最新的 commit `2987656f` 相同（`902bcf94...`），VERSION
+  `2026.12.28.1`。它包含 PR #58（上次更新時 main 最新的那個 commit）和 PR #59；main 現在最新的就是這次發行的合併。
+- **和 2026.12.27.2（`f26173a7`）差在哪裡。** 會裝到機器上、內容變了的檔案：`apps-catalog/omnigent-settings.js`（Omnigent
+  設定頁把功能旗標整理成套件儲存的樣子：全形逗號、大寫、空白、重複）、服務 helper `services/service-manager.py`（裝成
+  `/usr/local/libexec/woowtech-cockpit-services`：協定 1 的值，只有 Omnigent 設定用到，超過長度上限或含 NUL 時，現在
+  直接以套件自己的拒絕代碼回答，例如 `features-invalid`、`password-too-long`，稽核紀錄記為 `refused:<代碼>`，不再回
+  helper 錯誤；這種值不會交給套件）和 VERSION。README、文件和測試也有改。安裝器（`scripts/`）和平行入口安裝器
+  （`parallel-ingress/`、`pi-web-integration/`）一個位元組都沒變；helper 的 `BOUND_REPLAY_ENGINES` 沒變（2.0.3 到
+  2.0.8），EMQX 用的路徑（設定協定 2）也沒變。
+- **對擁有者那段的影響。** 只換固定的版本（完整 commit、tree、VERSION）；那段的註解不再寫死發行版本號。安裝器的參數
+  一樣；用這一版自己的 `plan` 對參考機器已安裝檔案的複本試算，列出的還是同樣 6 個檔案，不建資料夾、不刪檔、不裝套件，
+  品牌 woowtech。Apporo 入口還是要重裝，而且這次發行說明自己就這樣要求：helper 改了，有 Apporo 雙入口的主機更新共同層
+  之後，要用同一份來源再執行一次 `parallel-ingress/manage.py install`。
+- **一行指令更新固定版本。** 新的 `distribution/ci/update-path/refresh-cockpit-pin.py` 會找出最新的發行版（`release/<版本>`
+  分支，以及合併進 main 的發行 PR，不管是一般合併還是 squash），列出從目前固定的發行版到它之間，安裝檔案有哪些變了；
+  如果只有安裝檔案的內容變了，就改寫 `owner-sudo-step.sh`（和它的 `.sha256`）、`run.sh` 和
+  `expected-cockpit-after.sha256` 裡固定的版本。安裝器多了參數、plan 會多出或少掉檔案、或 helper 不再綁定引擎 2.0.8
+  時一律拒絕；helper、平行入口安裝器或安裝器程式碼有改時，要等人讀過那個改動、加上 `--reviewed` 才會繼續。這次它一開始
+  就拒絕了（helper 有改）；讀完 helper 的改動之後（見上面），用 `--reviewed helper` 改寫了固定版本。`--check` 只回答
+  「目前固定的發行版還是不是最新的」（是：結束碼 0；有更新的：3）；每次執行都會在第 1 步記下它的答案，lead 的第 0 項
+  檢查也用它。單元測試：`distribution/tests/test_update_path_refresh_pin.py`（27 項，用自己做出來的發行歷史測）；同一個
+  commit 上分支的 250 項單元測試都通過。
+- **測試工具裡不會失敗的檢查（已修正）。** 「終端機顯示同樣的 RESULT」原本在 `bash -c` 裡跑 `grep ... | tail -n 1`，
+  沒有 pipefail，所以就算什麼都沒找到也會通過；現在它比對終端機完整畫面文字和擁有者紀錄檔裡的 9 行 RESULT，任何一邊
+  少了或不一樣就失敗。用同樣的方式把 `run.sh` 其他 `bash -c` 管線全部讀過，又找到五個：預期雜湊值的檢查（第 1 步前後）
+  原本固定數 5 個、清單讀不到也會通過，現在清單每一行都要有一行對應的結果；輸入密碼的檢查在密碼檔或畫面文字不見、或
+  grep 出錯時會失敗；暫存資料夾的檢查在 `find` 出錯時會失敗；手改那份的檢查兩個地方都要有一份（原本有一份就過）；Apporo
+  的 `verify` 管線改用 pipefail。其他管線都是由最後一個指令判定、而且輸入是空的時候會失敗，或是指令自己明確結束。新增：
+  第 1 步會檢查測試工具固定的版本和擁有者那段的 `PIN_` 三行相同。
+
+執行 [52164090132](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132)（commit `b69a7c4`）**通過**：215 項檢查，204 項通過、0 項失敗、11 項只記錄不判定。
+執行當下的 EMQX main 還是 `25a2352d24`。
+
+| # | 結果（執行 52164090132） | 實測中斷時間 | 重新啟動的項目（= 預測） |
+| --- | --- | --- | --- |
+| 1 | 通過（49 項檢查，含固定版本的那一項）；密碼提示 1 次、只輸入 1 次；這段 6.8 秒跑完，結束碼 0；終端機和紀錄檔的 9 行 RESULT 相同：`cockpit installed 2026.12.28.1; verify=verified; drift=[]`、來源 `6c24bd78...` / `902bcf94...` / `2026.12.28.1`、`parallel from 2026.12.28.1 (6c24bd78...), verify=verified: apporo:reinstalled`、設定引擎 2.0.8 已綁定、計時器 `enabled/active`、9 個套件已鎖版 | 所有探測都沒有中斷（這次 Apporo 入口連 1 次被拒都沒有） | 備份計時器（停止、enable --now）、`cockpit-apporo-pi-public`、`cockpit-apporo-pi-local`、`apporo-cockpit-pwa`（容器換新）。主 Cockpit 沒有重新啟動 |
+| 2 | 通過（35 項檢查）；`upgrade complete` 之前最後一次完整 smoke 總結是 `16 passed, 0 failed, 1 warnings`；Cockpit 2026.12.28.1 讀得到 EMQX 設定（設定引擎 2.0.8）；綁定的重新套用：新版 helper 接受這個引擎版本（捏造的作業 id 以 `stale-run` 被拒絕），2026.12.12.2 的 helper 以 `replay-unsupported` 拒絕同一個請求 | MQTT 連線探測 4.25 秒、常駐 MQTT 用戶端 3.83 秒、EMQX 管理頁 4.5 秒。其他：沒有中斷 | `emqx.service`、`emqx-entrance.service` |
+| 2b | 通過（10 項檢查） | MQTT 連線探測 4.25 秒、常駐 MQTT 用戶端 4.44 秒、EMQX 管理頁 4.75 秒。其他：沒有中斷 | `emqx.service`、`emqx-entrance.service` |
+| 3 | 通過（31 項檢查）；app 映像檔已在本機，什麼都沒有建置；smoke 通過；Office 編輯測試在更新前後都通過 | Nextcloud status.php 20.0 秒（Office 和閘道重新啟動後，Nextcloud 本體有 20 秒沒有回應；之前幾次是 0.25 到 6.0 秒）、Collabora discovery 4.5 秒。其他：沒有中斷 | `nextcloud-office`、`nextcloud-gateway` |
+
+第 1 步之後：透過主 Cockpit（用第二帳號登入）和透過 Apporo 入口拿到的 `omnigent-settings.js` 都是 23617 位元組、sha256
+`551e05b9...`（發行版裡那個檔案）；5 個安裝檔案和 `expected-cockpit-after.sha256` 相符；安裝器的紀錄是 2026.12.28.1、
+品牌 woowtech；Apporo 入口的紀錄寫的是 `6c24bd78`，紀錄裡的後端和已安裝的 helper 相同（`277c5d6e...`），用同一個
+commit 的來源跑 `verify` 結果是 `verified`。
+
+用這一版的第一次執行 [52161599630](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52161599630)（commit `1e93348`）第 1、2、2b 步都一樣通過（這段 6.6 秒；Apporo
+入口 1 次連線被拒，不到 0.5 秒；第 2 步 MQTT 連線 3.5 秒、常駐用戶端 3.3 秒、管理頁 4.0 秒，2b 是 3.5、3.1、4.0 秒），
+但**在第 3 步失敗**：Nextcloud 的 `install.sh` 在印出 `status.php: version 35.0.1, maintenance false` 之後，沒有任何訊息
+就以結束碼 1 結束。`nextcloud-office` 和 `nextcloud-gateway` 重新啟動之後，Nextcloud 本體有 38 秒沒有回應（經過閘道的
+status.php 從這一步開始後第 4 秒到第 42 秒都逾時；容器自己的健康檢查請求在 41 秒後拿到 HTTP 500），`install.sh` 的下一個
+指令（一個 `occ` 呼叫，輸出被丟到 `/dev/null`）就在這段時間失敗。第 3 步其他檢查都通過（閘道回應、Office 編輯測試、
+重新啟動的項目、資料完好）；smoke 測試沒有跑到。從收集到的紀錄看不出原因。測試工具現在遇到這種情況會把 Nextcloud
+自己的紀錄檔最後幾行存成結果檔（只是為了找原因，有遮蔽、不印到 job 紀錄）。下一次執行通過了，但也有同樣的停頓，只是
+比較短（20 秒）。對參考機器的第 3 步來說：重新啟動後 status.php 可能有大約 40 秒沒有回應；如果 `install.sh` 沒有訊息就
+結束，第 3 步就不算完成。套件說它的設定步驟可以重複執行、第一次失敗可以接著再跑，但 CI 裡沒有跑第二次 `install.sh`；
+要不要再跑由 lead 決定。
+
+兩次執行的重現 job 都再次確認了 EMQX 的發現：第一次重新啟動，密碼就出現在 68 行（52161599630）和 37 行（52164090132）
+journal 裡；已安裝套件的 smoke 測試在 A8 失敗；main 的 `upgrade.sh` 兩次都在 A8 失敗並回退；broker 一直是健康的。兩次
+執行主要 job 的第 2 步都沒有回退。
+
+執行 52164090132 的遮蔽：EMQX 安裝後遮蔽步驟印了 6 行、Nextcloud 安裝後 9 行，全部都是遮蔽指令（重現 job：5 行）。兩次
+執行的公開 job 紀錄（各兩個 job）都搜尋過「EMQX 初始密鑰使用者那一行、而且密碼看得見」（`<使用者>,<密碼>,false`，就是
+修正回合之前外洩過的那一行）：每個都是 0 行（只計數、不印出）。這個計數只涵蓋這個樣式；其他產生出來的值靠的是使用前
+就登記的遮蔽。
 
 ## 測試機器和參考機器的差異
 
@@ -248,7 +325,8 @@ job 紀錄裡都沒有任何一行 EMQX 初始密鑰以明文出現（只計數�
   密碼；不是瀏覽器裡的 Cockpit 終端機頁面。
 - 拿掉了測試機器 `/etc/environment` 裡的 `XDG_CONFIG_HOME`（見上面）。
 - 兩個 Pi 閘道用官方壓縮檔的 Node.js 20.20.2（有核對 checksum）；Apporo 入口的對外網址是替代值，後面沒有通道也沒有
-  Pi 上游；安裝入口前先建立了 Quadlet 資料夾。
+  Pi 上游；安裝入口前先建立了 Quadlet 資料夾。Node.js 20 這類廠商套件不屬於這條更新路徑：裝置上是由
+  `woow-release.py apply` 安裝的（見 draft PR #15 來源紀錄裡的 `vendor_packages.update_path`）。
 - Nextcloud 本體映像檔 `localhost/woow-nextcloud:35.0.1-office2` 是在測試機器上用固定的基底建置的（鎖定紀錄把參考
   機器的那份當作私有材料保存）；其他映像檔都照鎖定紀錄的 digest 下載。
 - MQTT 用戶端只有測試用的探測（一個每秒 4 次的連線迴圈和一個常駐用戶端）。
@@ -284,6 +362,8 @@ job 紀錄裡都沒有任何一行 EMQX 初始密鑰以明文出現（只計數�
 | [52130839828](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828) | `faa83cc` | **全部通過**，包含密碼提示和 Office 編輯測試；重現 job 確認了 EMQX 的發現 |
 | [52137807532](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532) | `2de0203` | **全部通過**（修正回合：密鑰逐行遮蔽、第 2 步的 smoke 檢查改成只看完整測試的總結）；重現 job 再次確認了 EMQX 的發現 |
 | [52145126489](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489) | `f30452a` | **全部通過**，用 Cockpit 2026.12.27.2（`f26173a7`）；重現 job 再次確認了 EMQX 的發現 |
+| [52161599630](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52161599630) | `1e93348` | 用 Cockpit 2026.12.28.1（`6c24bd78`）第 1、2、2b 步通過；第 3 步：Nextcloud 本體 38 秒沒有回應時，`install.sh` 沒有訊息就以結束碼 1 結束（見 [Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)）；重現 job 再次確認了 EMQX 的發現 |
+| [52164090132](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132) | `b69a7c4` | **全部通過**，用 Cockpit 2026.12.28.1（`6c24bd78`）；重現 job 再次確認了 EMQX 的發現 |
 
 每一次執行的附件（只有紀錄和 JSON，保留 7 天）裡有每一項檢查和它的輸出、探測紀錄、擁有者終端機的完整畫面文字和
 擁有者那段的紀錄檔；重現 job 的附件叫 `repro-emqx-password-log`。
@@ -293,6 +373,8 @@ job 紀錄裡都沒有任何一行 EMQX 初始密鑰以明文出現（只計數�
 - 真的瀏覽器裡的 Cockpit 終端機頁面（貼上和密碼提示是照上面說的方式，用虛擬終端機做的）。
 - 參考機器上的其他服務、真正的對外網址、通道、Pi 上游和真實的 MQTT 裝置。
 - `upgrade.sh` 自己的自動回退以外（EMQX 的發現裡看到了），任何一步的回退。
-- Woow_cockpit 在 2026.12.27.2 之後的 main（`892588394545`，PR #58：Omnigent 設定頁把功能旗標整理成套件儲存的樣子）：不是發行版，沒有
-  固定用它，也沒有測。如果擁有者同意時已經有比 2026.12.27.2 更新的發行版，擁有者那段要先做同樣的更新（固定版本、
-  plan 檢查、預期雜湊值）並重新跑一次。
+- 2026.12.28.1 的 helper 對超過長度的 Omnigent 設定值給的新回答：測試機器上沒有 Omnigent 套件；這部分由 Woow_cockpit
+  自己的測試涵蓋。
+- 第 3 步像執行 52161599630 那樣停下來之後，再跑一次 `install.sh`。
+- 如果擁有者同意時已經有比 2026.12.28.1 更新的發行版：用 `distribution/ci/update-path/` 裡的 `refresh-cockpit-pin.py`
+  換固定版本（或由它說明哪些改動要先有人讀過），推上去讓這個 workflow 重新跑過，才把新的那段交出去。
