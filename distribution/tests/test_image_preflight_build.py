@@ -618,6 +618,28 @@ class FetchVerifiedTests(unittest.TestCase):
                 self.assertIn('differs from provenance.json', problem)
                 self.assertEqual(list(self.output.parent.iterdir()), [])
 
+    def test_a_download_stops_once_it_is_longer_than_recorded(self):
+        reads = []
+
+        class Endless:  # a server that never stops sending
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n):
+                reads.append(n)
+                if len(reads) > 3:
+                    raise AssertionError('kept downloading past the recorded size')
+                return b'x' * n
+
+        problem = self.fetch.fetch('https://example.com/p.deb', self.sha, 10, self.output,
+                                   opener=lambda url, timeout=None: Endless())
+        self.assertIn('differs from provenance.json', problem)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
     def test_only_https_with_a_recorded_digest_is_downloaded(self):
         for url, sha, size in (('http://example.com/p.deb', self.sha, 10), ('file:///etc/passwd', self.sha, 10),
                                ('https://example.com/p.deb', 'abc', 10), ('https://example.com/p.deb', self.sha, 0)):

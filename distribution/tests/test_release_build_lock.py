@@ -78,13 +78,18 @@ class ReleaseSelection(unittest.TestCase):
 
     def test_another_release_is_for_plan_only(self):
         other = next(name for name in r.RELEASES if name != r.RELEASE)
+        material = material_for(other)  # a valid selection: only the plan-only rule may refuse
         for action in ('apply', 'verify', 'cockpit', 'images'):
-            with self.subTest(action=action), patch('sys.argv', ['woow-release.py', action, '--release', other]), \
-                    patch.object(r, 'run') as command, patch.object(r, 'device_address') as address, \
-                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            argv = ['woow-release.py', action, '--release', other, '--brand', 'woowtech', '--brand-lock', str(material)]
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp, patch('sys.argv', argv), \
+                    patch.object(r, 'STATE', Path(tmp) / 'state'), patch.object(r, 'run') as command, \
+                    patch.object(r, 'device_address') as address, patch.object(r, 'preflight') as checks, \
+                    patch.object(r, 'output') as query, contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
                 r.main()
-            command.assert_not_called()
-            address.assert_not_called()
+            self.assertIn('--release is for plan only', err.getvalue())
+            for mock in (command, address, checks, query):
+                mock.assert_not_called()
 
     def test_helper_scripts_take_the_release_from_the_installer(self):
         for path in sorted((DIST / 'installer').glob('*.py')):
@@ -156,7 +161,7 @@ class NativeClis(unittest.TestCase):
                         self.assertTrue(package['resolved'].startswith('https://registry.npmjs.org/'), path)
                         self.assertRegex(package['integrity'], r'^sha512-[A-Za-z0-9+/]{86}==$')
 
-    def fake_npm(self, version, musl=True):
+    def fake_npm(self, version, musl=True, binary_version=None):
         def command(args, **kwargs):
             args = [str(a) for a in args]
             self.calls.append(args)
@@ -168,7 +173,7 @@ class NativeClis(unittest.TestCase):
                     (package / 'package.json').write_text(json.dumps({'version': version}))
                     binary = prefix / 'node_modules/.bin' / pin['bin']
                     binary.parent.mkdir(parents=True)
-                    binary.write_text('#!/bin/sh\necho "' + version + ' (fake)"\n')
+                    binary.write_text('#!/bin/sh\necho "' + (binary_version or version) + ' (fake)"\n')
                     binary.chmod(0o755)
                     if musl:
                         (prefix / 'node_modules/@scope/pkg-linux-x64-musl').mkdir(parents=True)
@@ -201,10 +206,14 @@ class NativeClis(unittest.TestCase):
                     self.assertRaises(SystemExit):
                 r.install_native_clis(io.StringIO(), {name: changed}, Path(tmp))
             command.assert_not_called()
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit):
-            self.calls = []
-            with patch.object(r, 'run', side_effect=self.fake_npm('1.0.0')):
-                r.install_native_clis(io.StringIO(), {name: pin}, Path(tmp))
+        # after npm ci both the installed package and the command must report the release version
+        for case, fake in {'both wrong': self.fake_npm('1.0.0'),
+                           'package wrong': self.fake_npm('1.0.0', binary_version=pin['version']),
+                           'command wrong': self.fake_npm(pin['version'], binary_version='1.0.0')}.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, self.assertRaises(SystemExit):
+                self.calls = []
+                with patch.object(r, 'run', side_effect=fake):
+                    r.install_native_clis(io.StringIO(), {name: pin}, Path(tmp))
 
     def test_native_runs_the_release_clis_right_after_the_pinned_installer(self):
         order = []
