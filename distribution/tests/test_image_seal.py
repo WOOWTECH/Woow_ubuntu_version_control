@@ -616,6 +616,50 @@ class SealTests(unittest.TestCase):
         self.assertEqual(sealer.actions['ssh-off'], ['/etc/systemd/system/ssh.socket'])
         self.assertEqual(calls, [])
 
+    def test_services_that_write_identity_files_when_they_stop_are_stopped_before_the_removal(self):
+        # Found by the VM end-to-end run: seal removed these files, then the power-off let
+        # systemd-random-seed save a new seed and NetworkManager write its state, so the captured
+        # image carried both and verify.py static failed (removed:systemd-seeds, removed:network-identity).
+        written_on_stop = {
+            'systemd-random-seed.service': ['var/lib/systemd/random-seed'],
+            'NetworkManager.service': ['var/lib/NetworkManager/NetworkManager.state',
+                                       'var/lib/NetworkManager/seen-bssids', 'var/lib/NetworkManager/timestamps'],
+        }
+        root = self.root
+        for rels in written_on_stop.values():
+            for rel in rels:
+                write(root, rel, 'build machine\n')
+
+        class Machine:
+            """A build machine where these two services write their files when they stop."""
+            dry_run = False
+
+            def __init__(self):
+                self.active = set(written_on_stop)
+
+            def stop(self, units):
+                for unit in units:
+                    if unit in self.active:
+                        self.active.discard(unit)
+                        for rel in written_on_stop[unit]:
+                            write(root, rel, 'written when the service stopped\n')
+
+            def run(self, args, **kw):
+                args = [str(a) for a in args]
+                if args[:2] == ['systemctl', 'stop']:
+                    self.stop(args[2:])
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+        machine = Machine()
+        sealer = self.sealer(runner=machine)
+        sealer.system = True
+        sealer.stop_services()  # the order of Sealer.run: stop the services, then remove the files
+        sealer.apply_entries()
+        machine.stop(sorted(machine.active))  # the power-off after sealing stops whatever still runs
+        for rels in written_on_stop.values():
+            for rel in rels:
+                self.assertFalse(lib.exists(root / rel), rel)
+
     def test_ssh_release_setting(self):
         plan = json.loads((IMAGE / 'first-boot-plan.json').read_text())
         self.assertEqual(plan['ssh']['delivered_devices'], 'off')  # decided 2026-12-27: no SSH by default
