@@ -1187,6 +1187,12 @@ phase_step3() {
   fi
   if (cd "$dir" && scripts/install.sh) >"$RES/nextcloud-install.log" 2>&1; then rc=0; else rc=$?; fi
   rec marker --step step3 --event end
+  if [[ $rc != 0 ]]; then
+    # Diagnosis only (nothing is repaired here): install.sh stops without a message when an occ call after its status
+    # check fails, and that call's output goes to /dev/null. Nextcloud's own log says why. Kept as a result file,
+    # scrubbed like every other one (secrets, access tokens), never printed into the job log.
+    podman exec nextcloud-app tail -n 200 /var/www/html/data/nextcloud.log >"$RES/nextcloud-app-log-after-step3.jsonl" 2>&1 || true
+  fi
   python3 "$HERE/snapshot.py" take "$WORK/snap-step3-after.json"
   mask
   cat "$RES/nextcloud-install.log"
