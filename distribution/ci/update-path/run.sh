@@ -649,6 +649,10 @@ office_test() { # office_test <checkout> <label>: the package's own browser test
     ((rc != 0)) || return 0
     sleep 5
   done
+  # What Collabora saw (WOPI access tokens redacted), for the record.
+  podman logs --since 10m nextcloud-office 2>&1 | sed -E 's/(access_token(_ttl)?=)[^&" ]+/\1<redacted>/g' \
+    | tail -n 300 >"$RES/office-collabora-$2.log" || true
+  grep -iE 'wopi|error|fail' "$RES/office-collabora-$2.log" | tail -n 15 || true
   return "$rc"
 }
 

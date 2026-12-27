@@ -59,7 +59,7 @@ def enc_str(data):
     return struct.pack('!H', len(data)) + data
 
 
-def packet(ptype, flags, body=b''):
+def packet(ptype, flags=0, body=b''):
     return bytes([(ptype << 4) | flags]) + enc_len(len(body)) + body
 
 
