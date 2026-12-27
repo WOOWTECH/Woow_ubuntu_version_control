@@ -97,10 +97,11 @@ fi
 # ── 5. Pull images and start each compose stack
 echo "[5/6] deploying services"
 # Re-clone the code repos listed in install-list.md if their dirs don't exist.
-awk '/^\| ~\// {gsub(/\|/," "); print $2, $3}' "$host_dir/install-list.md" 2>/dev/null \
+# Rows: | ~/<path> | <remote> | <branch> | <commit> |  (columns 1 and 2 once the pipes are blanked)
+awk '/^\| ~\// {gsub(/\|/," "); print $1, $2}' "$host_dir/install-list.md" 2>/dev/null \
   | while read -r rel remote; do
       [ -z "${rel:-}" ] && continue
-      dir="${HOME}/${rel#~/}"
+      dir="${HOME}/${rel#\~/}"   # the escaped tilde is literal; an unescaped one would expand to $HOME
       if [ ! -d "$dir/.git" ] && [ "$remote" != "-" ] && [ -n "$remote" ]; then
         git clone "$remote" "$dir" 2>/dev/null && echo "  ↳ cloned $remote → $dir"
       fi
@@ -122,12 +123,25 @@ for d in Woow_cloudflare_tunnel_webgui Woow_immich_docker_compose_all \
 done
 
 # ── 6. Install systemd user units
+# The repository copies are neutralized (placeholders such as <redacted>, <user>, ~, 192.0.2.x,
+# example.com), so they never replace a unit restored from the backup tar in step 3a, and a copy that
+# still has placeholders is skipped: take that unit from the private backup instead.
 echo "[6/6] enabling systemd user units"
+placeholders='<(redacted|user|host|machine-id|uuid|tunnel-id|tailnet-name|private-address|domain|email)>|192[.]0[.]2[.]|198[.]51[.]100[.]|203[.]0[.]113[.]|2001:db8:|example[.](com|net|org)|[=[:space:]"]~/'
+mkdir -p "$HOME/.config/systemd/user"
 systemctl --user daemon-reload
 for f in "$host_dir/systemd-units/"*.service; do
   [ -f "$f" ] || continue
-  cp -f "$f" "$HOME/.config/systemd/user/"
-  systemctl --user enable "$(basename "$f")" 2>/dev/null || true
+  unit="$(basename "$f")"
+  if [ -f "${tmp}${HOME}/.config/systemd/user/${unit}" ]; then
+    echo "  ↳ ${unit}: keeping the copy restored from the backup tar"
+  elif grep -Eq "$placeholders" "$f"; then
+    echo "  ! ${unit}: skipped, the repository copy has placeholders; restore it from the private backup" >&2
+    continue
+  else
+    cp -f "$f" "$HOME/.config/systemd/user/"
+  fi
+  systemctl --user enable "$unit" 2>/dev/null || true
 done
 systemctl --user daemon-reload
 

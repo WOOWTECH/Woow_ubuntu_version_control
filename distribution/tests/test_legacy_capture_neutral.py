@@ -1,13 +1,18 @@
-"""The root-level capture flow (scripts/capture.sh) writes neutral names and paths.
+"""The root-level capture flow (scripts/capture.sh, scripts/lib/neutralize.py) writes neutral, masked files,
+and scripts/restore.sh reads them back without installing placeholders.
 
-capture.sh runs once against a fake home directory and stub commands (hostname, podman,
-systemctl, apt ...), so it reads nothing from the runner except /etc/machine-id, which must not
-reach the output either. The fake values are unique strings, so a leak cannot hide in common text.
-The private-range addresses and the tailnet name are assembled at run time, so this file holds no
-literal of those kinds for hygiene scans to flag; they are synthetic all the same.
+capture.sh and restore.sh run against a fake home directory. PATH holds only a stub directory and a
+directory of links to a fixed list of harmless tools, so no real podman, systemctl, loginctl or
+hostnamectl can be reached; a check refuses to run restore.sh otherwise. The only real file they read is
+/etc/machine-id, which must not reach the output either. The fake values are unique strings, so a leak
+cannot hide in common text. Private-range addresses, the podman subnet, the tailnet name and every
+token-shaped value are assembled at run time, so this file holds no literal of those kinds for hygiene or
+secret scans to flag; they are synthetic all the same.
 """
 import importlib.util
+import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -24,11 +29,39 @@ USER = 'zqxowner77'
 HOST = USER + '-Box-string'  # firmware-default host names hold the account name
 MACHINE_ID_FILE = Path('/etc/machine-id')
 MACHINE_ID = MACHINE_ID_FILE.read_text().strip() if MACHINE_ID_FILE.is_file() else ''
-LAN_OWN, LAN_OTHER = '.'.join(('192', '168', '77', '5')), '.'.join(('192', '168', '77', '6'))
-VPN_OWN, VPN_OTHER = '.'.join(('100', '64', '9', '9')), '.'.join(('100', '100', '1', '2'))
+dotted = '.'.join
+LAN_OWN, LAN_OTHER = dotted(('192', '168', '77', '5')), dotted(('192', '168', '77', '6'))
+TEN_OTHER = dotted(('10', '0', '5', '7'))
+POD_NET = dotted(('10', '89', '7', '0')) + '/24'  # podman's default range: generic, kept
+VPN_OWN, VPN_OTHER = dotted(('100', '64', '9', '9')), dotted(('100', '100', '1', '2'))
 V6_OWN, V6_OTHER = ':'.join(('fd7a', '115c', 'a1e0', '', '99')), ':'.join(('fd7a', '115c', 'a1e0', '', '7'))
-TAILNET_NAME = '.'.join((USER + '-box', 'tail1234', 'ts', 'net'))
-STUBS = {
+TAILNET_NAME = dotted((USER + '-box', 'tail1234', 'ts', 'net'))
+DEPLOY = 'zqx-deploy.tw'              # a deployment domain the generic domain rule catches
+TUNNEL_DOMAIN = 'zqx-tunnel.coffee'   # an ending that rule does not know: found through cloudflared's config
+MAIL = '@'.join(('zqx.person', 'zqx-mail.tw'))
+GIT_REMOTE = 'git' + '@' + 'github.com:WOOWTECH/x.git'  # an SSH remote, not an e-mail address
+EMPTY = {'homes': set(), 'users': set(), 'hosts': set(), 'machine_ids': set(), 'addresses': [], 'extra': set(),
+         'domains': set(), 'allow_domains': set()}
+
+
+def jwt():
+    return 'eyJ' + secrets.token_urlsafe(12) + '.eyJ' + secrets.token_urlsafe(12) + '.' + secrets.token_urlsafe(16)
+
+
+def bcrypt():
+    return '$2b$12$' + secrets.token_hex(27)[:53]
+
+
+def url_token():
+    return 'Wh7' + secrets.token_hex(12)  # long, mixes letters and digits: a webhook-style path token
+
+
+CAPTURE_TOOLS = ('bash', 'python3', 'git', 'cat', 'cp', 'mkdir', 'mktemp', 'rm', 'ls', 'date', 'dirname',
+                 'basename', 'head', 'tail', 'tr', 'wc', 'sort', 'sed', 'awk', 'grep', 'find', 'lscpu', 'nproc',
+                 'free', 'df', 'uname')
+RESTORE_TOOLS = ('dirname', 'basename', 'grep', 'sha256sum', 'awk', 'mktemp', 'rm', 'mkdir', 'cp', 'find',
+                 'chmod', 'tail', 'head', 'cat')
+CAPTURE_STUBS = {
     'hostname': f'case "$1" in -I) echo "{LAN_OWN} {VPN_OWN} {V6_OWN}" ;;'
                 ' -f) echo "$FAKE_HOST.lan" ;; *) echo "$FAKE_HOST" ;; esac',
     'hostnamectl': 'echo "$FAKE_HOST"',
@@ -36,7 +69,7 @@ STUBS = {
     'apt-mark': '[ "$1" = showmanual ] && echo zqx-demo-pkg; exit 0',
     'dpkg-query': 'echo 1.0-1',
     'apt-cache': 'echo "  Candidate: 1.0-1"',
-    'ss': 'exit 0',
+    'ss': '[ -n "$FAIL_SS" ] && exit 1; exit 0',
     'systemctl': 'case "$2" in is-enabled) echo enabled ;; is-active) echo active ;; esac; exit 0',
     'podman': r'''case "$1 $2" in
   "images --format") printf 'docker.io/library/demo\tlatest\t1 MB\tsha256:%064d\n' 0 ;;
@@ -48,10 +81,43 @@ STUBS = {
     esac ;;
   "volume ls") printf 'demo_data\tlocal\t%s/.local/share/containers/storage/volumes/demo_data/_data\n' "$HOME" ;;
   "network ls") printf 'demo_net\tbridge\n' ;;
-  "network inspect") echo '10.89.7.0/24 ' ;;
+  "network inspect") echo '@POD_NET@ ' ;;
 esac
-exit 0''',
+exit 0'''.replace('@POD_NET@', POD_NET),
 }
+RESTORE_STUBS = {
+    'podman': 'exit 0',
+    'podman-compose': 'echo "podman-compose $*" >> "$STUB_LOG"; exit 0',
+    'curl': 'exit 0',
+    'zstd': 'exit 0',
+    'tar': 'while [ $# -gt 0 ]; do [ "$1" = -C ] && dir="$2"; shift; done; cp -a "$FAKE_TAR_TREE/." "$dir/"',
+    'git': 'echo "git $*" >> "$STUB_LOG"; [ "$1" = clone ] && mkdir -p "$3/.git"; exit 0',
+    'systemctl': 'echo "systemctl $*" >> "$STUB_LOG"; exit 0',
+}
+
+
+def sandbox_path(stubs, tools, stub_bodies, tool_names):
+    """A PATH with the stubs first and links to the named real tools; nothing else is reachable."""
+    stubs.mkdir(parents=True)
+    tools.mkdir(parents=True)
+    for name, body in stub_bodies.items():
+        (stubs / name).write_text('#!/bin/sh\n' + body + '\n')
+        (stubs / name).chmod(0o755)
+    for name in tool_names:
+        real = shutil.which(name)
+        if real:
+            (tools / name).symlink_to(real)
+    return f'{stubs}:{tools}'
+
+
+def sandbox_problem(path, stubs, names):
+    for name in names:
+        found = shutil.which(name, path=path)
+        if found is None or Path(found).parent != stubs:
+            return name + ' would not resolve to its stub'
+    if any(d in ('/usr/bin', '/bin', '/usr/sbin', '/sbin', '/usr/local/bin') for d in path.split(':')):
+        return 'PATH reaches a system directory'
+    return ''
 
 
 class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
@@ -59,40 +125,70 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
-        cls.repo, cls.home, stubs = root / 'repo', root / 'home' / USER, root / 'bin'
+        cls.repo, cls.home, cls.tmpdir = root / 'repo', root / 'home' / USER, root / 'tmp'
         shutil.copytree(REPO / 'scripts', cls.repo / 'scripts')
-        stubs.mkdir()
-        for name, body in STUBS.items():
-            (stubs / name).write_text('#!/bin/sh\n' + body + '\n')
-            (stubs / name).chmod(0o755)
+        cls.tmpdir.mkdir()
+        # stubs and tool links live under the fake home, so their paths in the output become ~ too
+        stubs = cls.home / '.local/stub-bin'
+        path = sandbox_path(stubs, cls.home / '.local/tool-bin', CAPTURE_STUBS, CAPTURE_TOOLS)
+        cls.unsafe = sandbox_problem(path, stubs, ('systemctl', 'podman', 'loginctl', 'hostname', 'hostnamectl'))
         cls.secret = {'token': secrets.token_hex(32), 'password': secrets.token_urlsafe(12),
                       'unit_password': secrets.token_urlsafe(12), 'url_password': secrets.token_hex(8),
-                      'uuid': str(uuid.uuid4())}
+                      'uuid': str(uuid.uuid4()), 'tunnel_uuid': str(uuid.uuid4()),
+                      'pat': 'gh' + 'p_' + secrets.token_hex(18), 'session': jwt(), 'login_jwt': jwt(),
+                      'plain': 'c' + secrets.token_hex(5), 'cli_token': secrets.token_hex(8),
+                      'cli_key': secrets.token_hex(8), 'env_arg': 'e' + secrets.token_hex(6),
+                      'bearer': secrets.token_hex(16), 'curl_pw': 'pw' + secrets.token_hex(6),
+                      'webhook': url_token(), 'query': secrets.token_hex(8), 'default_pw': 'd' + secrets.token_hex(6),
+                      'basic_pw': secrets.token_hex(6), 'bcrypt': bcrypt(), 'cmd_token': secrets.token_hex(10),
+                      'map_plain': 'm' + secrets.token_hex(5), 'map_query': secrets.token_hex(8),
+                      'blob1': secrets.token_hex(12), 'blob2': secrets.token_hex(12)}
+        s = cls.secret
         unit = cls.home / '.config/systemd/user/zqx-demo.service'
         unit.parent.mkdir(parents=True)
         unit.write_text(
-            f'[Unit]\nDescription=Demo for {USER} on {HOST}\n[Service]\n'
-            f'Environment=DEMO_API_TOKEN={cls.secret["token"]}\n'
-            f'Environment="DEMO_PASSWORD={cls.secret["unit_password"]}"\n'
-            f'Environment=DEMO_ORIGINS=http://{LAN_OWN}:7456,https://{USER}-demo.example.net,http://{LAN_OTHER}:80\n'
-            f'Environment=DEMO_NODE={TAILNET_NAME}\n'
-            f'ExecStart={cls.home}/bin/demo --listen {VPN_OWN}\n')
+            f'[Unit]\nDescription=Demo for {USER} on {HOST} via {TAILNET_NAME}\n[Service]\n'
+            f'Environment=DEMO_API_TOKEN={s["token"]}\n'
+            f'Environment="DEMO_PASSWORD={s["unit_password"]}"\n'
+            f'Environment=DEMO_ORIGINS=http://{LAN_OWN}:7456,https://{USER}-demo.{DEPLOY},http://{LAN_OTHER}:80\n'
+            f'Environment=TUNNEL_ORIGIN=https://app.{TUNNEL_DOMAIN}\n'
+            f'Environment=GITHUB_PAT={s["pat"]} DEMO_SESSION={s["session"]}\n'
+            f'Environment=DEMO_COLOR={s["plain"]} DEMO_PORT=8080 DEMO_LEVEL=debug\n'
+            'PassEnvironment=DISPLAY XAUTHORITY\n'
+            f'ExecStart={cls.home}/bin/demo --listen {VPN_OWN} --token {s["cli_token"]} --api-key {s["cli_key"]}'
+            f' -e DEMO_E={s["env_arg"]}\n'
+            f'ExecStartPre=/usr/bin/demo-login {s["login_jwt"]}\n'
+            f'ExecStartPost=/usr/bin/curl -H "Authorization: Bearer {s["bearer"]}" -u demo:{s["curl_pw"]}'
+            f' https://hooks.{DEPLOY}/hook/{s["webhook"]}?token={s["query"]}\n')
         compose = cls.home / 'projects/demo/docker-compose.yml'
         compose.parent.mkdir(parents=True)
         compose.write_text(
-            f'# demo stack of {USER} on {HOST} ({LAN_OWN})\nservices:\n  demo:\n'
-            '    image: docker.io/library/demo:latest\n    environment:\n'
-            f'      - WEBUI_PASSWORD={cls.secret["password"]}\n'
+            f'# demo stack of {USER} on {HOST} ({LAN_OWN}), owner {MAIL}, tunnel {s["uuid"]}, '
+            f'machine {MACHINE_ID or "none"}\n'
+            'services:\n  demo:\n    image: docker.io/library/demo:latest\n    environment:\n'
+            f'      - WEBUI_PASSWORD={s["password"]}\n'
             '      - DB_URL=postgres://demo:${DB_PASSWORD}@db:5432/demo\n'
-            f'      - RAW_URL=postgres://demo:{cls.secret["url_password"]}@db:5432/demo\n'
-            '      - DEFAULTED=${POSTGRES_PASSWORD:-demo_default}\n'
+            f'      - RAW_URL=postgres://demo:{s["url_password"]}@db:5432/demo\n'
+            f'      - DEFAULTED=${{POSTGRES_PASSWORD:-{s["default_pw"]}}}\n'
             f'      - VPN_PEER={VPN_OWN}\n      - OTHER_PEER={VPN_OTHER}\n'
-            f'      - OWN6={V6_OWN}\n      - PEER6={V6_OTHER}\n'
-            f'      - TUNNEL={cls.secret["uuid"]}\n      - MACHINE={MACHINE_ID or "none"}\n'
-            '      - POD_NET=10.89.7.0/24\n'
-            f'    volumes:\n      - {cls.home}/demo-data:/data\n')
-        cls.env = {'PATH': f'{stubs}:/usr/bin:/bin', 'HOME': str(cls.home), 'USER': USER, 'LOGNAME': USER,
-                   'FAKE_HOST': HOST, 'SKIP_TAR': '1', 'STOP_SERVICES': '0',
+            f'      - OWN6={V6_OWN}\n      - PEER6={V6_OTHER}\n      - LAN10={TEN_OTHER}\n'
+            f'      - POD_NET={POD_NET}\n      - BASIC_AUTH=demo:{s["basic_pw"]}\n'
+            f'      - WEB_ADMIN_HASH={s["bcrypt"]}\n      - TZ=Asia/Taipei\n      - DB_TYPE=postgresdb\n'
+            f'    labels:\n      - traefik.http.routers.demo.rule=Host(`app.{DEPLOY}`)\n'
+            f'    volumes:\n      - {cls.home}/demo-data:/data\n'
+            '  side:\n    image: ghcr.io/woowtech/side:1.0\n'
+            f'    command: ["tunnel", "--token", "{s["cmd_token"]}"]\n'
+            f'    environment:\n      PLAIN_SETTING: {s["map_plain"]}\n'
+            f'      CALLBACK_TOKEN_URL: "https://cb.example.com/x?token={s["map_query"]}"\n'
+            f'      SESSION_BLOB: |\n        {s["blob1"]}\n        {s["blob2"]}\n      LOG_LEVEL: info\n')
+        tunnel = cls.home / '.cloudflared/config.yml'
+        tunnel.parent.mkdir(parents=True)
+        tunnel.write_text(
+            f'tunnel: {s["tunnel_uuid"]}\ncredentials-file: {cls.home}/.cloudflared/{s["tunnel_uuid"]}.json\n'
+            f'ingress:\n  - hostname: app.{TUNNEL_DOMAIN}\n    service: http://localhost:8080\n'
+            '  - service: http_status:404\n')
+        cls.env = {'PATH': path, 'HOME': str(cls.home), 'USER': USER, 'LOGNAME': USER, 'FAKE_HOST': HOST,
+                   'SKIP_TAR': '1', 'STOP_SERVICES': '0', 'TMPDIR': str(cls.tmpdir),
                    'CAPTURE_REDACT': 'demo.example.net', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
         git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main',
                '-c', 'commit.gpgsign=false']
@@ -103,7 +199,7 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
         subprocess.run(git + ['-C', str(clone), 'commit', '-q', '--allow-empty', '-m', 'init'],
                        check=True, env=cls.env)
         cls.bash = shutil.which('bash')
-        cls.result = cls.capture('1-N100-demo')
+        cls.result = cls.capture('1-N100-demo') if not cls.unsafe else None
         cls.out = cls.repo / '1-N100-demo'
         cls.files = {p.relative_to(cls.out).as_posix(): p.read_text()
                      for p in sorted(cls.out.rglob('*')) if p.is_file()} if cls.out.is_dir() else {}
@@ -112,21 +208,26 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    def setUp(self):
+        if self.unsafe:
+            self.fail('test sandbox not safe: ' + self.unsafe)
+
     @classmethod
-    def capture(cls, label):
-        return subprocess.run([cls.bash, str(cls.repo / 'scripts/capture.sh'), label], cwd=cls.repo, env=cls.env,
-                              capture_output=True, text=True, timeout=300)
+    def capture(cls, label, env=None):
+        return subprocess.run([cls.bash, str(cls.repo / 'scripts/capture.sh'), label], cwd=cls.repo,
+                              env=env or cls.env, capture_output=True, text=True, timeout=300)
 
     def test_capture_succeeds_and_writes_the_host_folder(self):
         self.assertEqual(self.result.returncode, 0, self.result.stdout[-2000:] + self.result.stderr[-2000:])
-        self.assertEqual(sorted(self.files), ['compose/projects_demo.yml', 'install-list.md', 'system-manifest.md',
+        self.assertEqual(sorted(self.files), ['cloudflared-config/config.yml', 'compose/projects_demo.yml',
+                                              'install-list.md', 'system-manifest.md',
                                               'systemd-units/zqx-demo.service', 'wish-list.md'])
 
-    def test_no_name_path_address_or_credential_of_the_host_is_left(self):
+    def test_no_name_path_address_domain_or_credential_of_the_host_is_left(self):
         self.assertTrue(self.files)
-        names = [USER, HOST, 'tail1234', 'demo.example.net']
-        exact = [str(self.home), self.tmp.name, LAN_OWN, LAN_OTHER, VPN_OWN, VPN_OTHER, V6_OWN, V6_OTHER,
-                 *self.secret.values()]
+        names = [USER, HOST, 'tail1234', DEPLOY, TUNNEL_DOMAIN, 'zqx-mail', 'zqx.person', 'demo.example.net']
+        exact = [str(self.home), self.tmp.name, LAN_OWN, LAN_OTHER, TEN_OTHER, VPN_OWN, VPN_OTHER, V6_OWN,
+                 V6_OTHER, *self.secret.values()]
         for name, text in self.files.items():
             for value in names:
                 with self.subTest(file=name, value=value):
@@ -135,37 +236,57 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
                 with self.subTest(file=name, value=value):
                     self.assertNotIn(value, text)
 
-    def test_placeholders_replace_them_and_references_stay(self):
+    def test_placeholders_replace_them_and_harmless_values_stay(self):
         expected = {
             'install-list.md': ['| demo | ~/.local/share/containers/storage/volumes/demo_data/_data → /data | rw |',
                                 '| demo_data | local | ~/.local/share/containers/storage/volumes/demo_data/_data |',
-                                '| zqx-demo.service | Demo for <user> on <host> | enabled/active |',
-                                '| ~/Woow_demo | https://github.com/WOOWTECH/Woow_demo.git | main |'],
+                                '| zqx-demo.service | Demo for <user> on <host> via <tailnet-name> | enabled/active |',
+                                '| ~/Woow_demo | https://github.com/WOOWTECH/Woow_demo.git | main |',
+                                '| <domain> | http://localhost:8080 |', '| demo_net | bridge | ' + POD_NET],
             'system-manifest.md': ['| hostname | <host> |', '| static hostname | <host> |',
                                    '| projects_demo | ~/projects/demo/docker-compose.yml | compose/projects_demo.yml |',
                                    '## External Secrets Required'],
+            'cloudflared-config/config.yml': ['tunnel: <uuid>', 'credentials-file: ~/.cloudflared/<uuid>.json',
+                                              '  - hostname: <domain>', 'service: http://localhost:8080'],
             'systemd-units/zqx-demo.service': [
-                'Description=Demo for <user> on <host>', 'Environment=DEMO_API_TOKEN=<redacted>',
-                'Environment="DEMO_PASSWORD=<redacted>"',
-                'DEMO_ORIGINS=http://192.0.2.10:7456,https://<user>-<redacted>,http://192.0.2.100:80',
-                'Environment=DEMO_NODE=<tailnet-name>', 'ExecStart=~/bin/demo --listen 192.0.2.11'],
+                'Description=Demo for <user> on <host> via <tailnet-name>',
+                'Environment=DEMO_API_TOKEN=<redacted>', 'Environment="DEMO_PASSWORD=<redacted>"',
+                re.compile(r'Environment=DEMO_ORIGINS=http://192\.0\.2\.10:7456,https://<domain>,'
+                           r'http://192\.0\.2\.1\d\d:80\n'),
+                'Environment=TUNNEL_ORIGIN=https://<domain>\n',
+                'Environment=GITHUB_PAT=<redacted> DEMO_SESSION=<redacted>\n',
+                'Environment=DEMO_COLOR=<redacted> DEMO_PORT=8080 DEMO_LEVEL=debug\n',
+                'PassEnvironment=DISPLAY XAUTHORITY\n',
+                'ExecStart=~/bin/demo --listen 192.0.2.11 --token <redacted> --api-key <redacted> -e DEMO_E=<redacted>',
+                'ExecStartPre=/usr/bin/demo-login <redacted>\n',
+                'ExecStartPost=/usr/bin/curl -H "Authorization: Bearer <redacted>" -u demo:<redacted>'
+                ' https://<domain>/hook/<redacted>?token=<redacted>\n'],
             'compose/projects_demo.yml': [
-                '# demo stack of <user> on <host> (192.0.2.10)', '- WEBUI_PASSWORD=<redacted>',
-                '- DB_URL=postgres://demo:${DB_PASSWORD}@db:5432/demo',
-                '- RAW_URL=postgres://demo:<redacted>@db:5432/demo', '- DEFAULTED=${POSTGRES_PASSWORD:-demo_default}',
-                '- VPN_PEER=192.0.2.11', '- OTHER_PEER=198.51.100.10', '- OWN6=2001:db8::10',
-                '- PEER6=2001:db8:1::10', '- TUNNEL=<uuid>', '- POD_NET=10.89.7.0/24', '- ~/demo-data:/data'],
+                '# demo stack of <user> on <host> (192.0.2.10), owner <email>, tunnel <uuid>, machine ',
+                '- WEBUI_PASSWORD=<redacted>\n', '- DB_URL=postgres://demo:${DB_PASSWORD}@db:5432/demo\n',
+                '- RAW_URL=postgres://demo:<redacted>@db:5432/demo\n', '- DEFAULTED=${POSTGRES_PASSWORD:-<redacted>}\n',
+                '- VPN_PEER=192.0.2.11\n', '- OTHER_PEER=198.51.100.10\n', '- OWN6=2001:db8::10\n',
+                '- PEER6=2001:db8:1::10\n', re.compile(r'- LAN10=192\.0\.2\.1\d\d\n'), '- POD_NET=' + POD_NET + '\n',
+                '- BASIC_AUTH=<redacted>\n', '- WEB_ADMIN_HASH=<redacted>\n', '- TZ=Asia/Taipei\n',
+                '- DB_TYPE=<redacted>\n', '- traefik.http.routers.demo.rule=Host(`<domain>`)\n',
+                '- ~/demo-data:/data\n', 'image: docker.io/library/demo:latest\n', 'image: ghcr.io/woowtech/side:1.0\n',
+                'command: ["tunnel", "--token", "<redacted>"]\n', 'PLAIN_SETTING: <redacted>\n',
+                'CALLBACK_TOKEN_URL: "https://cb.example.com/x?token=<redacted>"\n',
+                'SESSION_BLOB: |\n        <redacted>\n        <redacted>\n      LOG_LEVEL: info\n'],
         }
         for name, lines in expected.items():
             for line in lines:
-                with self.subTest(file=name, line=line):
-                    self.assertIn(line, self.files.get(name, ''))
+                with self.subTest(file=name, line=getattr(line, 'pattern', line)):
+                    if isinstance(line, str):
+                        self.assertIn(line, self.files.get(name, ''))
+                    else:
+                        self.assertRegex(self.files.get(name, ''), line)
 
     def test_machine_id_is_replaced(self):
         if not MACHINE_ID:
             self.skipTest('this machine has no /etc/machine-id')
         self.assertIn('| machine-id | <machine-id> |', self.files.get('system-manifest.md', ''))
-        self.assertIn('- MACHINE=<machine-id>', self.files.get('compose/projects_demo.yml', ''))
+        self.assertIn('machine <machine-id>\n', self.files.get('compose/projects_demo.yml', ''))
 
     def test_restore_and_list_secrets_still_read_the_neutral_folder(self):
         # restore.sh selects the cloned repositories by the install-list rows that start with "| ~/";
@@ -187,8 +308,17 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
         self.assertEqual({p.relative_to(self.out).as_posix(): p.read_text()
                           for p in sorted(self.out.rglob('*')) if p.is_file()}, before)
 
+    def test_a_failed_capture_leaves_nothing_raw_in_the_repository(self):
+        # step 2 fails after step 1 has copied the unit and compose files: they were in a staging folder only
+        failed = self.capture('1-N100-failed', dict(self.env, FAIL_SS='1'))
+        self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+        self.assertIn('[2/6]', failed.stdout)
+        self.assertFalse((self.repo / '1-N100-failed').exists())
+        self.assertEqual(sorted(p.name for p in self.repo.iterdir()), ['1-N100-demo', 'scripts'])
+        self.assertEqual(list(self.tmpdir.iterdir()), [], 'the staging folder was not removed')
+
     def test_folder_names_with_the_user_name_or_a_path_are_refused(self):
-        for label in ('1-N100-' + USER.upper(), '1-N100-' + HOST, '../escape', 'a/b'):
+        for label in ('1-N100-' + USER.upper(), '1-N100-' + HOST, '1-N100-zqx-tunnel', '../escape', 'a/b'):
             with self.subTest(label=label):
                 refused = self.capture(label)
                 self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
@@ -196,14 +326,102 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
                 self.assertFalse((self.repo / label).exists())
         self.assertFalse((self.repo.parent / 'escape').exists())
 
+    def test_short_host_names_are_replaced_and_refused_in_labels(self):
+        self.assertTrue(neutralize.replaceable('k7q'))
+        self.assertTrue(neutralize.replaceable('q7'))
+        self.assertFalse(neutralize.replaceable('ubuntu'))
+        n = neutralize.Neutralizer(dict(EMPTY, hosts={'k7q'}, users={'q7'}))
+        self.assertEqual(n.text('| hostname | k7q |\nk7q.lan q7 k7qx pi-q7'),
+                         '| hostname | <host> |\n<host>.lan <user> k7qx pi-<user>')
+        facts = dict(EMPTY, hosts={'k7q'})
+        self.assertTrue(neutralize.label_problem('1-N100-k7q', facts))
+        self.assertFalse(neutralize.label_problem('1-N100-k7qx', facts))  # short names match whole words only
+        refused = self.capture('1-N100-k7q', dict(self.env, FAKE_HOST='k7q'))
+        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+
+
+class RestoreReadsTheNeutralFolderSafely(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.repo, cls.home, cls.tmpdir = root / 'repo', root / 'home' / USER, root / 'tmp'
+        shutil.copytree(REPO / 'scripts', cls.repo / 'scripts')
+        cls.tmpdir.mkdir()
+        folder = cls.repo / '1-N100-restoredemo'
+        (folder / 'systemd-units').mkdir(parents=True)
+        (folder / 'install-list.md').write_text(
+            '## User Repos Cloned\n\n| Path | Remote | Branch | Commit |\n|------|--------|--------|--------|\n'
+            '| ~/Woow_demo | https://github.com/WOOWTECH/Woow_demo.git | main | abc1234 |\n'
+            '| ~/no-remote | - | main | abc1234 |\n')
+        (folder / 'systemd-units/zqx-backed.service').write_text(
+            '[Service]\nEnvironment=DEMO_TOKEN=<redacted>\nExecStart=~/bin/demo\n')
+        cls.plain_unit = '[Service]\nExecStart=/usr/bin/sleep infinity\n'
+        (folder / 'systemd-units/zqx-plain.service').write_text(cls.plain_unit)
+        (folder / 'systemd-units/zqx-placeholder.service').write_text(
+            '[Service]\nExecStart=~/bin/other --peer 192.0.2.10\n')
+        cls.real_unit = '[Service]\nEnvironment=DEMO_TOKEN=' + secrets.token_hex(8) + '\nExecStart=/opt/demo/bin/demo\n'
+        tar_tree = root / 'tar-tree'
+        backed = tar_tree / str(cls.home).lstrip('/') / '.config/systemd/user/zqx-backed.service'
+        backed.parent.mkdir(parents=True)
+        backed.write_text(cls.real_unit)
+        backup = root / 'backup.tar.zst'
+        backup.write_bytes(b'stub')
+        stubs = cls.home / '.local/stub-bin'
+        path = sandbox_path(stubs, cls.home / '.local/tool-bin', RESTORE_STUBS, RESTORE_TOOLS)
+        cls.log = root / 'stub.log'
+        cls.env = {'PATH': path, 'HOME': str(cls.home), 'USER': USER, 'TAR': str(backup),
+                   'FAKE_TAR_TREE': str(tar_tree), 'STUB_LOG': str(cls.log), 'TMPDIR': str(cls.tmpdir),
+                   'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+        # restore.sh changes systemd and podman state: run it only when every such command is a stub
+        cls.unsafe = sandbox_problem(path, stubs, ('systemctl', 'podman', 'podman-compose', 'git', 'tar', 'curl', 'zstd'))
+        cls.result = None
+        if not cls.unsafe:
+            cls.result = subprocess.run([shutil.which('bash'), 'scripts/restore.sh', '1-N100-restoredemo'],
+                                        cwd=cls.repo, env=cls.env, capture_output=True, text=True, timeout=120)
+        cls.calls = cls.log.read_text().splitlines() if cls.log.is_file() else []
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        if self.unsafe:
+            self.fail('test sandbox not safe: ' + self.unsafe)
+
+    def test_restore_finishes_and_cleans_up(self):
+        self.assertEqual(self.result.returncode, 0, self.result.stdout[-2000:] + self.result.stderr[-2000:])
+        self.assertIn('restore done', self.result.stdout)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_listed_repositories_are_cloned_from_their_remote_into_their_path(self):
+        self.assertIn(f'git clone https://github.com/WOOWTECH/Woow_demo.git {self.home}/Woow_demo', self.calls)
+        self.assertEqual([c for c in self.calls if c.startswith('git ')], [
+            f'git clone https://github.com/WOOWTECH/Woow_demo.git {self.home}/Woow_demo'])
+
+    def test_units_from_the_backup_win_and_copies_with_placeholders_are_skipped(self):
+        units = self.home / '.config/systemd/user'
+        self.assertEqual((units / 'zqx-backed.service').read_text(), self.real_unit)
+        self.assertEqual((units / 'zqx-plain.service').read_text(), self.plain_unit)
+        self.assertFalse((units / 'zqx-placeholder.service').exists())
+        self.assertIn('zqx-placeholder.service: skipped', self.result.stderr)
+        enabled = [c for c in self.calls if c.startswith('systemctl --user enable ')]
+        self.assertEqual(sorted(enabled), ['systemctl --user enable zqx-backed.service',
+                                           'systemctl --user enable zqx-plain.service'])
+
 
 class SecretValues(unittest.TestCase):
     def setUp(self):
-        self.n = neutralize.Neutralizer({'homes': set(), 'users': set(), 'hosts': set(), 'machine_ids': set(),
-                                         'addresses': [], 'extra': set()})
+        self.n = neutralize.Neutralizer(dict(EMPTY))
+
+    def check(self, cases):
+        for line, want in cases.items():
+            with self.subTest(line=line):
+                self.assertEqual(self.n.text(line), want)
+                self.assertEqual(self.n.text(want), want)  # a second pass changes nothing
 
     def test_literal_values_are_redacted_and_references_kept(self):
-        cases = {
+        self.check({
             '  password: "two words"': '  password: "<redacted>"',
             "  db_secret: 'x y'": "  db_secret: '<redacted>'",
             '{"api_key": "abc123", "n": 1}': '{"api_key": "<redacted>", "n": 1}',
@@ -212,15 +430,61 @@ class SecretValues(unittest.TestCase):
             'redis://:hunter2@cache:6379': 'redis://:<redacted>@cache:6379',
             'amqp://app:hunter2@mq/vhost': 'amqp://app:<redacted>@mq/vhost',
             '- N8N_SECURE_COOKIE=false': '- N8N_SECURE_COOKIE=false',
-            'POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-n8n_password}': 'POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-n8n_password}',
+            'POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-n8n_password}': 'POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-<redacted>}',
             'token_url: https://auth.example.com/token': 'token_url: https://auth.example.com/token',
             'credentials-file: /run/secrets/tunnel.json': 'credentials-file: /run/secrets/tunnel.json',
             'TOKEN=<redacted>': 'TOKEN=<redacted>',
             '| `CF_API_TOKEN` | cf tunnel routes |': '| `CF_API_TOKEN` | cf tunnel routes |',
-        }
-        for line, want in cases.items():
-            with self.subTest(line=line):
-                self.assertEqual(self.n.text(line), want)
+        })
+
+    def test_forms_that_a_keyword_list_misses_are_masked(self):
+        t = [secrets.token_hex(10) for _ in range(8)]
+        hook = 'https://hooks.' + 'slack.com/services/T' + '0' * 8 + '/B' + '0' * 8 + '/'
+        token = url_token()
+        session, hashed = jwt(), bcrypt()
+        self.check({
+            'Authorization: Bearer ' + t[0]: 'Authorization: Bearer <redacted>',
+            'GITHUB_PAT=' + t[1]: 'GITHUB_PAT=<redacted>',
+            'run --token ' + t[2] + ' --api-key ' + t[3] + ' --port 8080':
+                'run --token <redacted> --api-key <redacted> --port 8080',
+            hook + token: hook + '<redacted>',
+            'BASIC_AUTH=demo:' + t[4]: 'BASIC_AUTH=<redacted>',
+            'WEB_ADMIN_HASH=' + hashed: 'WEB_ADMIN_HASH=<redacted>',
+            'WEB_PASSWORD=' + hashed: 'WEB_PASSWORD=<redacted>',
+            'CALLBACK_TOKEN_URL=https://cb.example.com/x?token=' + t[5] + '&page=2':
+                'CALLBACK_TOKEN_URL=https://cb.example.com/x?token=<redacted>&page=2',
+            'SESSION_DATA=' + session: 'SESSION_DATA=<redacted>',
+            'origin https://app.' + DEPLOY + '/x': 'origin https://<domain>/x',
+            'curl -u admin:' + t[6] + ' && podman run -u 1000:1000 img':
+                'curl -u admin:<redacted> && podman run -u 1000:1000 img',
+            'mail ' + MAIL + ' and ' + GIT_REMOTE: 'mail <email> and ' + GIT_REMOTE,
+            'SetCredential=pw:' + t[7]: 'SetCredential=pw:<redacted>',
+            'Environment=DEMO_COLOR=blue DEMO_PORT=8080': 'Environment=DEMO_COLOR=<redacted> DEMO_PORT=8080',
+            'peer ' + TEN_OTHER + ' net ' + POD_NET: 'peer 192.0.2.100 net ' + POD_NET,
+        })
+
+    def test_harmless_text_is_not_masked(self):
+        self.check({line: line for line in (
+            'PassEnvironment=DISPLAY XAUTHORITY', 'KeyringMode=shared', 'LoadCredential=tls:/etc/demo/tls.pem',
+            'image ghcr.io/woowtech/demo:1.0 from https://example.com/', 'Basic setup instructions',
+            'files: install.sh deploy.py README.md node.js config.yml demo.service', 'PATH=/usr/bin:/bin',
+            '| ~/Woow_demo | https://github.com/WOOWTECH/Woow_demo.git | main | abc1234 |')})
+
+    def test_compose_environment_values_are_masked_by_default(self):
+        t1, t2 = secrets.token_hex(8), secrets.token_hex(8)
+        text = ('services:\n  demo:\n    environment:\n      - DB_TYPE=postgresdb\n      - TZ=Asia/Taipei\n'
+                '      - COUNT=3\n    command:\n      - --password\n      - ' + t1 + '\n  other:\n'
+                '    environment:\n      PLAIN: literal1\n      SESSION_BLOB: |\n        ' + t2 + '\n'
+                '      LOG_LEVEL: info\nx-env: &env\n  SHARED: abc\n')
+        want = ('services:\n  demo:\n    environment:\n      - DB_TYPE=<redacted>\n      - TZ=Asia/Taipei\n'
+                '      - COUNT=3\n    command:\n      - --password\n      - <redacted>\n  other:\n'
+                '    environment:\n      PLAIN: <redacted>\n      SESSION_BLOB: |\n        <redacted>\n'
+                '      LOG_LEVEL: info\nx-env: &env\n  SHARED: <redacted>\n')
+        self.check({text: want})
+
+    def test_private_key_blocks_are_masked(self):
+        begin, end = '-----BEGIN ' + 'OPENSSH PRIVATE' + ' KEY-----', '-----END ' + 'OPENSSH PRIVATE' + ' KEY-----'
+        self.check({begin + '\n' + secrets.token_urlsafe(24) + '\n' + end: begin + '\n<redacted>\n' + end})
 
 
 if __name__ == '__main__':

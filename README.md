@@ -54,10 +54,13 @@ rc1 基底包含 15 個來源提交、37 個映像與 47 個正式容器，另�
 - **snapshot-manifest.md** 記錄最新 backup tar 的 sha256 與存放位置；tar 本身**不進 git**
   （敏感資料），得由使用者自行搬運到目標機。
 - **wish-list.md** 由人手動維護。
-- 資料夾只用中性代稱命名，不用帳號、使用者或主機名稱。`scripts/capture.sh` 結束前以
-  `scripts/lib/neutralize.py` 把家目錄換成 `~`，使用者、主機名稱與 machine-id 換成 `<user>`、
-  `<host>`、`<machine-id>`，本機與私有位址換成文件範例位址（`192.0.2.0/24`、`198.51.100.0/24`、
-  `2001:db8::/32`），字面憑證值換成 `<redacted>`；部署網域等其他字串用 `CAPTURE_REDACT` 指定。
+- 資料夾只用中性代稱命名，不用帳號、使用者或主機名稱。`scripts/capture.sh` 先寫進暫存資料夾，以
+  `scripts/lib/neutralize.py` 遮蔽後才複製進 repo：家目錄換成 `~`，使用者、主機名稱與 machine-id 換成
+  `<user>`、`<host>`、`<machine-id>`，本機與私有位址換成文件範例位址（`192.0.2.0/24`、`198.51.100.0/24`、
+  `2001:db8::/32`），公開廠商以外的網域換成 `<domain>`，e-mail 換成 `<email>`；環境變數值預設一律換成
+  `<redacted>`（布林、數字、路徑、`${VAR}` 參照與已知無害的鍵除外），憑證樣式的字串（Authorization、
+  `--token` 等參數、URL 密碼與 query、JWT、雜湊、私鑰）也換成 `<redacted>`。這是啟發式的安全網，
+  不保證完整：commit 前逐行檢查 `git diff`。其他字串用 `CAPTURE_REDACT` 指定。
 
 ## 版本控制方式
 

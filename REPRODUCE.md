@@ -18,9 +18,9 @@
 export HOST=1-N100-second-host
 ```
 
-公開的 host folder 已把帳號、主機名稱、位址、網域與憑證值換成占位字（`<user>`、`<host>`、
-`192.0.2.x`、`example.com`、`<redacted>`）。`restore.sh` 會複製 `systemd-units/`，執行前先用原主機
-私人備份中的檔案或新設備自己的值取代占位字。
+公開的 host folder 已把帳號、主機名稱、位址、網域與環境變數值換成占位字（`<user>`、`<host>`、
+`192.0.2.x`、`example.com`、`<domain>`、`<redacted>`）。`restore.sh` 安裝 systemd unit 時，以 backup tar
+還原的版本為準；repo 中仍含占位字的 unit 會略過並列出，請從原主機的私人備份取回。
 
 ---
 

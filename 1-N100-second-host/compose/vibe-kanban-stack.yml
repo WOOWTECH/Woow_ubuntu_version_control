@@ -17,7 +17,7 @@ services:
     restart: always
     environment:
       POSTGRES_DB: remote
-      POSTGRES_USER: remote
+      POSTGRES_USER: <redacted>
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     volumes:
       - remote-db-data:/var/lib/postgresql/data
@@ -59,10 +59,10 @@ services:
     working_dir: /app
     restart: always
     environment:
-      DATABASE_URL: postgresql://electric_sync:${ELECTRIC_ROLE_PASSWORD}@remote-db:5432/remote?sslmode=disable
+      DATABASE_URL: postgresql://electric_sync:${ELECTRIC_ROLE_PASSWORD}@remote-db:5432/remote?sslmode=<redacted>
       PG_PROXY_PORT: "65432"
       LOGICAL_PUBLISHER_HOST: electric
-      AUTH_MODE: insecure
+      AUTH_MODE: <redacted>
       ELECTRIC_INSECURE: "true"
       ELECTRIC_MANUAL_TABLE_PUBLISHING: "true"
       ELECTRIC_USAGE_REPORTING: "false"

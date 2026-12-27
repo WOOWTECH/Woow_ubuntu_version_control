@@ -2,9 +2,11 @@
 # capture — scan this host and produce {host-folder}/{install-list,system-manifest,snapshot-manifest}.md
 # plus copy systemd-units/ + cloudflared-config/ + compose/ files, and produce a
 # backup tar in $BACKUP_DEST (default ~/.backups/). Only markdown/config lands
-# under git; the tar is .gitignored. Before it finishes, lib/neutralize.py replaces
-# the home path, user and host names, machine-id, private addresses and literal
-# credential values in the host folder with placeholders (see that file).
+# under git; the tar is .gitignored. Every file is first written to a private
+# staging folder; lib/neutralize.py masks it there (home path, user and host names,
+# machine-id, private addresses, domains, environment values, credentials: see that
+# file), and only then is the result copied into the host folder. The pass is a
+# heuristic: review the diff before committing.
 #
 # Usage:
 #   capture.sh <host-folder-name>          e.g. 1-N100-second-host
@@ -15,6 +17,7 @@
 #   STOP_SERVICES   1=cold backup (stop podman user units), 0=hot   (default: 1)
 #   SKIP_TAR        1=skip creating backup tar                       (default: 0)
 #   CAPTURE_REDACT  extra literals to replace, e.g. a deployment domain (default: none)
+#   CAPTURE_ALLOW_DOMAINS  extra public domains to keep as they are     (default: none)
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 lib="$here/lib"
@@ -23,7 +26,16 @@ repo_root="$(dirname "$here")"
 host="${1:?usage: capture.sh <host-folder-name>}"
 python3 "$lib/neutralize.py" --check-label "$host" || exit 2
 host_dir="$repo_root/$host"
-mkdir -p "$host_dir/compose"
+# Nothing raw reaches the working tree: steps 1-4 write to $out, a private staging copy that
+# moves into $host_dir only after the neutralize pass has succeeded (removed on every exit).
+stage=$(mktemp -d)
+work=""
+trap 'rm -rf "$stage"; if [ -n "$work" ]; then rm -rf "$work"; fi' EXIT
+out="$stage/$host"
+mkdir -p "$out/compose"
+if [ -d "$host_dir" ]; then
+  cp -a "$host_dir/." "$out/"   # keeps the hand-edited wish-list.md and an older snapshot-manifest.md
+fi
 
 BACKUP_DEST="${BACKUP_DEST:-$HOME/.backups}"
 STOP_SERVICES="${STOP_SERVICES:-1}"
@@ -49,11 +61,11 @@ echo "[1/6] install-list.md"
   echo
   bash "$lib/inventory-apt.sh"
   bash "$lib/inventory-podman.sh"
-  bash "$lib/inventory-systemd.sh" "$host_dir"
+  bash "$lib/inventory-systemd.sh" "$out"
   bash "$lib/inventory-native.sh"
   bash "$lib/inventory-repos.sh"
-  bash "$lib/inventory-cloudflared.sh" "$host_dir"
-} > "$host_dir/install-list.md"
+  bash "$lib/inventory-cloudflared.sh" "$out"
+} > "$out/install-list.md"
 
 # ── 2. system-manifest.md ──────────────────────────────────
 echo "[2/6] system-manifest.md"
@@ -86,7 +98,7 @@ echo "[2/6] system-manifest.md"
     rel="${cf#$HOME/}"
     name=$(dirname "$rel" | sed 's|/|_|g')
     dest="compose/${name}.yml"
-    cp -f "$cf" "$host_dir/$dest"
+    cp -f "$cf" "$out/$dest"
     printf '| %s | ~/%s | %s |\n' "$name" "$rel" "$dest"
     found=$((found+1))
   done < <(find "$HOME" -maxdepth 4 -name docker-compose.yml -o -name podman-compose.yml 2>/dev/null \
@@ -120,12 +132,12 @@ SEC
     printf '| %s | %s |\n' "$p" "${who:--}"
   done
   echo
-} > "$host_dir/system-manifest.md"
+} > "$out/system-manifest.md"
 
 # ── 3. wish-list.md (only create if missing; user edits by hand) ────
-if [ ! -f "$host_dir/wish-list.md" ]; then
+if [ ! -f "$out/wish-list.md" ]; then
   echo "[3/6] wish-list.md (initial placeholder)"
-  cat > "$host_dir/wish-list.md" <<WISH
+  cat > "$out/wish-list.md" <<WISH
 # Wishlist — ${host}
 
 Services / features planned but not yet built. Edit by hand.
@@ -143,8 +155,7 @@ if [ "$SKIP_TAR" = "1" ]; then
   echo "[4/6] backup tar — SKIP_TAR=1, skipping"
 else
   echo "[4/6] backup tar"
-  work=$(mktemp -d)
-  trap 'rm -rf "$work"' EXIT
+  work=$(mktemp -d)   # removed by the EXIT trap set above
 
   # 4a. Cold or hot?
   if [ "$STOP_SERVICES" = "1" ]; then
@@ -228,15 +239,18 @@ LST
     echo
     echo "Backup is **not** tracked by git. Copy the tar to the target host"
     echo "(default \`/tmp/backup-${host}.tar.zst\`) before running \`scripts/restore.sh\`."
-  } > "$host_dir/snapshot-manifest.md"
+  } > "$out/snapshot-manifest.md"
 fi
 
-echo "  ↳ neutralizing names, paths, addresses and credentials"
-python3 "$lib/neutralize.py" "$host_dir"
+echo "  ↳ neutralizing names, paths, addresses, domains, environment values and credentials"
+python3 "$lib/neutralize.py" "$out"
+mkdir -p "$host_dir"
+cp -a "$out/." "$host_dir/"
 echo "[5/6] done — files in $host_dir/:"
 ls -la "$host_dir"
 echo
-echo "[6/6] next steps:"
+echo "[6/6] next steps (the neutralize pass is a heuristic: read every changed line first):"
+echo "  git add -N \"$host\"/ && git diff -- \"$host\"/"
 echo "  git add \"$host\"/"
 echo "  git commit -m \"capture: $host @ $timestamp\""
 echo "  (backup tar at $tar_path is NOT committed)"

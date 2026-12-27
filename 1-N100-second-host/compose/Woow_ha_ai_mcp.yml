@@ -22,14 +22,14 @@ services:
       # Set your Home Assistant long-lived access token
       - HOMEASSISTANT_TOKEN=${HA_TOKEN}
       # Optional: Configure backup hint behavior
-      - BACKUP_HINT=normal
+      - BACKUP_HINT=<redacted>
     restart: unless-stopped
     # If using same compose file as HA, add to HA's network:
     # networks:
     #   - your-ha-network
 
 # Usage:
-# 1. Create .env file: HA_TOKEN=your_long_lived_access_token
+# 1. Create .env file: HA_TOKEN=<redacted>
 # 2. Add ha-mcp service to your docker-compose.yml
 # 3. Run: docker-compose up -d ha-mcp
 # 4. Connect your MCP client to the ha-mcp container

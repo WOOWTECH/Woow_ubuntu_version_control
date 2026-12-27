@@ -6,8 +6,8 @@ services:
     container_name: n8n-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-n8n}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-n8n_password}
+      POSTGRES_USER: ${POSTGRES_USER:-<redacted>}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-<redacted>}
       POSTGRES_DB: ${POSTGRES_DB:-n8n}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -24,12 +24,12 @@ services:
     ports:
       - "${N8N_PORT:-5678}:5678"
     environment:
-      - DB_TYPE=postgresdb
+      - DB_TYPE=<redacted>
       - DB_POSTGRESDB_HOST=postgres
       - DB_POSTGRESDB_PORT=5432
       - DB_POSTGRESDB_DATABASE=${POSTGRES_DB:-n8n}
-      - DB_POSTGRESDB_USER=${POSTGRES_USER:-n8n}
-      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-n8n_password}
+      - DB_POSTGRESDB_USER=${POSTGRES_USER:-<redacted>}
+      - DB_POSTGRESDB_PASSWORD=${POSTGRES_PASSWORD:-<redacted>}
       - N8N_HOST=${N8N_HOST:-localhost}
       - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
       - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678/}
