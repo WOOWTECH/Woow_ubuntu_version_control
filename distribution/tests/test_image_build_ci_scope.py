@@ -110,8 +110,8 @@ class CiScopeTests(unittest.TestCase):
         self.assertEqual(view['ci_scope']['name'], 'stage1')
         scoped = {row['id'] for row in view['steps'] if row['in_ci_scope']}
         self.assertEqual(scoped, {'preflight', 'mark-build-machine', 'desktop-extras', 'purge-unneeded-packages',
-                                  'release-platform', 'release-sources', 'release-native', 'release-cockpit',
-                                  'remote-tailscale', 'remote-rustdesk',
+                                  'vendor-nodejs', 'release-platform', 'release-sources', 'release-native',
+                                  'release-cockpit', 'remote-tailscale', 'remote-rustdesk',
                                   'plant-canary', 'install-first-boot', 'build-record'})
         with mock.patch.object(build.lib, 'machine_id_sha256', return_value='e' * 64), \
                 mock.patch.object(build.subprocess, 'run',
@@ -120,12 +120,21 @@ class CiScopeTests(unittest.TestCase):
             builder.run()
         actions = [c[2] for c in builder.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
         self.assertEqual(actions, ['platform', 'sources', 'native', 'cockpit'])
-        # remote access comes from provenance.json, each file checked by fetch-verified.py
+        # remote access and Node.js 20 come from provenance.json, each file checked by fetch-verified.py
         fetched = [c[c.index('--url') + 1] for c in builder.runner.calls
                    if c[0] == 'python3' and len(c) > 2 and str(c[1]) == str(build.FETCH)]
         for package in ('tailscale', 'rustdesk'):
             url = builder.remote_package({'package': package})['url']
             self.assertIn(url, fetched)
+        nodejs = builder.remote_package({'kind': 'vendor', 'package': 'nodejs'})
+        self.assertEqual(nodejs['version'], '20.20.2-1nodesource1')
+        self.assertIn(nodejs['url'], fetched)
+        # the release's Node.js is installed before the platform step, which then leaves Ubuntu's nodejs and npm out
+        order = [' '.join(c) for c in builder.runner.calls]
+        install = next(i for i, c in enumerate(order) if c.startswith('sudo apt-get install -y ') and
+                       c.endswith(Path(nodejs['url']).name))
+        platform = next(i for i, c in enumerate(order) if c.endswith('woow-release.py platform'))
+        self.assertLess(install, platform)
         cockpit = next(c for c in builder.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py') and c[2] == 'cockpit')
         self.assertEqual(cockpit[3:], ['--address', '198.51.100.15', '--brand', 'woowtech'])
         for skipped in ('release-images', 'release-apps', 'release-verify', 'component-woowtechbot'):
@@ -136,6 +145,7 @@ class CiScopeTests(unittest.TestCase):
         self.assertEqual(record['steps']['release-apps'], 'outside-ci-scope')
         self.assertEqual(record['steps']['component-woowtechbot'], 'outside-ci-scope')
         self.assertEqual(record['steps']['release-cockpit'], 'done')
+        self.assertEqual(record['steps']['vendor-nodejs'], 'done')
 
     def test_stage1_installs_a_first_boot_plan_with_only_its_own_release_actions(self):
         runner = RecordingRunner()
@@ -172,9 +182,9 @@ class CiScopeTests(unittest.TestCase):
         self.assertFalse(view['release_eligible'])
         scoped = {row['id'] for row in view['steps'] if row['in_ci_scope']}
         self.assertEqual(scoped, {'preflight', 'mark-build-machine', 'desktop-extras', 'purge-unneeded-packages',
-                                  'release-platform', 'release-sources', 'release-images', 'release-apps',
-                                  'release-native', 'release-cockpit', 'remote-tailscale', 'remote-rustdesk',
-                                  'plant-canary', 'install-first-boot', 'build-record'})
+                                  'vendor-nodejs', 'release-platform', 'release-sources', 'release-images',
+                                  'release-apps', 'release-native', 'release-cockpit', 'remote-tailscale',
+                                  'remote-rustdesk', 'plant-canary', 'install-first-boot', 'build-record'})
         apps = list(build.CI_SCOPES['stage2']['apps'])
         # every container of these packages runs a public image the lock pins by digest
         installer = build._load('woow_release_stage2_test', '../installer/woow-release.py')

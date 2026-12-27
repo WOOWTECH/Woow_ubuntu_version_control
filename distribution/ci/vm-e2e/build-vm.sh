@@ -158,8 +158,9 @@ build() {
   run_saved build-dry-run.json "cd '$BUILD_REPO' && python3 distribution/image/build.py --dry-run ${BUILD_ARGS[*]}" || die 'build.py --dry-run failed'
   endgroup
 
-  group 'B2 build part 1: preflight, mark, desktop extras, purge, platform, sources'
-  if ! vm_ssh "cd '$BUILD_REPO' && python3 distribution/image/build.py ${BUILD_ARGS[*]} --only preflight --only mark-build-machine --only desktop-extras --only purge-unneeded-packages --only release-platform --only release-sources"; then
+  group 'B2 build part 1: preflight, mark, desktop extras, purge, Node.js 20 (vendor), platform, sources'
+  # vendor-nodejs before release-platform (plan order), which then leaves Ubuntu's nodejs and npm out
+  if ! vm_ssh "cd '$BUILD_REPO' && python3 distribution/image/build.py ${BUILD_ARGS[*]} --only preflight --only mark-build-machine --only desktop-extras --only purge-unneeded-packages --only vendor-nodejs --only release-platform --only release-sources"; then
     show_build_logs
     die 'build part 1 failed'
   fi

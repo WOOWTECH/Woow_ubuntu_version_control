@@ -54,21 +54,22 @@ DOWNLOADS = '.cache/woow-image/downloads'
 # CI ONLY: reduced builds for a throwaway virtual machine on a CI runner
 # (distribution/ci/vm-e2e). --ci-scope is refused unless --ci-throwaway-vm is
 # also given, and a scoped build is never release eligible. A scope keeps every
-# step of the kinds it names (builtin and apt always), the release actions it
-# names and no component; first boot then re-runs only the release actions the
-# scoped image contains.
+# step of the kinds it names (builtin and apt always; vendor and remote: the
+# vendor packages of provenance.json, Node.js 20, Tailscale and RustDesk), the
+# release actions it names and no component; first boot then re-runs only the
+# release actions the scoped image contains.
 CI_SCOPES = {
     'stage1': {
-        'summary': 'platform packages, remote access (Tailscale, RustDesk), native Pi Agent and Cockpit; '
-                   'no application containers',
-        'kinds': ('builtin', 'apt', 'remote'),
+        'summary': 'platform packages, Node.js 20 (vendor), remote access (Tailscale, RustDesk), native Pi Agent '
+                   'and Cockpit; no application containers',
+        'kinds': ('builtin', 'apt', 'vendor', 'remote'),
         'release_actions': ('platform', 'sources', 'native', 'cockpit'),
         'first_boot_release_actions': ('native', 'cockpit'),
     },
     'stage2': {
         'summary': 'stage1 plus the application packages whose images are all public (EMQX, n8n, code-server), '
                    'pulled by the digest the lock records; no private image, no MCP, office, local links or components',
-        'kinds': ('builtin', 'apt', 'remote'),
+        'kinds': ('builtin', 'apt', 'vendor', 'remote'),
         'release_actions': ('platform', 'sources', 'images', 'apps', 'native', 'cockpit'),
         'first_boot_release_actions': ('apps', 'native', 'cockpit'),
         # woow-release.py --apps: images and apps of these packages only (their images import as public pulls)
