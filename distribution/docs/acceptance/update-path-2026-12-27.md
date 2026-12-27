@@ -6,17 +6,18 @@ The reference machine's next maintenance step was run for real, end to end, on t
 Each run started from the versions the reference machine runs (release lock `distribution/releases/2026.12.27-rc1`
 and its provenance) and used the written procedure's own commands, one step at a time.
 
-**Result: the procedure works, with one product problem in the EMQX step.** Two full runs passed every check. One
-run found that the EMQX update can roll itself back when an MQTT client connects while the old broker stops; a
-separate job reproduced it on the first try (see [EMQX finding](#emqx-finding-a-connecting-clients-password-in-the-log-makes-the-update-roll-back)).
+**Result: the procedure works, with one product problem in the EMQX step.** Three full runs passed every check, the
+latest after a fix round of the harness (see [Fix round](#fix-round-2026-12-28)). One run found that the EMQX update
+can roll itself back when an MQTT client connects while the old broker stops; a separate job reproduced it on the
+first restart, in two runs (see [EMQX finding](#emqx-finding-a-connecting-clients-password-in-the-log-makes-the-update-roll-back)).
 
 | | |
 | --- | --- |
-| Latest full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>, commit `faa83ccadc3c0aa0f7c3fefd7ef9f0c02fb05ad2`: 209 checks, 199 passed, 0 failed, 10 recorded for information |
-| Earlier full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>, commit `35be033`: 204 checks, 194 passed, 0 failed, 10 recorded |
-| EMQX finding | run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081> (commit `72179e3`) failed in step 2; reproduced by job `repro-emqx-password-log` of run 52130839828 |
+| Latest full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532>, commit `2de02036bd448b566c81557c4c80fb910ad4b9ba` (the [fix round](#fix-round-2026-12-28)): 211 checks, 201 passed, 0 failed, 10 recorded for information |
+| Earlier full runs | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>, commit `faa83cc`: 209 checks, 199 passed, 0 failed, 10 recorded; <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>, commit `35be033`: 204 checks, 194 passed, 0 failed, 10 recorded |
+| EMQX finding | run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081> (commit `72179e3`) failed in step 2; reproduced by job `repro-emqx-password-log` of runs 52130839828 and 52137807532 |
 | Workflow | `.github/workflows/update-path-e2e.yml`, harness `distribution/ci/update-path/` (branch `feat/update-path-e2e-20261227`) |
-| Runner | GitHub-hosted `ubuntu-24.04`: Ubuntu 24.04.5, kernel 7.0.0-1020-azure, 4 CPUs, 16 GB, systemd 255, podman 4.9.3 |
+| Runner | GitHub-hosted `ubuntu-24.04`: Ubuntu 24.04.5, 4 CPUs, 16 GB, systemd 255, podman 4.9.3; kernel 7.0.0-1020-azure (run 52130839828), 7.0.0-1018-aws (run 52137807532) |
 | EMQX main at run time | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5` (all runs) |
 | Owner block | `distribution/ci/update-path/owner-sudo-step.sh`, sha256 `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8` (the same bytes as the block in the owner's instructions) |
 
@@ -33,7 +34,9 @@ separate job reproduced it on the first try (see [EMQX finding](#emqx-finding-a-
 
 ## Steps and results
 
-Numbers are from run 52130839828; run 52122615373 in brackets where it differs.
+Numbers are from run 52130839828; run 52122615373 in brackets where it differs. The latest run, 52137807532, passed
+the same checks plus two new masking checks, with similar downtimes; its numbers are in the
+[fix round](#fix-round-2026-12-28) section.
 
 | # | Step | Result | Measured downtime | Restarted (= prediction) |
 | --- | --- | --- | --- | --- |
@@ -123,8 +126,12 @@ Evidence:
 - Run 52130839828, job `repro-emqx-password-log` (minimal reproduction, EMQX 937ab4b1 as on the reference machine):
   8 clients connecting, `systemctl --user restart emqx.service`: the password appeared in 60 journal lines on the
   first restart; the installed smoke test then failed on A8; `upgrade.sh` at main failed on A8 and rolled back on
-  both attempts; the broker stayed healthy. Passwords were compared in-process; only counts and masked lines were
-  recorded.
+  both attempts; the broker stayed healthy. The job compared passwords in-process, and its collected results hold
+  only counts and the logged line with the password replaced by `***`. Its job log still showed the generated
+  password once, through the masking defect described under [Fix round](#fix-round-2026-12-28).
+- Run 52137807532, job `repro-emqx-password-log` (after the fix round): the same again. The password appeared in 39
+  journal lines on the first restart; the installed smoke test failed on A8; `upgrade.sh` at main failed on A8 and
+  rolled back on both attempts; the broker stayed healthy. No line of a secret appears in plain text in its job log.
 
 What it means for the procedure (decisions belong to the owner):
 
@@ -151,6 +158,47 @@ What it means for the procedure (decisions belong to the owner):
    bridge fail (removed in the runner preparation); the Apporo installer needs the owner's Quadlet directory to
    exist (it does on the reference machine); an MQTT test client bug; the Office baseline (above).
 
+## Fix round (2026-12-28)
+
+A non-author review of the runs above found these problems in the harness and in this record. All are fixed or
+added here; the procedure and the owner block did not change (the owner block's sha256 is still `ec94d939...`).
+
+1. **A generated password in the public job logs (fixed in `2de0203`).** Up to commit `faa83cc`, the harness's
+   `scrub.py` printed the two-line EMQX bootstrap secret (a CSV header, then the MQTT user line with its password) as
+   one `::add-mask::` command. GitHub reads a workflow command only up to the end of its line, so it registered the
+   header alone, and the user line with the generated throwaway password appeared once in plain text in the
+   `emqx-before` part of the job log. Affected: runs 52118051694, 52119597802, 52120973508, 52122615373, 52127384081
+   and 52130839828 (both jobs). Later lines of those logs show `***`, because each line was also registered as a mask
+   right after. The password belonged to a broker on a runner that no longer exists (bound to a documentation address
+   on a dummy interface) and is used nowhere else. Still, it broke this branch's rule to mask every credential before
+   use, and earlier versions of this record said that all credentials were masked. Whether to delete those runs'
+   logs is the owner's decision (a repository change outside this branch). Now `scrub.py` never prints a value with
+   a line break as one command; each of its lines is masked on its own (unit tests
+   `distribution/tests/test_update_path_scrub.py`, which fail on the previous version). The job also checks, after
+   the EMQX and the Nextcloud install, that every line the masking step prints is a mask command.
+2. **A weak step-2 check (fixed in `2de0203`).** `smoke test summary: 0 failed` searched the whole `upgrade.sh` log
+   for `N passed, 0 failed`. In run 52127384081 it passed by matching the quick smoke test that `upgrade.sh` runs
+   after its rollback (`10 passed, 0 failed, 0 warnings (quick)`), while the full smoke test had said `15 passed, 1
+   failed`. Nothing passed that should not have (three other step-2 checks failed), but the check could read the
+   wrong line. It now reads the last full smoke summary before `upgrade complete` and requires `0 failed` (tried on
+   the logs of runs 52127384081: fails, and 52130839828: passes).
+3. **Runner differences that were missing (added below):** the docker.io registry mirror, NetworkManager's unmanaged
+   devices, and the second account's passwordless sudo during the preparation phases.
+
+Run [52137807532](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532) at `2de0203` ran the whole path again with these
+fixes and **passed**: 211 checks, 201 passed, 0 failed, 10 recorded for information. Its reproduction job confirmed
+the EMQX finding again. In both of its job logs no line of the EMQX bootstrap secret appears in plain text (counted,
+never printed); the same count is 1 in each of the seven affected job logs listed above and 0 in the runs before
+them.
+
+| # | Result (run 52137807532) | Measured downtime | Restarted (= prediction) |
+| --- | --- | --- | --- |
+| Masking | after the EMQX install the masking step printed 6 lines and after the Nextcloud install 9, all of them mask commands (reproduction job: 5, all mask commands) | | |
+| 1 | passed (46 checks); one password prompt, typed once; the block finished after 6.3 s and exited 0 | none on any probe (the Apporo entrance had no refused request this time) | backup timer (stop, enable --now), `cockpit-apporo-pi-public`, `cockpit-apporo-pi-local`, `apporo-cockpit-pwa` (container replaced) |
+| 2 | passed (35 checks); last full smoke summary before `upgrade complete`: `16 passed, 0 failed, 1 warnings`; EMQX main still `25a2352d24` | MQTT connect loop 3.5 s, steady MQTT client 3.7 s, EMQX dashboard 4.0 s | `emqx.service`, `emqx-entrance.service` |
+| 2b | passed (10 checks) | MQTT connect loop 3.5 s, steady MQTT client 3.2 s, EMQX dashboard 4.0 s | `emqx.service`, `emqx-entrance.service` |
+| 3 | passed (31 checks); the app image was cached, nothing built; the Office edit test passed before and after | Nextcloud status.php 0.25 s (one failed request), Collabora discovery 2.0 s | `nextcloud-office`, `nextcloud-gateway` |
+
 ## Runner and reference machine: differences
 
 - A fresh GitHub VM, not the reference hardware; fresh installs of the start versions instead of a machine that
@@ -167,7 +215,23 @@ What it means for the procedure (decisions belong to the owner):
 - The Nextcloud app image `localhost/woow-nextcloud:35.0.1-office2` was built on the runner from the pinned base
   (the lock keeps the reference build as private material); the other images were pulled by the lock's digests.
 - The only MQTT clients were the test probes (one connect loop at 4 per second and one steady client).
-- Test credentials were generated in the job and masked; no file, secret or image from a real device was used.
+- docker.io pulls on the runner try the public mirror `mirror.gcr.io` first
+  (`/etc/containers/registries.conf.d/50-ci-docker-mirror.conf`, against Docker Hub's rate limits); every pull names
+  a digest. The reference machine has no mirror: its pulls go to docker.io. This matters in step 1: the Apporo
+  reinstall always runs `podman pull` of its nginx image by digest, even when the image is present. If that pull
+  fails, the parallel part stops before it changes anything, but the common layer (the main Cockpit add-ons) is
+  already updated by then. The RESULT then says `parallel NOT REINSTALLED: parallel install for apporo failed (its
+  transaction put the entrance back)`: the entrance keeps its previous files and keeps answering, still with the old
+  apps page, and `verify` from the new source reports drift on the shared helper. Run 52120973508 ended in this state
+  (its pull failed for another reason; the Apporo probe saw no failed request).
+- NetworkManager (installed with cockpit-networkmanager) is told to leave every device alone on the runner
+  (`unmanaged-devices=*` in `/etc/NetworkManager/conf.d/99-ci-unmanaged.conf`), so that it does not take over the
+  runner's network. A runner-only setting.
+- The second sudo account has passwordless sudo (`/etc/sudoers.d/90-ci-admin`) during the preparation phases only.
+  The file is removed before step 1 (checks `step1-pre`), so in step 1 its sudo asks for its password, as on the
+  reference machine.
+- Test credentials are throwaway values generated in the job; no file, secret or image from a real device was used.
+  They are masked in the job log (the runs up to `faa83cc` printed one of them once: see the fix round), and
   Nextcloud's short-lived WOPI access tokens are redacted from the collected logs.
 
 ## All runs
@@ -184,6 +248,7 @@ What it means for the procedure (decisions belong to the owner):
 | [52122615373](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373) | `35be033` | **passed**, all steps |
 | [52127384081](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081) | `72179e3` | step 1 (with the password prompt) passed; step 2 rolled back: the EMQX finding |
 | [52130839828](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828) | `faa83cc` | **passed**, all steps, with the password prompt and the Office edit test; the reproduction job confirmed the EMQX finding |
+| [52137807532](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532) | `2de0203` | **passed**, all steps (fix round: secrets masked line by line, step-2 smoke check anchored); the reproduction job confirmed the EMQX finding again |
 
 Each run's artifact (logs and JSON only, kept 7 days) holds every check with its output, the probe logs, the owner
 terminal transcript and the owner block's log; the reproduction job's artifact is `repro-emqx-password-log`.
@@ -194,3 +259,6 @@ terminal transcript and the owner block's log; the reproduction job's artifact i
   as described above).
 - The reference machine's other services, its real public origins, tunnels, Pi upstreams and real MQTT devices.
 - A rollback of any step other than `upgrade.sh`'s own automatic rollback (seen in the EMQX finding).
+- Woow_cockpit release 2026.12.27.2 (PR #57, merged after the decision to pin 2026.12.27.1): the procedure and these
+  runs use 2026.12.27.1 (`f6f74cd5`), as decided. Moving to the newer release would need a new plan check, new
+  expected hashes and a new run; the lead or the owner decides.

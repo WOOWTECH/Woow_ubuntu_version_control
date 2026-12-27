@@ -6,17 +6,18 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 版本（發行版本鎖定 `distribution/releases/2026.12.27-rc1` 和它的來源紀錄），每一步都用書面程序裡的同一組指令，
 一次做一步。
 
-**結論：程序可行，但 EMQX 那一步有一個產品問題。** 兩次完整執行所有檢查都通過。另一次執行發現：舊的 broker 正在
-停止時如果剛好有 MQTT 用戶端連進來，EMQX 更新會自己回退；另外一個專門的 job 第一次就重現了這個問題（見
+**結論：程序可行，但 EMQX 那一步有一個產品問題。** 三次完整執行所有檢查都通過，最新一次是在測試工具的修正回合之後
+（見[修正回合](#修正回合2026-12-28)）。另一次執行發現：舊的 broker 正在停止時如果剛好有 MQTT 用戶端連進來，EMQX
+更新會自己回退；另外一個專門的 job 在兩次執行裡都是第一次重新啟動就重現了這個問題（見
 [EMQX 的發現](#emqx-的發現連線用戶端的密碼寫進日誌更新因此回退)）。
 
 | | |
 | --- | --- |
-| 最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>，commit `faa83ccadc3c0aa0f7c3fefd7ef9f0c02fb05ad2`：209 項檢查，199 項通過、0 項失敗、10 項只記錄不判定 |
-| 前一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>，commit `35be033`：204 項檢查，194 項通過、0 項失敗、10 項只記錄 |
-| EMQX 的發現 | 執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081>（commit `72179e3`）在第 2 步失敗；由執行 52130839828 的 `repro-emqx-password-log` job 重現 |
+| 最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532>，commit `2de02036bd448b566c81557c4c80fb910ad4b9ba`（[修正回合](#修正回合2026-12-28)）：211 項檢查，201 項通過、0 項失敗、10 項只記錄不判定 |
+| 先前的完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>，commit `faa83cc`：209 項檢查，199 項通過、0 項失敗、10 項只記錄；<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>，commit `35be033`：204 項檢查，194 項通過、0 項失敗、10 項只記錄 |
+| EMQX 的發現 | 執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081>（commit `72179e3`）在第 2 步失敗；由執行 52130839828 和 52137807532 的 `repro-emqx-password-log` job 重現 |
 | Workflow | `.github/workflows/update-path-e2e.yml`，測試工具在 `distribution/ci/update-path/`（分支 `feat/update-path-e2e-20261227`） |
-| 執行機器 | GitHub 託管 `ubuntu-24.04`：Ubuntu 24.04.5、kernel 7.0.0-1020-azure、4 顆 CPU、16 GB、systemd 255、podman 4.9.3 |
+| 執行機器 | GitHub 託管 `ubuntu-24.04`：Ubuntu 24.04.5、4 顆 CPU、16 GB、systemd 255、podman 4.9.3；kernel 7.0.0-1020-azure（執行 52130839828）、7.0.0-1018-aws（執行 52137807532） |
 | 執行當下的 EMQX main | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5`（每一次都是） |
 | 擁有者那段指令 | `distribution/ci/update-path/owner-sudo-step.sh`，sha256 `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8`（和給擁有者的說明裡那段一模一樣） |
 
@@ -33,7 +34,8 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 
 ## 步驟和結果
 
-數字來自執行 52130839828；方括號裡是執行 52122615373 不同的數字。
+數字來自執行 52130839828；方括號裡是執行 52122615373 不同的數字。最新一次執行 52137807532 通過了同樣的檢查，
+另外多了兩項遮蔽檢查，中斷時間差不多；它的數字在[修正回合](#修正回合2026-12-28)那一節。
 
 | # | 步驟 | 結果 | 實測中斷時間 | 重新啟動的項目（= 預測） |
 | --- | --- | --- | --- | --- |
@@ -118,8 +120,12 @@ MQTT 用戶端則是斷線到重新連上的最長時間。探測項目：每 0.
   那裡沒有檢查失敗（存設定不跑 smoke 測試）；之後如果再更新 EMQX 就會失敗。
 - 執行 52130839828 的 `repro-emqx-password-log` job（最小重現，EMQX 937ab4b1，和參考機器一樣）：8 個用戶端一直
   連線，`systemctl --user restart emqx.service`：第一次重新啟動密碼就出現在 60 行 journal 裡；接著裝好的 smoke 測試
-  在 A8 失敗；main 的 `upgrade.sh` 試了 2 次，都在 A8 失敗並回退；broker 一直是健康的。密碼只在程式裡比對，紀錄裡只
-  有次數和遮蔽過的那一行。
+  在 A8 失敗；main 的 `upgrade.sh` 試了 2 次，都在 A8 失敗並回退；broker 一直是健康的。密碼只在程式裡比對，收集的
+  結果裡只有次數和把密碼換成 `***` 的那一行；不過這個 job 的執行紀錄還是因為遮蔽的缺陷（見[修正回合](#修正回合2026-12-28)）
+  出現過一次產生出來的密碼。
+- 執行 52137807532 的 `repro-emqx-password-log` job（修正回合之後）：結果一樣。第一次重新啟動密碼就出現在 39 行
+  journal 裡；裝好的 smoke 測試在 A8 失敗；main 的 `upgrade.sh` 試了 2 次，都在 A8 失敗並回退；broker 一直是健康的。
+  它的 job 紀錄裡沒有任何一行密鑰以明文出現。
 
 對程序的意義（怎麼做由擁有者決定）：
 
@@ -145,6 +151,43 @@ MQTT 用戶端則是斷線到重新連上的最長時間。探測項目：每 0.
    Apporo 安裝器需要擁有者的 Quadlet 資料夾已經存在（參考機器上本來就有）；一個 MQTT 測試用戶端的錯誤；Office
    基準測試（見上面）。
 
+## 修正回合（2026-12-28）
+
+另一位不是作者的成員審查上面這幾次執行時，在測試工具和這份紀錄裡找到下面幾個問題，都已經修正或補上；程序本身
+和擁有者那段指令都沒有改（那段的 sha256 仍然是 `ec94d939...`）。
+
+1. **公開的 job 紀錄裡出現過一個產生出來的密碼（`2de0203` 已修正）。** 到 commit `faa83cc` 為止，測試工具的
+   `scrub.py` 把 EMQX 兩行的 bootstrap 密鑰（第一行是 CSV 標題，第二行是 MQTT 使用者和它的密碼）當成一個
+   `::add-mask::` 指令印出來。GitHub 只把指令讀到那一行結束，所以只遮蔽了標題那一行；帶著這個用完即丟的密碼的
+   使用者那一行，就在 job 紀錄的 `emqx-before` 段落以明文出現了一次。受影響的執行：52118051694、52119597802、
+   52120973508、52122615373、52127384081 和 52130839828（兩個 job 都有）。那些紀錄後面再出現時都顯示成 `***`，
+   因為緊接著每一行也都各自登記成遮蔽值了。這個密碼屬於一台已經不存在的測試機器上的 broker（綁在虛擬網路介面的
+   文件專用位址上），別的地方都沒有用到；但這違反了這個分支「每個帳密在使用前先遮蔽」的規則，而這份紀錄先前的
+   版本也寫著所有帳密都有遮蔽。要不要刪掉那幾次執行的紀錄由擁有者決定（這是這個分支以外的儲存庫變更）。現在
+   `scrub.py` 絕不會把含有換行的值當成一個指令印出來，而是每一行各自遮蔽（單元測試
+   `distribution/tests/test_update_path_scrub.py`，在舊版上會失敗）；job 也會在 EMQX 和 Nextcloud 安裝之後檢查：
+   遮蔽步驟印出的每一行都是遮蔽指令。
+2. **第 2 步有一項檢查太寬鬆（`2de0203` 已修正）。** `smoke test summary: 0 failed` 是在整個 `upgrade.sh` 紀錄裡找
+   `N passed, 0 failed`。在執行 52127384081 裡，它比對到 `upgrade.sh` 回退之後跑的快速 smoke 測試
+   （`10 passed, 0 failed, 0 warnings (quick)`）而通過，但完整的 smoke 測試其實是 `15 passed, 1 failed`。沒有因此
+   放過不該通過的結果（第 2 步另外三項檢查都失敗了），只是這項檢查可能讀錯行。現在它讀的是 `upgrade complete`
+   之前最後一個完整 smoke 測試的總結，並要求 `0 failed`（用執行 52127384081 的紀錄試過：失敗；52130839828：通過）。
+3. **測試機器和參考機器的差異漏了幾項（下面已補上）：** docker.io 的映像檔鏡像站、NetworkManager 不管理的網路
+   裝置，以及第二帳號在準備階段不用密碼的 sudo。
+
+執行 [52137807532](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532)（commit `2de0203`）帶著這些修正
+把整條路徑再跑了一次，**全部通過**：211 項檢查，201 項通過、0 項失敗、10 項只記錄不判定。它的重現 job 再次確認了
+EMQX 的發現。它的兩個 job 紀錄裡，EMQX bootstrap 密鑰沒有任何一行以明文出現（只計數，從不印出來）；同樣的計數在
+上面列出的 7 個受影響的 job 紀錄裡都是 1，在更早的執行裡是 0。
+
+| # | 結果（執行 52137807532） | 實測中斷時間 | 重新啟動的項目（= 預測） |
+| --- | --- | --- | --- |
+| 遮蔽 | EMQX 安裝之後遮蔽步驟印出 6 行、Nextcloud 安裝之後印出 9 行，全部都是遮蔽指令（重現 job：5 行，全部是遮蔽指令） | | |
+| 1 | 通過（46 項檢查）；密碼提示出現 1 次、只輸入 1 次；這段 6.3 秒跑完，結束碼 0 | 所有探測都沒有中斷（這次 Apporo 入口連 1 次被拒都沒有） | 備份計時器（停止、enable --now）、`cockpit-apporo-pi-public`、`cockpit-apporo-pi-local`、`apporo-cockpit-pwa`（容器換新） |
+| 2 | 通過（35 項檢查）；`upgrade complete` 之前最後一個完整 smoke 總結：`16 passed, 0 failed, 1 warnings`；EMQX main 仍然是 `25a2352d24` | MQTT 連線迴圈 3.5 秒、常駐 MQTT 用戶端 3.7 秒、EMQX 管理介面 4.0 秒 | `emqx.service`、`emqx-entrance.service` |
+| 2b | 通過（10 項檢查） | MQTT 連線迴圈 3.5 秒、常駐 MQTT 用戶端 3.2 秒、EMQX 管理介面 4.0 秒 | `emqx.service`、`emqx-entrance.service` |
+| 3 | 通過（31 項檢查）；本體映像檔已經在了，沒有重新建置；Office 編輯測試在更新前後都通過 | Nextcloud status.php 0.25 秒（1 次失敗）、Collabora discovery 2.0 秒 | `nextcloud-office`、`nextcloud-gateway` |
+
 ## 測試機器和參考機器的差異
 
 - 全新的 GitHub 虛擬機器，不是參考機器的硬體；起點版本是全新安裝的，不是用了很久的機器；只有這個程序用到的
@@ -158,8 +201,21 @@ MQTT 用戶端則是斷線到重新連上的最長時間。探測項目：每 0.
 - Nextcloud 本體映像檔 `localhost/woow-nextcloud:35.0.1-office2` 是在測試機器上用固定的基底建置的（鎖定紀錄把參考
   機器的那份當作私有材料保存）；其他映像檔都照鎖定紀錄的 digest 下載。
 - MQTT 用戶端只有測試用的探測（一個每秒 4 次的連線迴圈和一個常駐用戶端）。
-- 測試用的帳密都在 job 裡產生並遮蔽；沒有用到任何真實裝置的檔案、密鑰或映像檔。Nextcloud 短效的 WOPI
-  存取權杖也從收集的紀錄裡遮掉了。
+- 測試機器上 docker.io 的映像檔會先試公開的鏡像站 `mirror.gcr.io`
+  （`/etc/containers/registries.conf.d/50-ci-docker-mirror.conf`，避開 Docker Hub 的次數限制）；每次下載都指定
+  digest。參考機器沒有設定鏡像站，會直接連 docker.io。這一點跟第 1 步有關：Apporo 重裝一定會用 digest 執行
+  `podman pull` 下載它的 nginx 映像檔，就算映像檔已經在了也一樣。如果這次下載失敗，平行入口那部分會在改動任何東西
+  之前停下來，但那時共用層（主 Cockpit 附加元件）已經更新了。RESULT 會顯示 `parallel NOT REINSTALLED: parallel
+  install for apporo failed (its transaction put the entrance back)`：入口繼續用原本的檔案、照常回應，給的還是舊的
+  應用程式頁面；用新來源跑 `verify` 會回報共用 helper 有差異。執行 52120973508 就停在這個狀態（那次是因為別的原因
+  下載失敗；Apporo 探測沒有任何一次失敗）。
+- 測試機器把 NetworkManager（隨 cockpit-networkmanager 一起安裝）設成不管理任何網路裝置
+  （`/etc/NetworkManager/conf.d/99-ci-unmanaged.conf` 裡的 `unmanaged-devices=*`），免得它接管測試機器的網路。
+  這只是測試機器的設定。
+- 第二個 sudo 帳號只有在準備階段可以不用密碼使用 sudo（`/etc/sudoers.d/90-ci-admin`）；第 1 步之前會刪掉這個檔案
+  （`step1-pre` 的檢查），所以第 1 步裡它的 sudo 會問密碼，和參考機器一樣。
+- 測試用的帳密都是在 job 裡產生、用完即丟的值；沒有用到任何真實裝置的檔案、密鑰或映像檔。它們在 job 紀錄裡都會被
+  遮蔽（到 `faa83cc` 為止的執行有一個例外，見修正回合）；Nextcloud 短效的 WOPI 存取權杖也從收集的紀錄裡遮掉了。
 
 ## 全部執行
 
@@ -175,6 +231,7 @@ MQTT 用戶端則是斷線到重新連上的最長時間。探測項目：每 0.
 | [52122615373](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373) | `35be033` | **全部通過** |
 | [52127384081](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081) | `72179e3` | 第 1 步（有密碼提示）通過；第 2 步回退：EMQX 的發現 |
 | [52130839828](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828) | `faa83cc` | **全部通過**，包含密碼提示和 Office 編輯測試；重現 job 確認了 EMQX 的發現 |
+| [52137807532](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532) | `2de0203` | **全部通過**（修正回合：密鑰逐行遮蔽、第 2 步的 smoke 檢查改成只看完整測試的總結）；重現 job 再次確認了 EMQX 的發現 |
 
 每一次執行的附件（只有紀錄和 JSON，保留 7 天）裡有每一項檢查和它的輸出、探測紀錄、擁有者終端機的完整畫面文字和
 擁有者那段的紀錄檔；重現 job 的附件叫 `repro-emqx-password-log`。
@@ -184,3 +241,5 @@ MQTT 用戶端則是斷線到重新連上的最長時間。探測項目：每 0.
 - 真的瀏覽器裡的 Cockpit 終端機頁面（貼上和密碼提示是照上面說的方式，用虛擬終端機做的）。
 - 參考機器上的其他服務、真正的對外網址、通道、Pi 上游和真實的 MQTT 裝置。
 - `upgrade.sh` 自己的自動回退以外（EMQX 的發現裡看到了），任何一步的回退。
+- Woow_cockpit 發行版 2026.12.27.2（PR #57，在決定固定用 2026.12.27.1 之後才合併）：程序和這幾次執行都照決定用
+  2026.12.27.1（`f6f74cd5`）。要改用新版，需要新的 plan 檢查、新的預期雜湊值和新的一次執行；由負責人或擁有者決定。
