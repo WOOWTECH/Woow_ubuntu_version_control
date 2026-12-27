@@ -495,6 +495,9 @@ phase_apporo_before() {
     'ls /usr/local/share/cockpit/woowpiweb && test -f /usr/local/share/cockpit/woowpiweb/manifest.json'
   check apporo-before 'no Pi Web mode record (as on the reference machine)' bash -c \
     'test ! -e /etc/woowtech-cockpit/pi-web-mode.json && echo absent'
+  # The installer needs the owner's Quadlet directory (on the reference machine the other services created it; here
+  # the entrance comes before EMQX and Nextcloud).
+  mkdir -p "$QDIR"
   out=$(write_apporo_config "$WORK/apporo.json")
   info apporo-before 'entrance configuration (owner omitted)' "$out"
   sudo install -d -o root -g root -m 0755 /etc/cockpit/parallel-ingress-config
@@ -822,8 +825,8 @@ phase_check1() {
   check check1 '6 dpkg shows hi with the lock versions' holds_status_hi
   check check1 '7 scheduled-backup timer enabled and active' bash -c \
     'test "$(systemctl is-enabled woowtech-cockpit-backup-schedule.timer)/$(systemctl is-active woowtech-cockpit-backup-schedule.timer)" = enabled/active && echo enabled/active'
-  check check1 '8 the installer recorded the pinned source' bash -c \
-    "sudo python3 -I -c 'import json, sys; d = json.load(open(\"/var/lib/woowtech-cockpit/installed.json\")); print({k: d.get(k) for k in (\"source_version\", \"source_commit\", \"brand\") if k in d})' | tee /dev/stderr | grep -q '2026.12.27.1'"
+  check check1 '8 the installer record: source_version 2026.12.27.1, brand woowtech' sudo_json_ok \
+    /var/lib/woowtech-cockpit/installed.json "d.get('source_version') == '2026.12.27.1' and d.get('brand') == 'woowtech'"
   check check1 '9 restarted = the prediction: the backup timer (stopped and started) and the Apporo entrance only' \
     restarts_are "$WORK/snap-step1-before.json" "$WORK/snap-step1-after.json" \
     'woowtech-cockpit-backup-schedule.timer cockpit-apporo-pi-public.service cockpit-apporo-pi-local.service apporo-cockpit-pwa.service' \
@@ -841,7 +844,7 @@ phase_check1() {
   check check1 'Apporo: the entrance now serves the new apps page (app-settings.js of 2026.12.27.1)' entrance_page_is \
     "$APPORO_URL" /cockpit/@localhost/woowtechapps/app-settings.js "$(sha_of_commit_file "$apporo_src" "$COCKPIT_AFTER" apps-catalog/app-settings.js)"
   check check1 'Apporo: the Cockpit Origins line was left as it was (no Cockpit restart needed)' bash -c \
-    "grep -E '^Origins' /etc/cockpit/cockpit.conf | sed 's|https://[a-z0-9.-]*|https://<origin>|g'; cmp /etc/cockpit/cockpit.conf '$WORK/cockpit.conf.before-step1'"
+    "sudo grep -E '^Origins' /etc/cockpit/cockpit.conf | sed 's|https://[a-z0-9.-]*|https://<origin>|g'; sudo cmp /etc/cockpit/cockpit.conf '$WORK/cockpit.conf.before-step1'"
   info check1 'EMQX settings in Cockpit before the EMQX update (937ab4b1 has no settings contract)' \
     "$(helper_call settings-get "$HELPER" "$OWNER" emqx.service)"
   check check1 'MQTT retained message intact' retained_intact
