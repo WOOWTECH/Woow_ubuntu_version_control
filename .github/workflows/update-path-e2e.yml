@@ -3,7 +3,7 @@ name: Update path run (Cockpit, EMQX, Nextcloud)
 # rootless Podman + Quadlet under systemd --user with linger, the before state the release lock 2026.12.27-rc1
 # records (Cockpit add-ons 2026.12.12.2 with an Apporo parallel entrance, EMQX 937ab4b1 plus its hand-made unit
 # line, Nextcloud 19a76095), then the written procedure one step at a time: the owner sudo block pasted from a second
-# sudo account (Cockpit 2026.12.27.2, the Apporo entrance installed again, the 9 package holds), EMQX at main HEAD,
+# sudo account (the Cockpit release it pins, the Apporo entrance installed again, the 9 package holds), EMQX at main HEAD,
 # Nextcloud maint/image-v1 284266aa. Downtime probes run the whole time. Public sources only (repos at pinned
 # commits, images by digest, Node.js by checksum); generated throwaway credentials are masked; the artifact holds
 # logs and JSON results only. See distribution/ci/update-path/README.md.

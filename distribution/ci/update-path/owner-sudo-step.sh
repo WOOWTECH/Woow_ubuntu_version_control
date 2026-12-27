@@ -1,32 +1,34 @@
-# owner-sudo-step.sh: the one owner step of the reference machine's maintenance (rehearsed 2026-12-27; Cockpit
-# release 2026.12.27.2 since 2026-12-28), pasted as one block into the Cockpit terminal:
+# owner-sudo-step.sh: the one owner step of the reference machine's maintenance (rehearsed 2026-12-27), pasted as
+# one block into the Cockpit terminal:
 #   sudo bash -s <<'WOOW_OWNER_STEP'   <this file>   WOOW_OWNER_STEP
 # Cockpit refuses the main account, so that terminal runs as a second sudo account that cannot read the main
 # account's home. This step therefore reads nothing from any home directory: everything it runs is fetched by
 # root into a new root-owned 0700 temporary directory, which is removed at the end.
 #
-#   1. Cockpit add-ons 2026.12.27.2: clone WOOWTECH/Woow_cockpit, check out the full pinned commit, require that
-#      git rev-parse HEAD prints that commit (and that the tree and VERSION match), then install only when the
-#      installer's own plan is the rehearsed one: these 6 files, no directories, nothing removed, no packages,
-#      brand woowtech, and the scheduled-backup timer stopped and started again. Then verify.
+#   1. Cockpit add-ons, the release pinned below (PIN_VERSION): clone WOOWTECH/Woow_cockpit, check out the full
+#      pinned commit, require that git rev-parse HEAD prints that commit (and that the tree and VERSION match),
+#      then install only when the installer's own plan is the rehearsed one: these 6 files, no directories, nothing
+#      removed, no packages, brand woowtech, and the scheduled-backup timer stopped and started again. Then verify.
 #   2. Every parallel brand entrance already installed (the Apporo one) is installed again from the same checkout,
-#      with its own Pi Web mode and its own configuration file (Woow_cockpit docs/current-state.md: release
-#      2026.12.27.1 changed the shared helper and this machine still runs 2026.12.12.2; the 2026.12.27.2 notes skip
-#      the reinstall only where 2026.12.27.1 is already installed). This rewrites and restarts that entrance's
-#      frontend container unit and restarts its two Pi gateway units; nothing else restarts.
+#      with its own Pi Web mode and its own configuration file. This machine still runs Cockpit add-ons 2026.12.12.2
+#      and the shared service helper changed since then; Woow_cockpit docs/current-state.md asks a host with the
+#      Apporo entrance to run parallel-ingress install again whenever the helper changed. This rewrites and restarts
+#      that entrance's frontend container unit and restarts its two Pi gateway units; nothing else restarts.
 #   3. apt-mark hold for the 9 platform packages of the release lock, only when each installed version is the
 #      locked one.
 #   4. ufw status numbered (read only).
 #
 # All output also goes to /var/log/woow-owner-step/<time>.log (root:adm, 0640). Paste-safe on purpose: ASCII only,
-# no tab characters, and no history-expansion sequences.
+# no tab characters, and no history-expansion sequences. The three PIN_ lines are refreshed by refresh-cockpit-pin.py
+# of the update-path harness, and the whole update path runs again on a GitHub-hosted runner before a new block is
+# handed out.
 set -uo pipefail # no -e on purpose: every part checks its own result, so one skipped part never hides the next
 umask 077
 trap '' HUP # a closed browser tab must not cut the run in half
 
-PIN_COMMIT=f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e
-PIN_TREE=7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a
-PIN_VERSION=2026.12.27.2
+PIN_COMMIT=6c24bd78f4abce4fdd062e6e697bec2a6aac3e45
+PIN_TREE=902bcf94deb8a1aa1659a903dbed33319f508887
+PIN_VERSION=2026.12.28.1
 REPO_URL=https://github.com/WOOWTECH/Woow_cockpit.git
 EXPECTED_BRAND=woowtech
 HELPER_FILE=/usr/local/libexec/woowtech-cockpit-services

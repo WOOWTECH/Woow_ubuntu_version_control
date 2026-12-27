@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# distribution/ci/update-path/run.sh: the reference machine's next maintenance step (Cockpit add-ons 2026.12.27.2,
-# then EMQX, then Nextcloud, one at a time), really run on a throwaway GitHub-hosted runner. CI only: it changes
-# the machine it runs on (apt, sudo, systemd --user, podman) and must never run on a real device.
+# distribution/ci/update-path/run.sh: the reference machine's next maintenance step (the Cockpit add-ons release
+# pinned in owner-sudo-step.sh, then EMQX, then Nextcloud, one at a time), really run on a throwaway GitHub-hosted
+# runner. CI only: it changes the machine it runs on (apt, sudo, systemd --user, podman) and must never run on a real
+# device.
 #
 #   run.sh <phase>
 #
@@ -32,9 +33,12 @@ SETTLE=20
 # Pins: what the reference machine runs (release lock 2026.12.27-rc1 + provenance) and the procedure's targets.
 COCKPIT_BEFORE=457111554ef10b6ded26b2e901394637082fb87f   # release 2026.12.12.2
 COCKPIT_HOSTLOCAL=29befbc9117357f179affaa36475e9b4204d6f07 # apps page files copied in by hand (provenance)
-COCKPIT_AFTER=f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e    # release 2026.12.27.2 (pinned in owner-sudo-step.sh)
-COCKPIT_AFTER_TREE=7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a
-COCKPIT_AFTER_VERSION=2026.12.27.2
+COCKPIT_HOSTLOCAL_FILES='app-settings.js apps.css'         # those files (apps-catalog/), byte-identical to that commit
+# The release the owner block installs: the same three values as PIN_COMMIT, PIN_TREE and PIN_VERSION in
+# owner-sudo-step.sh. refresh-cockpit-pin.py rewrites both (and expected-cockpit-after.sha256) for a newer release.
+COCKPIT_AFTER=6c24bd78f4abce4fdd062e6e697bec2a6aac3e45
+COCKPIT_AFTER_TREE=902bcf94deb8a1aa1659a903dbed33319f508887
+COCKPIT_AFTER_VERSION=2026.12.28.1
 COCKPIT_AFTER_RE=${COCKPIT_AFTER_VERSION//./\\.} # the version as a regular expression (dots escaped)
 # The Apporo parallel entrance of the reference machine records this source commit: main's merge of release
 # 2026.12.12.2, the same tree as COCKPIT_BEFORE. Its configuration keys and ports are the reference machine's; the
@@ -147,6 +151,91 @@ no_fail_lines() { # smoke output: no FAIL line
   printf '%s FAIL line(s) in %s\n' "$n" "${1##*/}"
   grep -E '(^| )FAIL ' "$1" | head -n 10
   [[ $n == 0 ]]
+}
+expected_after_count() { grep -c . "$HERE/expected-cockpit-after.sha256" || true; }
+expected_after_all() { # expected_after_all OK|FAILED: sha256sum -c gives that result for every listed file
+  local want=$1 n got out
+  n=$(expected_after_count)
+  out=$(sha256sum -c "$HERE/expected-cockpit-after.sha256" 2>&1) || true # the count below decides
+  printf '%s\n' "$out"
+  got=$(grep -c ": $want\$" <<<"$out" || true)
+  printf '%s of %s listed files: %s\n' "${got:-0}" "${n:-0}" "$want"
+  [[ ${n:-0} -gt 0 && ${got:-0} == "${n:-0}" ]]
+}
+password_not_in_transcript() { # the typed password is not in the raw terminal transcript (both files must exist)
+  local rc=0
+  if [[ ! -s $PRIV/cockpit-login-password || ! -s $RES/owner-terminal.log ]]; then
+    echo 'the password file or the terminal transcript is missing or empty'
+    return 1
+  fi
+  grep -qF -f "$PRIV/cockpit-login-password" "$RES/owner-terminal.log" || rc=$?
+  case $rc in
+    0) echo 'found'; return 1 ;;
+    1) echo 'not found' ;;
+    *) echo "grep failed (exit $rc)"; return 1 ;;
+  esac
+}
+result_block_same() { # result_block_same <terminal transcript> <owner log>: the 9 RESULT lines are in both, identical
+  python3 -I - "$1" "$2" <<'PY'
+import sys
+MARK = '=== RESULT (paste this block back)'
+PREFIXES = ('cockpit  ', 'source   ', 'parallel ', 'replay   ', 'timer    ', 'holds    ', 'ufw      ', 'restart  ',
+            'log      ')
+def block(path):
+    try:
+        lines = open(path, encoding='utf-8', errors='replace').read().replace('\r', '').split('\n')
+    except OSError as error:
+        return None, f'{path.rsplit("/", 1)[-1]}: {error.strerror}'
+    marks = [i for i, line in enumerate(lines) if line.startswith(MARK)]
+    if not marks:
+        return None, f'{path.rsplit("/", 1)[-1]}: no RESULT marker'
+    got = lines[marks[-1] + 1:marks[-1] + 1 + len(PREFIXES)]
+    if len(got) != len(PREFIXES) or not all(line.startswith(p) for line, p in zip(got, PREFIXES)):
+        return None, f'{path.rsplit("/", 1)[-1]}: the {len(PREFIXES)} lines after the marker are not the RESULT lines'
+    return got, f'{path.rsplit("/", 1)[-1]}: {len(got)} RESULT lines'
+terminal, why_terminal = block(sys.argv[1])
+log, why_log = block(sys.argv[2])
+print(f'{why_terminal}; {why_log}')
+if terminal and log:
+    diff = [f'{a!r} != {b!r}' for a, b in zip(terminal, log) if a != b]
+    print('identical' if not diff else 'different: ' + '; '.join(diff))
+    print(terminal[0])
+sys.exit(0 if terminal and log and terminal == log else 1)
+PY
+}
+owner_tmp_gone() { # the owner block's root-owned temporary directory was removed
+  local out
+  if ! out=$(sudo find /tmp -maxdepth 1 -name 'woow-owner-step.*' 2>&1); then
+    printf 'find failed: %s\n' "$out"
+    return 1
+  fi
+  if [[ -n $out ]]; then
+    printf '%s left\n' "$(grep -c . <<<"$out")"
+    return 1
+  fi
+  echo '0 left'
+}
+hand_copy_kept() { # hand_copy_kept <line>: the hand-edited unit is kept in the installer state AND the upgrade snapshot
+  local d out bad=0
+  for d in "$HOME/.local/state/woow-quadlet/emqx" "$HOME/.local/share/woow-backups/emqx"; do
+    out=$(grep -rlxF -- "$1" "$d" 2>/dev/null) || true
+    if [[ -n $out ]]; then
+      printf '%s\n' "$out" | sed "s|^$HOME/||"
+    else
+      printf 'not found under %s\n' "${d#"$HOME"/}"
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+pins_agree() { # the harness pins are the owner block's (refresh-cockpit-pin.py rewrites both)
+  local c t v
+  c=$(sed -n 's/^PIN_COMMIT=//p' "$HERE/owner-sudo-step.sh")
+  t=$(sed -n 's/^PIN_TREE=//p' "$HERE/owner-sudo-step.sh")
+  v=$(sed -n 's/^PIN_VERSION=//p' "$HERE/owner-sudo-step.sh")
+  printf 'owner block %s %s %s; harness %s %s %s\n' "${c:0:12}" "${t:0:12}" "$v" "${COCKPIT_AFTER:0:12}" \
+    "${COCKPIT_AFTER_TREE:0:12}" "$COCKPIT_AFTER_VERSION"
+  [[ $c == "$COCKPIT_AFTER" && $t == "$COCKPIT_AFTER_TREE" && $v == "$COCKPIT_AFTER_VERSION" ]]
 }
 units_active() {
   local u bad=0
@@ -399,7 +488,8 @@ phase_cockpit_before() {
   tail -n 30 "$RES/cockpit-before-install.log"
   check cockpit-before 'manage.py install (2026.12.12.2) succeeded' test "$rc" = 0
   # The reference machine's two hand-copied apps page files (provenance: byte-identical to Woow_cockpit 29befbc9).
-  for f in app-settings.js apps.css; do
+  # shellcheck disable=SC2086 # COCKPIT_HOSTLOCAL_FILES is a fixed list of file names
+  for f in $COCKPIT_HOSTLOCAL_FILES; do
     git -C "$src" show "$COCKPIT_HOSTLOCAL:apps-catalog/$f" >"$WORK/hostlocal-$f"
     sudo install -o root -g root -m 0644 "$WORK/hostlocal-$f" "/usr/local/share/cockpit/woowtechapps/$f"
   done
@@ -409,8 +499,8 @@ phase_cockpit_before() {
     "d['status'] == 'drift' and sorted(d['drift']) == ['usr/local/share/cockpit/woowtechapps/app-settings.js', 'usr/local/share/cockpit/woowtechapps/apps.css']"
   check cockpit-before 'backup engine VERSION is 2026.12.12.2' same_value 2026.12.12.2 "$(cat /usr/local/lib/woowtech-cockpit-backup/VERSION)"
   check cockpit-before 'helper binds replays for engines 2.0.3-2.0.5 only' file_has_line "$HELPER" "BOUND_REPLAY_ENGINES = ('2.0.3', '2.0.4', '2.0.5')"
-  check cockpit-before 'the 5 files of evidence/cockpit-expected-after.sha256 all differ before (as on the reference)' \
-    bash -c "! sha256sum -c '$HERE/expected-cockpit-after.sha256' 2>&1 | tee /dev/stderr | grep -q ': OK\$'"
+  check cockpit-before "the $(expected_after_count) files of expected-cockpit-after.sha256 all differ before (as on the reference)" \
+    expected_after_all FAILED
   check cockpit-before 'scheduled-backup timer enabled and active' bash -c \
     'test "$(systemctl is-enabled woowtech-cockpit-backup-schedule.timer)/$(systemctl is-active woowtech-cockpit-backup-schedule.timer)" = enabled/active && echo enabled/active'
   check cockpit-before 'no package on hold yet' bash -c 'test -z "$(apt-mark showhold)" && echo none'
@@ -829,6 +919,9 @@ phase_step1() {
   check step1-pre 'the owner block is the reviewed one (sha256 of owner-sudo-step.sh)' bash -c \
     "cd '$HERE' && echo '$sum  owner-sudo-step.sh' | sha256sum -c -"
   check step1-pre 'the owner block is paste-safe' paste_safe "$script"
+  check step1-pre "the harness expects the owner block's pin ($COCKPIT_AFTER_VERSION, PIN_COMMIT, PIN_TREE)" pins_agree
+  info step1-pre 'refresh-cockpit-pin.py --check at run time (is the pinned release the newest one?)' \
+    "$(python3 "$HERE/refresh-cockpit-pin.py" --check 2>&1 || true)"
   check step1-pre "$ADMIN still cannot read the owner's home" bash -c \
     "if sudo -u '$ADMIN' -H test -r '$HOME'; then echo readable; exit 1; fi; echo 'not readable'"
   # From here on the second account's sudo asks for its password (sudo group, as on the reference machine); the
@@ -887,10 +980,8 @@ phase_check1() {
     "test -s '$log' && cat '$WORK/owner-log.path' && grep -qx '640 root adm' '$WORK/owner-log.stat' && cat '$WORK/owner-log.stat'"
   check check1 "sudo asked for $ADMIN's password once and the terminal typed it" bash -c \
     "grep -F 'sudo asked for the password; typed it once' '$RES/owner-terminal-driver.txt' && grep -F 'sudo password prompts: 1' '$RES/owner-terminal-driver.txt'"
-  check check1 'the typed password is not in the terminal transcript (sudo does not echo it)' bash -c \
-    "if grep -qF -f '$PRIV/cockpit-login-password' '$RES/owner-terminal.log'; then echo 'found'; exit 1; fi; echo 'not found'"
-  check check1 'the terminal shows the same RESULT block' bash -c \
-    "grep -F 'cockpit  installed $COCKPIT_AFTER_VERSION' '$RES/owner-terminal.txt' | tail -n 1"
+  check check1 'the typed password is not in the terminal transcript (sudo does not echo it)' password_not_in_transcript
+  check check1 'the terminal shows the same RESULT block' result_block_same "$RES/owner-terminal.txt" "$log"
   check check1 "RESULT cockpit: installed $COCKPIT_AFTER_VERSION, verified, no drift" owner_result "$log" 'cockpit  ' \
     "cockpit  installed $COCKPIT_AFTER_RE; backup_id=\\S+; verify=verified; drift=\\[\\]"
   check check1 'RESULT source: pinned commit, tree and VERSION' owner_result "$log" 'source   ' \
@@ -904,10 +995,8 @@ phase_check1() {
   check check1 'the plan check passed with the rehearsed plan (6 files, no directories, brand, timer steps)' \
     log_has "$log" 'plan check: OK'
   check check1 'the parallel plan check passed (same source, same configuration)' log_has "$log" 'parallel plan check (apporo): OK'
-  check check1 'the temporary source directory is gone' bash -c \
-    'left=$(sudo find /tmp -maxdepth 1 -name "woow-owner-step.*" | wc -l); echo "$left left"; test "$left" = 0'
-  check check1 '2 the 5 files of cockpit-expected-after.sha256 match' bash -c \
-    "sha256sum -c '$HERE/expected-cockpit-after.sha256' | tee /dev/stderr | test \$(grep -c ': OK\$') = 5"
+  check check1 'the temporary source directory is gone' owner_tmp_gone
+  check check1 "2 the $(expected_after_count) files of expected-cockpit-after.sha256 match" expected_after_all OK
   check check1 "3 VERSION is $COCKPIT_AFTER_VERSION" same_value "$COCKPIT_AFTER_VERSION" "$(cat /usr/local/lib/woowtech-cockpit-backup/VERSION)"
   check check1 "4 BOUND_REPLAY_ENGINES lists '2.0.8'" bash -c "grep -n '^BOUND_REPLAY_ENGINES' '$HELPER' | tee /dev/stderr | grep -q \"'2.0.8'\""
   backup_id=$(sed -n 's/^cockpit  .*backup_id=\([^;]*\);.*/\1/p' "$log" | tail -n 1)
@@ -931,11 +1020,11 @@ phase_check1() {
     "python3 -I -c 'import json, sys, hashlib; d = json.load(open(sys.argv[1])); h = hashlib.sha256(open(sys.argv[2], \"rb\").read()).hexdigest(); print(h[:12], d[\"backend_hashes\"][sys.argv[2][1:]][:12]); sys.exit(0 if h == d[\"backend_hashes\"][sys.argv[2][1:]] else 1)' /etc/cockpit/parallel-ingress/apporo/current/receipt.json '$HELPER'"
   check check1 'Apporo: Pi gateway units and the frontend unit active' apporo_units_active
   check check1 'Apporo: verify from a checkout of the same source' bash -c \
-    "cd '$apporo_src' && git -c advice.detachedHead=false checkout --quiet --detach '$COCKPIT_AFTER' && sudo env PYTHONDONTWRITEBYTECODE=1 python3 -B parallel-ingress/manage.py verify --instance apporo 2>'$RES/apporo-after-verify.err' | tee '$RES/apporo-after-verify.json' | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d[\"status\"], d[\"source_commit\"][:12], d[\"brand\"]); sys.exit(0 if d[\"status\"] == \"verified\" and d[\"source_commit\"] == sys.argv[1] else 1)' '$COCKPIT_AFTER' || { tail -n 20 '$RES/apporo-after-verify.err'; exit 1; }"
+    "set -o pipefail; cd '$apporo_src' && git -c advice.detachedHead=false checkout --quiet --detach '$COCKPIT_AFTER' && sudo env PYTHONDONTWRITEBYTECODE=1 python3 -B parallel-ingress/manage.py verify --instance apporo 2>'$RES/apporo-after-verify.err' | tee '$RES/apporo-after-verify.json' | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d[\"status\"], d[\"source_commit\"][:12], d[\"brand\"]); sys.exit(0 if d[\"status\"] == \"verified\" and d[\"source_commit\"] == sys.argv[1] else 1)' '$COCKPIT_AFTER' || { tail -n 20 '$RES/apporo-after-verify.err'; exit 1; }"
   check check1 "Apporo: the entrance now serves the new apps page (app-settings.js of $COCKPIT_AFTER_VERSION)" entrance_page_is \
     "$APPORO_URL" /cockpit/@localhost/woowtechapps/app-settings.js "$(sha_of_commit_file "$apporo_src" "$COCKPIT_AFTER" apps-catalog/app-settings.js)"
-  # omnigent-settings.js is the one installed file that changed from 2026.12.27.1 to 2026.12.27.2: both entrances
-  # must serve the new release's copy (the main Cockpit from the common layer, the Apporo one from its own release).
+  # Both entrances must serve the pinned release's omnigent-settings.js (the Omnigent settings page, changed in the
+  # recent releases): the main Cockpit from the common layer, the Apporo one from its own release copy.
   check check1 "the main Cockpit serves omnigent-settings.js of $COCKPIT_AFTER_VERSION ($ADMIN logged in)" entrance_page_is \
     https://127.0.0.1:9090 /cockpit/@localhost/woowtechapps/omnigent-settings.js \
     "$(sha_of_commit_file "$apporo_src" "$COCKPIT_AFTER" apps-catalog/omnigent-settings.js)"
@@ -1005,8 +1094,7 @@ phase_check2() {
   check check2 'the packaged cleanup line replaces it' file_has_line "$unit" "$hand woow-emqx-ngrok"
   check check2 'HealthCmd is the curl on 127.0.0.1:18093/status' file_has_line "$unit" \
     'HealthCmd=curl -fsS --max-time 8 -o /dev/null http://127.0.0.1:18093/status'
-  check check2 'the hand-edited copy is kept (installer state and the upgrade unit snapshot)' bash -c \
-    "grep -rlxF '$hand' '$HOME/.local/state/woow-quadlet/emqx' '$HOME/.local/share/woow-backups/emqx' | sed 's|^$HOME/||' | tee /dev/stderr | grep -q ."
+  check check2 'the hand-edited copy is kept (installer state and the upgrade unit snapshot)' hand_copy_kept "$hand"
   (cd "$dir" && scripts/install.sh --dry-run) >"$RES/emqx-dryrun-after.log" 2>&1 || true # judged by the gate
   check check2 'a second dry run of the same checkout has nothing left to change' \
     python3 "$HERE/dryrun_gate.py" emqx-after-upgrade "$RES/emqx-dryrun-after.log"
