@@ -22,7 +22,7 @@
     ],
     "open": [
       "default Cockpit brand: woowtech or apporo (both stay supported; the build takes --brand)",
-      "whether the reference machine gets Cockpit 2026.12.27.1, EMQX a28604d21cd9 and Nextcloud 284266aa33c1 before the build",
+      "whether the reference machine gets the current Cockpit release (the Woow_cockpit release current at the owner's approval, tested by the update-path workflow update-path-e2e.yml; 2026.12.27.1 or later, which settings engine 2.0.8 needs), EMQX a28604d21cd9 and Nextcloud 284266aa33c1 before the build",
       "RustDesk display on delivered devices: the build wires none, so RustDesk serves the device's own desktop session; the reference machine runs it on a shared headless Xvfb display, which a device would need as a unit or drop-in (follow-up)"
     ]
   },
@@ -74,7 +74,7 @@
           "what": "apps page: app-settings.js and apps.css",
           "commit": "29befbc9117357f179affaa36475e9b4204d6f07",
           "detail": "Copied in on 2026-12-18 from main after PR #46 (Bot concurrency setting); byte-identical to that commit. Not part of a Cockpit release; the services helper on the reference machine still matches the pinned commit and not this one.",
-          "status": "dropped for the first image: with the locked woowtechbot 74aea20ac030 (no settings contract) the files change nothing; fixed upstream in Cockpit release 2026.12.27.1 (f6f74cd53efb), so they return when the lock moves to it"
+          "status": "dropped for the first image: with the locked woowtechbot 74aea20ac030 (no settings contract) the files change nothing; fixed upstream in Cockpit release 2026.12.27.1 (f6f74cd53efb), so they return when the lock moves to that release or a later one"
         }
       ],
       "older_components": [
@@ -386,8 +386,8 @@
   },
   "vendor_packages": {
     "decided": "2026-12-27: the first image follows the reference machine, which runs Node.js 20 from the NodeSource apt repository; Ubuntu 24.04 ships nodejs 18 and the pinned Cockpit deploy.py needs Node.js 20 or later for a cloudflare Pi entrance",
-    "note": "Recorded here and not in lock.json platform_packages (generator output, unchanged): the release platform step installs platform packages from the Ubuntu archive with apt-get, and this one comes from a vendor. The build-plan step vendor-nodejs installs it before release-platform, which then leaves Ubuntu's nodejs and npm out (woow-release.py platform_apt_packages); woow-release.py verify requires it on an image build (the build marker of the build machine, or the image record /etc/woow-image/image.json that a device made from the image keeps) and fails when it is missing or another version; after a direct apply it only reports it (such a device keeps Ubuntu's nodejs 18, and cockpit refuses a cloudflare Pi entrance there before any change). The image gets the package only: no NodeSource apt source or key is installed on devices (Node.js 20 is past its end of life, so that repository brings no updates).",
-    "update_path": "For the update path (no effect on 2026.12.27-rc1, whose image installs this pin): a device made from the image stays an image build for good (seal keeps /etc/woow-image/image.json), so woow-release.py verify keeps requiring the vendor_packages pin of whatever release it checks. apply, which ends with verify, installs no vendor package (only the golden-image build step vendor-nodejs does). A later release that changes vendor_packages.nodejs (the second image should move past Node.js 20) would therefore fail verify on such devices until the new package reaches them: that release needs a vendor step in apply or in its update path before it changes the pin.",
+    "note": "Recorded here and not in lock.json platform_packages (generator output, unchanged): the release platform step installs platform packages from the Ubuntu archive with apt-get, and this one comes from a vendor. The build-plan step vendor-nodejs installs it before release-platform, which then leaves Ubuntu's nodejs and npm out (woow-release.py platform_apt_packages); woow-release.py verify requires it on an image build (the build marker of the build machine, or the image record /etc/woow-image/image.json that a device made from the image keeps) and fails when it is missing or another version; after a direct apply it only reports it (such a device keeps Ubuntu's nodejs 18, and cockpit refuses a cloudflare Pi entrance there before any change). apply's first step, vendor, installs it the way vendor-nodejs does on an image build and where the vendor's package is installed at an older version (update_path). The image gets the package only: no NodeSource apt source or key is installed on devices (Node.js 20 is past its end of life, so that repository brings no updates).",
+    "update_path": "For the update path (no effect on 2026.12.27-rc1, whose image installs this pin): a device made from the image stays an image build for good (seal keeps /etc/woow-image/image.json), so woow-release.py verify keeps requiring the vendor_packages pin of whatever release it checks. A later release that changes vendor_packages.nodejs (the second image should move past Node.js 20) reaches such devices through apply's first step, vendor (woow-release.py vendor_install; also runnable alone as woow-release.py vendor): on an image build, and where the vendor's own package (the same letters in the Debian revision: nodesource) is installed at an older version, it runs the commands of the build step vendor-nodejs: fetch-verified.py keeps the pinned .deb only when its size and sha256 are the ones recorded here from the vendor's signed index, apt-get install installs that file, and the staged file is removed. Every pin is checked and every file downloaded before the first install: a malformed pin, a failed download, a size or sha256 that differs, or a newer version on an image build (apply never downgrades) stops apply with 'Nothing was changed'. After a direct apply (Ubuntu's nodejs, or none) it only reports, as verify does. A pin with its own apt_repository is installed by the build only. Tested on a GitHub runner: build-lock-vendor-pins.yml job apply-vendor-update installs an earlier NodeSource 20.x build from the same signed index, writes /etc/woow-image/image.json as build.py does, then runs woow-release.py vendor and the platform step's apt commands.",
     "packages": {
       "nodejs": {
         "version": "20.20.2-1nodesource1",
@@ -608,11 +608,13 @@
       "swap_to": "a28604d21cd9633e581b8f13f26dd46ec9816205",
       "requires": {
         "repo": "Woow_cockpit",
-        "release": "2026.12.27.1",
+        "release": "the Woow_cockpit release current when the owner approves the swap, after the update-path workflow (update-path-e2e.yml) has tested it",
+        "minimum_release": "2026.12.27.1",
         "commit": "f6f74cd53efb1f6603b0c501944d1bd17eb8c0df",
-        "why": "settings engine 2.0.8 needs Cockpit 2026.12.27.1 installed first"
+        "commit_of": "minimum_release",
+        "why": "settings engine 2.0.8 needs Cockpit 2026.12.27.1 or later installed first"
       },
-      "status": "planned. EMQX stays pinned to 937ab4b15fb7, what the reference machine runs, until the reference machine is updated: first Cockpit 2026.12.27.1, then EMQX a28604d21cd9. PR #18 also packages the hand-added cleanup line. Whether the reference machine is updated before the build is open (owner)."
+      "status": "planned. EMQX stays pinned to 937ab4b15fb7, what the reference machine runs, until the reference machine is updated: first Cockpit (the release current at the owner's approval, tested by the update-path workflow; 2026.12.27.1 or later), then EMQX a28604d21cd9. PR #18 also packages the hand-added cleanup line. Whether the reference machine is updated before the build is open (owner)."
     }
   ],
   "merged_during_collection": [
@@ -646,7 +648,7 @@
       "placement": "right after the [Service] line, where a0f1eac puts it; its seven comment lines are not copied and nothing else in the unit changes",
       "how": "woow-release.py patch_first_boot (backport_emqx_cleanup) adds the line to the source template before the EMQX installer renders the unit. A template that already has the line is left unchanged, so the backport does nothing once the lock moves to a28604d21cd9 or later.",
       "why": "A stop that never finished (for example at shutdown) leaves the broker's namespace joiners behind and every later start of the broker exits 125. The reference machine carries a hand-made variant of this line, which the build never copies.",
-      "until": "the reference machine is updated (Cockpit 2026.12.27.1 first, then EMQX) and the lock is collected again",
+      "until": "the reference machine is updated (Cockpit first, the release current at the owner's approval and 2026.12.27.1 or later, then EMQX) and the lock is collected again",
       "decided": "2026-12-27"
     }
   ]

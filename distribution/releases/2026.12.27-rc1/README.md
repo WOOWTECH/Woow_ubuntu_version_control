@@ -58,9 +58,11 @@ Still open (owner):
 
 - The default Cockpit brand: woowtech or apporo. Both stay supported; the
   build takes `--brand`.
-- Whether the reference machine gets Cockpit 2026.12.27.1, EMQX
+- Whether the reference machine gets the current Cockpit release, EMQX
   `a28604d21cd9` and Nextcloud `284266aa33c1` before the build (see
-  [Pending swaps](#pending-swaps)).
+  [Pending swaps](#pending-swaps): the Cockpit release is the one current at
+  the owner's approval, tested by the update-path workflow; 2026.12.27.1 or
+  later).
 - Whether delivered devices run RustDesk on a headless display like the
   reference machine (see [Remote access](#remote-access-rustdesk-and-tailscale)).
 
@@ -138,8 +140,12 @@ reference machine is updated. Planned swaps:
   (see [Backports](#backports)). Planned swap: `a28604d21cd9`, the PR #18 merge
   on main. PR #18 packages that cleanup line; the commit also contains PR #19
   (settings engine 2.0.8), which needs Cockpit 2026.12.27.1 (`f6f74cd53efb`)
-  installed first. Order: Cockpit 2026.12.27.1, then EMQX. EMQX main is now
-  `25a2352d24a7` (PR #20, settings only).
+  or later installed first. Order: Cockpit, then EMQX. No Cockpit version is
+  fixed here: the swap takes the Woow_cockpit release that is current when the
+  owner approves it, once the update-path workflow (`update-path-e2e.yml`,
+  draft PR #14) has tested that release; any release from 2026.12.27.1 on
+  meets the engine's need. EMQX main is now `25a2352d24a7` (PR #20, settings
+  only).
 - **Nextcloud stays on `19a76095e00f`**: that commit is on `maint/image-v1`
   (the commit just before the PR #13 merge), so it stays reachable. It is also
   the head of open draft PR #7, which targets main. Main is 13 commits past
@@ -243,13 +249,22 @@ cannot be installed; `cockpit` refuses that entrance before changing
 anything.
 
 For the update path: a device made from the image stays an image build for
-good (seal keeps `/etc/woow-image/image.json`), and `apply`, which ends with
-`verify`, installs no vendor package (only the build step `vendor-nodejs`
-does). A later release that changes this pin would therefore fail `verify` on
-such devices until the new package reaches them, so that release needs a
-vendor step in `apply` or in its update path first (`provenance.json`
-`vendor_packages.update_path`). This release is not affected: its image
-installs this pin.
+good (seal keeps `/etc/woow-image/image.json`), so `verify` keeps requiring
+the vendor pin of whatever release it checks. `apply` therefore starts with a
+`vendor` step (also runnable alone: `woow-release.py vendor`). On an image
+build, and on a machine that has the vendor's own package at an older
+version, it installs the release's pin the way the build step `vendor-nodejs`
+does: `fetch-verified.py` keeps the pinned `.deb` only when its size and
+SHA-256 are the ones `provenance.json` records from the vendor's signed index,
+then `apt-get install` installs that file. Every pin is checked and every file
+downloaded before the first install; a failed download, a size or SHA-256 that
+differs, or a newer version on an image build (`apply` never downgrades) stops
+`apply` with "Nothing was changed". After a direct `apply` (Ubuntu's nodejs,
+or none) the step only reports, as `verify` does. The job
+`apply-vendor-update` of `build-lock-vendor-pins.yml` runs it on a GitHub
+runner set up like a device made from the image, over an earlier NodeSource
+20.x build (`provenance.json` `vendor_packages.update_path`). This release's
+image installs this pin itself.
 
 The image gets the package only: no NodeSource apt source or key is installed
 on devices. Node.js 20 reached its end of life on 2026-04-30 and 20.20.2 is its

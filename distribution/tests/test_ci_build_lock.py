@@ -26,6 +26,7 @@ def load(name, path):
 index = load('check_vendor_index', HELPERS / 'check-vendor-index.py')
 mutations = load('mutation_check', HELPERS / 'mutation-check.py')
 platform_apt = load('run_platform_apt', HELPERS / 'run-platform-apt.py')
+apply_vendor = load('run_apply_vendor', HELPERS / 'run-apply-vendor.py')
 lib = load('imagelib_for_ci', DIST / 'image/imagelib.py')
 DEB = b'not really a package'
 PIN = {'package': 'nodejs', 'version': '20.20.2-1nodesource1', 'architecture': 'amd64',
@@ -219,6 +220,124 @@ class PlatformOnTheReleaseNode(unittest.TestCase):
         self.assertIn('the release Node.js is not installed', err.getvalue())
 
 
+class ApplyVendorUpdate(unittest.TestCase):
+    """run-apply-vendor.py: apply's vendor step on a runner made to look like a device made from the image."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pin = apply_vendor.release.VENDOR_NODEJS
+
+    def nodejs(self, version, architecture='amd64', **changes):
+        base = {'Package': 'nodejs', 'Version': version, 'Architecture': architecture,
+                'Filename': f'pool/main/n/nodejs/nodejs_{version}_{architecture}.deb', 'Size': '123', 'SHA256': 'a' * 64}
+        base.update(changes)
+        return base
+
+    def test_the_earlier_build_is_the_newest_older_one_of_the_same_major_version(self):
+        entries = [self.nodejs('20.20.2-1nodesource1'), self.nodejs('20.9.0-1nodesource1'),
+                   self.nodejs('20.20.1-1nodesource1', 'arm64'), self.nodejs('20.19.5-1nodesource1'),
+                   self.nodejs('18.20.8-1nodesource1'), self.nodejs('22.21.0-1nodesource1'),
+                   self.nodejs('20.20.1-1nodesource1', Package='nodejs-doc')]
+        chosen = apply_vendor.earlier_entry(packages_text(entries), self.pin)
+        self.assertEqual(chosen['Version'], '20.19.5-1nodesource1')  # 20.19.5 > 20.9.0: numbers, not text
+        pin = apply_vendor.earlier_pin(chosen, self.pin)
+        self.assertEqual(pin['url'], self.pin['apt_index']['repository'] + '/pool/main/n/nodejs/nodejs_20.19.5-1nodesource1_amd64.deb')
+        self.assertEqual((pin['size'], pin['sha256'], pin['version']), (123, 'a' * 64, '20.19.5-1nodesource1'))
+        self.assertIsNone(apply_vendor.release.vendor_pin_problem('nodejs', pin))  # what apply's vendor step accepts
+        with self.assertRaises(ValueError):
+            apply_vendor.earlier_entry(packages_text([self.nodejs('20.20.2-1nodesource1'), self.nodejs('18.20.8-1nodesource1')]), self.pin)
+        for filename in ('pool/../../x.deb', 'dists/x.deb', 'pool/main/n/nodejs/x.tar', '/pool/x.deb'):
+            with self.subTest(filename=filename), self.assertRaises(ValueError):
+                apply_vendor.earlier_pin(self.nodejs('20.19.5-1nodesource1', Filename=filename), self.pin)
+        self.assertIsNone(apply_vendor.upstream('18.19.1+dfsg-6ubuntu5'))
+
+    def test_the_index_must_be_the_one_the_signed_release_lists(self):
+        packages = Path(self.tmp.name) / 'Packages'
+        packages.write_bytes(b'Package: nodejs\n')
+        path = self.pin['apt_index']['packages_index']['path']
+        listed = 'SHA256:\n %s %d %s\n' % (hashlib.sha256(b'Package: nodejs\n').hexdigest(), 16, path)
+        self.assertIsNone(apply_vendor.listed_problem(listed, packages, self.pin))
+        for release in (listed.replace(path, 'main/binary-arm64/Packages'), listed.replace(' 16 ', ' 17 '), 'SHA256:\n'):
+            with self.subTest(release=release):
+                self.assertIsNotNone(apply_vendor.listed_problem(release, packages, self.pin))
+
+    def test_the_image_record_is_written_by_build_py_s_own_commands(self):
+        real_run = apply_vendor.subprocess.run
+
+        def only_git(args, **kwargs):  # build.py reads the checkout's commit; nothing else may run
+            self.assertEqual(args[:3], ['git', '-C', str(REPO)])
+            return real_run(args, **kwargs)
+        with mock.patch.dict(apply_vendor.os.environ, {'USER': 'service'}), \
+                mock.patch.object(apply_vendor.subprocess, 'run', side_effect=only_git):
+            commands = apply_vendor.image_record_commands(home=self.tmp.name)
+        self.assertEqual([args for args, _ in commands], [['sudo', 'mkdir', '-p', '-m', '0755', '/etc/woow-image'],
+                                                          ['sudo', 'tee', '/etc/woow-image/image.json'],
+                                                          ['sudo', 'chmod', '0644', '/etc/woow-image/image.json']])
+        record = json.loads(commands[1][1])
+        self.assertEqual(record['release'], apply_vendor.release.RELEASE)
+        self.assertEqual(record['service_user'], 'service')
+        self.assertEqual(record['native_clis'], {name: pin['version'] for name, pin in apply_vendor.release.NATIVE_CLIS.items()})
+        self.assertEqual(str(apply_vendor.release.IMAGE_BUILD_FILES[1]), apply_vendor.IMAGE_RECORD)
+
+    def test_refuse_needs_nothing_changed_and_no_file_left(self):
+        def refuse(*args, **kwargs):
+            raise SystemExit('nodejs 20.20.2-1nodesource1: ... Nothing was changed.')
+        home = Path(self.tmp.name)
+        cases = [(refuse, False, 0), (lambda *a, **k: None, False, 1),  # it did not stop
+                 (mock.Mock(side_effect=SystemExit('nodejs: something else')), False, 1), (refuse, True, 1)]
+        for behaviour, leave_file, expected in cases:
+            with self.subTest(behaviour=behaviour, leave_file=leave_file), \
+                    mock.patch.object(apply_vendor.Path, 'home', return_value=home), \
+                    mock.patch.object(apply_vendor.release, 'vendor_install', side_effect=behaviour) as step, \
+                    mock.patch.object(apply_vendor.release, 'installed_version', return_value='20.19.5-1nodesource1'), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                stage = home / apply_vendor.release.VENDOR_DOWNLOADS
+                stage.mkdir(parents=True, exist_ok=True)
+                if leave_file:
+                    (stage / 'nodejs.deb.partial').write_bytes(b'x')
+                self.assertEqual(apply_vendor.cmd_refuse(None), expected)
+                pins = [c.args[0]['nodejs'] for c in step.call_args_list]
+                self.assertEqual(len(pins), 2)
+                self.assertNotEqual(pins[0]['sha256'], self.pin['sha256'])
+                self.assertNotEqual(pins[1]['url'], self.pin['url'])
+                for leftover in stage.iterdir():
+                    leftover.unlink()
+
+    def test_check_needs_the_pin_no_npm_the_node_and_a_passing_required_vendor_check(self):
+        good = {'nodejs': self.pin['version'], 'npm': None}
+        status = {'nodejs': {'version': self.pin['version'], 'release': self.pin['version'], 'matches': True, 'required': True}}
+        again = 'Preflight passed\nnodejs %s (provenance.json vendor_packages) is the installed one.\n' % self.pin['version']
+        cases = [({}, status, again, 0), ({'nodejs': '20.19.5-1nodesource1'}, status, again, 1),
+                 ({'npm': '9.2.0~ds1-2'}, status, again, 1),
+                 ({}, {'nodejs': dict(status['nodejs'], required=False)}, again, 1),
+                 ({}, {'nodejs': dict(status['nodejs'], matches=False)}, again, 1), ({}, {}, again, 1),
+                 ({}, status, again + 'nodejs: installing the release package\n', 1)]
+        for changes, vendor, second, expected in cases:
+            installed = dict(good, **changes)
+
+            def command(args, **kwargs):
+                if args[0] == '/usr/bin/node':
+                    return apply_vendor.subprocess.CompletedProcess(args, 0, self.pin['node_version'] + '\n', '')
+                self.assertEqual(args[1:], ['-I', str(apply_vendor.INSTALLER), 'vendor'])
+                return apply_vendor.subprocess.CompletedProcess(args, 0, second, '')
+            with self.subTest(changes=changes, vendor=vendor, second=second), \
+                    mock.patch.object(apply_vendor.release, 'installed_version', side_effect=installed.get), \
+                    mock.patch.object(apply_vendor.release, 'image_build_file', return_value=Path(apply_vendor.IMAGE_RECORD)), \
+                    mock.patch.object(apply_vendor.release, 'vendor_status', return_value=vendor), \
+                    mock.patch.object(apply_vendor.subprocess, 'run', side_effect=command), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(apply_vendor.cmd_check(None), expected)
+
+    def test_it_runs_only_inside_github_actions(self):
+        with mock.patch.dict(apply_vendor.os.environ, {'GITHUB_ACTIONS': ''}), \
+                mock.patch.object(apply_vendor.subprocess, 'run', side_effect=AssertionError('nothing runs')), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for action in ('earlier', 'image-device', 'refuse', 'check'):
+                self.assertEqual(apply_vendor.main([action, '--i-am-a-throwaway-ci-runner', '--release-text', 'R',
+                                                    '--packages', 'P']), 2)
+
+
 class Mutations(unittest.TestCase):
     def test_every_mutation_names_a_file_and_tests_that_exist(self):
         for finding, what, path, old, new, tests in mutations.MUTATIONS:
@@ -282,10 +401,18 @@ class Workflows(unittest.TestCase):
         self.assertLess(body.index('run-vendor-step.py vendor-nodejs'), body.index('run-platform-apt.py'))
         self.assertNotIn('apt-get install -s -y $packages', body)  # no simulation stands in for the real run
 
+    def test_the_apply_job_updates_an_image_device_from_an_earlier_build(self):
+        body = dict(self.jobs(self.text('build-lock-vendor-pins.yml')))['apply-vendor-update']
+        order = ['check-vendor-index.py', 'run-apply-vendor.py earlier', 'run-apply-vendor.py image-device',
+                 'run-apply-vendor.py refuse', 'woow-release.py vendor', 'run-platform-apt.py --i-am-a-throwaway-ci-runner --vendor-nodejs',
+                 'run-apply-vendor.py check']
+        self.assertEqual([body.index(step) for step in order], sorted(body.index(step) for step in order))
+        self.assertIn('test "$signer" = "$fingerprint"', body)
+
     def test_gpgv_messages_stay_out_of_the_log(self):
         # gpgv names the signing key's user ID; only the VALIDSIG fingerprint is printed
         lines = [line for line in self.text('build-lock-vendor-pins.yml').splitlines() if line.strip().startswith('gpgv ')]
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 3)  # nodejs-20, apply-vendor-update, platform-packages
         for line in lines:
             self.assertIn('2> "$dir/gpgv.log"', line)
 

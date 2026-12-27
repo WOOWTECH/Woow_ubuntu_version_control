@@ -4,6 +4,11 @@ name: Build lock vendor pins
 #   build.py's own vendor-nodejs step installs it, the apt commands of woow-release.py's platform
 #   step run on top of it as on an image build (no Ubuntu nodejs or npm, every lock pin in one run,
 #   held) and it stays, and the pinned Cockpit gateway starts on it;
+# - apply-vendor-update: a device made from the image gets a later release's Node.js pin through apply:
+#   an earlier NodeSource 20.x build from the same signed index first, /etc/woow-image/image.json as
+#   build.py writes it, then woow-release.py's vendor step (refusing a changed SHA-256 or a missing file
+#   with nothing changed, then for real) and the platform step's apt commands; nodejs ends at the pin,
+#   Ubuntu npm stays absent and verify's vendor check passes;
 # - cli-lockfiles: the committed Claude Code and Codex npm lockfiles are regenerated from their
 #   package.json with the native installer's Node.js and must be byte-identical; npm ci from them
 #   installs the release versions and refuses a changed integrity;
@@ -114,6 +119,54 @@ jobs:
           kill "$gateway"
           grep -q 'Pi Web gateway listening' "$RUNNER_TEMP/gateway.log"
           test "$code" != 000
+
+  apply-vendor-update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PROVENANCE: distribution/releases/2026.12.27-rc1/provenance.json
+    steps:
+      - uses: actions/checkout@v4
+      - name: Signing key fingerprint, InRelease signature and the Packages entry against provenance.json
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/nodesource"
+          mkdir -p "$dir/gnupg"
+          chmod 700 "$dir/gnupg"
+          pin() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))["vendor_packages"]["packages"]["nodejs"]
+          for key in sys.argv[2].split("."): d = d[key]
+          print(d)' "$PROVENANCE" "$1"; }
+          repository="$(pin apt_index.repository)"
+          fingerprint="$(pin apt_index.signing_key.fingerprint)"
+          curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/key.asc" "$(pin apt_index.signing_key.url)"
+          curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/InRelease" "$(pin apt_index.in_release.url)"
+          curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/Packages" "$repository/dists/$(pin apt_index.suite)/$(pin apt_index.packages_index.path)"
+          gpg --batch --homedir "$dir/gnupg" --dearmor < "$dir/key.asc" > "$dir/keyring.gpg"
+          found="$(gpg --batch --homedir "$dir/gnupg" --with-colons --show-keys "$dir/keyring.gpg" | awk -F: '$1 == "fpr" {print $10; exit}')"
+          echo "primary key fingerprint $found"
+          test "$found" = "$fingerprint"
+          gpgv --keyring "$dir/keyring.gpg" --status-fd 3 --output "$dir/Release" "$dir/InRelease" 3> "$dir/status" 2> "$dir/gpgv.log" \
+            || { awk '$2 ~ /^(BADSIG|ERRSIG|NO_PUBKEY|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ {print $2, $3}' "$dir/status"; echo 'gpgv refused InRelease'; exit 1; }
+          signer="$(awk '$2 == "VALIDSIG" {print $NF}' "$dir/status")"
+          echo "InRelease: good signature, primary key $signer"
+          test "$signer" = "$fingerprint"
+          python3 -I distribution/ci/build-lock/check-vendor-index.py --provenance "$PROVENANCE" --package nodejs \
+            --release-text "$dir/Release" --packages "$dir/Packages" --in-release "$dir/InRelease"
+      - name: An earlier NodeSource 20.x build from the same signed index, installed first
+        run: |
+          dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n' nodejs npm 2>/dev/null || echo 'no nodejs or npm package before'
+          python3 -I distribution/ci/build-lock/run-apply-vendor.py earlier --i-am-a-throwaway-ci-runner \
+            --release-text "$RUNNER_TEMP/nodesource/Release" --packages "$RUNNER_TEMP/nodesource/Packages"
+      - name: The runner as a device made from the image (image.json as build.py writes it and seal keeps it)
+        run: python3 -I distribution/ci/build-lock/run-apply-vendor.py image-device --i-am-a-throwaway-ci-runner
+      - name: A changed SHA-256 or a missing file stops the vendor step with nothing changed
+        run: python3 -I distribution/ci/build-lock/run-apply-vendor.py refuse --i-am-a-throwaway-ci-runner
+      - name: apply's vendor step from the release, for real (woow-release.py vendor)
+        run: python3 -I distribution/installer/woow-release.py vendor
+      - name: apply's platform step (its apt commands) on top of it, as on an image build
+        run: python3 -I distribution/ci/build-lock/run-platform-apt.py --i-am-a-throwaway-ci-runner --vendor-nodejs
+      - name: nodejs, npm, /usr/bin/node and verify's vendor check; a second vendor step changes nothing
+        run: python3 -I distribution/ci/build-lock/run-apply-vendor.py check --i-am-a-throwaway-ci-runner
 
   cli-lockfiles:
     runs-on: ubuntu-24.04

@@ -1,4 +1,5 @@
 """The release installer builds from the 2026.12.27-rc1 lock: plans, MCP builds, native CLIs, EMQX backport."""
+import argparse
 import contextlib
 import hashlib
 import importlib.util
@@ -484,6 +485,202 @@ class NodeJs20(unittest.TestCase):
         with patch.object(r, 'VENDOR_NODEJS', None), \
                 patch.object(r.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'v18.19.1\n', '')):
             self.assertIn('a newer nodejs package', r.public_node_problem())
+
+
+class ApplyVendorStep(unittest.TestCase):
+    """apply's vendor step: a later release's vendor pin reaches the devices made from the image (2026-12-28).
+
+    A device made from the image stays an image build (it keeps /etc/woow-image/image.json), where verify requires
+    the release's vendor pin, so apply installs it there the way the golden-image build step vendor-nodejs does.
+    """
+    EARLIER = '20.19.5-1nodesource1'  # another build of the same vendor (a made-up earlier pin)
+    NEWER = '22.11.0-1nodesource1'
+    UBUNTU = '18.19.1+dfsg-6ubuntu5'
+    IMAGE = Path('/etc/woow-image/image.json')
+
+    def pin(self, **changes):
+        return dict(r.VENDOR_NODEJS, **changes)
+
+    def vendor(self, installed, image_build=None, returncodes=None, packages=None, after=None):
+        """vendor_install with nodejs at installed (None: not installed); returns (commands, output, refusal).
+
+        returncodes: exit status by command (fetch, install, rm), 0 when missing; after: the version dpkg reports
+        once apt-get ran (the release's by default)."""
+        returncodes = returncodes or {}
+        state = {'nodejs': installed}
+        commands = []
+
+        def command(args, **kwargs):
+            args = [str(a) for a in args]
+            commands.append(args)
+            kind = 'fetch' if args[0] == 'python3' else 'install' if args[:3] == ['sudo', 'apt-get', 'install'] else 'rm'
+            if kind == 'install' and not returncodes.get('install'):
+                state['nodejs'] = after or r.VENDOR_NODEJS['version']
+            self.assertEqual(kwargs, {'check': False})
+            return subprocess.CompletedProcess(args, returncodes.get(kind, 0), '', '')
+
+        def older(version, than):
+            return [version, than] == sorted([version, than], key=lambda v: tuple(int(x) for x in re.findall(r'\d+', v)[:3]))
+
+        refusal = None
+        with tempfile.TemporaryDirectory() as tmp, patch.object(r, 'run', side_effect=command), \
+                patch.object(r, 'installed_version', side_effect=lambda name: state.get(name)), \
+                patch.object(r, 'image_build_file', return_value=image_build), \
+                patch.object(r, 'version_older', side_effect=older), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            try:
+                r.vendor_install(packages, home=tmp)
+            except SystemExit as error:
+                refusal = str(error)
+            self.home = Path(tmp)
+        return commands, out.getvalue(), refusal
+
+    def staged(self, pin=None):
+        return str(self.home / r.VENDOR_DOWNLOADS / Path((pin or r.VENDOR_NODEJS)['url']).name)
+
+    def test_apply_runs_the_vendor_step_before_the_platform_step(self):
+        self.assertEqual(r.APPLY_STEPS[:2], ['vendor', 'platform'])
+        calls = []
+        steps = ['vendor_install', 'platform_install', 'fetch_sources', 'source_modes', 'import_images', 'patch_images',
+                 'patch_first_boot', 'configure', 'install_apps', 'office', 'native', 'cockpit', 'mcp', 'verify']
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)  # main() sets its own umask
+        for argv, expected in ((['vendor'], ['vendor_install']),
+                               (['apply'], ['vendor_install', 'platform_install', 'fetch_sources', 'source_modes',
+                                            'import_images', 'patch_images', 'patch_first_boot', 'patch_first_boot',
+                                            'configure', 'install_apps', 'office', 'native', 'cockpit', 'mcp',
+                                            'local-links.py', 'backup-catalog.py', 'verify'])):
+            calls.clear()
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(r, 'STATE', Path(tmp) / 'state'))
+                stack.enter_context(patch.object(r, 'preflight'))
+                stack.enter_context(patch.object(r, 'device_address', return_value='192.0.2.10'))
+                # the brand selection reads the committed brand lock with git; the mutation check runs in a copy
+                stack.enter_context(patch.object(r.brands, 'select', return_value={'ready': True, 'mode': 'production'}))
+                stack.enter_context(patch.object(r.brands, 'prepare_source'))
+                stack.enter_context(patch.object(r, 'run', side_effect=lambda args, **kw: calls.append(Path(str(args[1])).name)))
+                for name in steps:
+                    stack.enter_context(patch.object(r, name, side_effect=lambda *a, _name=name, **k: calls.append(_name) or True))
+                stack.enter_context(patch('sys.argv', ['woow-release.py', *argv]))
+                r.main()
+                self.assertEqual(calls, expected)
+
+    def test_what_apply_does_with_each_installed_version(self):
+        pin = r.VENDOR_NODEJS
+        # (installed, image build, the installed version is older, action)
+        cases = [(pin['version'], None, False, 'current'), (pin['version'], self.IMAGE, False, 'current'),
+                 (self.EARLIER, self.IMAGE, True, 'install'), (self.UBUNTU, self.IMAGE, True, 'install'),
+                 (None, self.IMAGE, True, 'install'), (self.NEWER, self.IMAGE, False, 'refuse'),
+                 (self.EARLIER, None, True, 'install'),   # the vendor's own package, at an older version
+                 (self.NEWER, None, False, 'report'),     # never downgraded after a direct apply
+                 (self.UBUNTU, None, True, 'report'), (None, None, True, 'report')]
+        for installed, image_build, older, action in cases:
+            with self.subTest(installed=installed, image_build=image_build):
+                self.assertEqual(r.vendor_action(pin, installed, image_build, older), action)
+        self.assertEqual([r.vendor_tag(v) for v in (pin['version'], self.EARLIER, self.UBUNTU, '1.0', None)],
+                         ['nodesource', 'nodesource', 'ubuntu', '', ''])
+        # a pin without a vendor revision never counts another package without one as the vendor's
+        self.assertEqual(r.vendor_action({'version': '2.0.0'}, '1.0.0', None, True), 'report')
+
+    def test_versions_are_compared_by_dpkg(self):
+        with patch.object(r.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as command:
+            self.assertIs(r.version_older(self.EARLIER, r.VENDOR_NODEJS['version']), True)
+        command.assert_called_once_with(['dpkg', '--compare-versions', self.EARLIER, 'lt', r.VENDOR_NODEJS['version']])
+        with patch.object(r.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)):
+            self.assertIs(r.version_older(self.NEWER, r.VENDOR_NODEJS['version']), False)
+
+    def test_the_commands_are_the_build_step_vendor_nodejs(self):
+        build = load('build_for_apply_vendor', DIST / 'image/build.py')
+        options = argparse.Namespace(materials=Path('/nonexistent'), address=None, brand=None, dry_run=True,
+                                     plan_only=False, only=None, force=None, allow_pending=True, allow_dirty=True,
+                                     temporary_sudo=False, min_free_gib=0, step_timeout=60)
+        with tempfile.TemporaryDirectory() as tmp:
+            builder = build.Build(options, home=tmp, identity=('0' * 40, False), marked=lambda: True)
+            [step] = [s for s in builder.plan['steps'] if s['id'] == 'vendor-nodejs']
+            expected = [[str(a) for a in c] for c in builder.commands(step)]
+            commands = [[str(a) for a in c] for c in r.vendor_commands(r.VENDOR_NODEJS, Path(tmp) / r.VENDOR_DOWNLOADS)]
+        self.assertEqual(commands, expected)
+        self.assertEqual(r.VENDOR_DOWNLOADS, build.DOWNLOADS)
+        self.assertEqual(r.FETCH_VERIFIED, build.FETCH)
+        self.assertEqual(commands[0][-4:-2], ['--size', str(r.VENDOR_NODEJS['size'])])
+        self.assertEqual(commands[0][commands[0].index('--sha256') + 1], r.VENDOR_NODEJS['sha256'])
+
+    def test_an_image_device_gets_the_release_package_the_build_way(self):
+        for installed in (self.EARLIER, self.UBUNTU, None):
+            with self.subTest(installed=installed):
+                commands, out, refusal = self.vendor(installed, self.IMAGE)
+                self.assertIsNone(refusal)
+                self.assertEqual(commands, [[str(a) for a in c] for c in r.vendor_commands(r.VENDOR_NODEJS, self.home / r.VENDOR_DOWNLOADS)])
+                self.assertIn(f'nodejs: installing the release package {r.VENDOR_NODEJS["version"]} from its vendor '
+                              f'(found {installed or "none"}; image build {self.IMAGE})', out)
+        # a direct apply install with the vendor's package at an older version is updated too
+        commands, out, refusal = self.vendor(self.EARLIER)
+        self.assertIsNone(refusal)
+        self.assertEqual([c[:3] for c in commands], [['python3', str(r.FETCH_VERIFIED), '--url'],
+                                                     ['sudo', 'apt-get', 'install'], ['rm', '-f', self.staged()]])
+        self.assertIn("the vendor's package is installed", out)
+
+    def test_a_direct_apply_install_is_report_only_and_the_release_package_is_never_fetched_twice(self):
+        for installed, image_build, message in ((self.UBUNTU, None, 'is not installed (found ' + self.UBUNTU),
+                                                (None, None, 'is not installed (found none)'),
+                                                (self.NEWER, None, 'is not installed (found ' + self.NEWER),
+                                                (r.VENDOR_NODEJS['version'], self.IMAGE, 'is the installed one'),
+                                                (r.VENDOR_NODEJS['version'], None, 'is the installed one')):
+            with self.subTest(installed=installed, image_build=image_build):
+                commands, out, refusal = self.vendor(installed, image_build)
+                self.assertEqual((commands, refusal), ([], None))
+                self.assertIn(message, out)
+
+    def test_a_failed_download_or_check_changes_nothing(self):
+        commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, returncodes={'fetch': 1})
+        self.assertEqual([c[0] for c in commands], ['python3'])  # no apt-get run
+        self.assertIn('could not be downloaded, or its size or SHA-256 differs from provenance.json', refusal)
+        self.assertTrue(refusal.endswith('Nothing was changed.'))
+        # with two packages, the second failing: the first verified file is removed and nothing is installed
+        second = self.pin(url='https://deb.example.com/pool/b/second_1.0-1vendor1_amd64.deb', version='1.0-1vendor1')
+        packages = {'nodejs': r.VENDOR_NODEJS, 'second': second}
+        fetches = iter([0, 1])
+        state = {}
+
+        def command(args, **kwargs):
+            args = [str(a) for a in args]
+            state.setdefault('commands', []).append(args)
+            return subprocess.CompletedProcess(args, next(fetches) if args[0] == 'python3' else 0, '', '')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(r, 'run', side_effect=command), \
+                patch.object(r, 'installed_version', return_value=None), \
+                patch.object(r, 'image_build_file', return_value=self.IMAGE), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            r.vendor_install(packages, home=tmp)
+        self.assertEqual([c[0] for c in state['commands']], ['python3', 'python3', 'rm'])
+        self.assertTrue(state['commands'][2][-1].endswith('nodejs_' + r.VENDOR_NODEJS['version'] + '_amd64.deb'))
+        self.assertIn('second 1.0-1vendor1', str(stop.exception))
+        self.assertIn('Nothing was changed.', str(stop.exception))
+
+    def test_a_bad_pin_or_a_newer_version_on_an_image_build_changes_nothing(self):
+        bad = {'http URL': {'url': 'http://deb.example.com/x.deb'}, 'not a .deb': {'url': 'https://deb.example.com/x'},
+               'short sha256': {'sha256': 'abc'}, 'size true': {'size': True}, 'size 0': {'size': 0},
+               'no version': {'version': ''},
+               'apt repository': {'apt_repository': {'files': [{'url': 'https://deb.example.com/key.gpg'}]}}}
+        for name, changes in bad.items():
+            with self.subTest(name):
+                commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, packages={'nodejs': self.pin(**changes)})
+                self.assertEqual(commands, [])
+                self.assertTrue(refusal.startswith('nodejs: '), refusal)
+                self.assertTrue(refusal.endswith('Nothing was changed.'))
+        commands, out, refusal = self.vendor(self.NEWER, self.IMAGE)
+        self.assertEqual(commands, [])
+        self.assertIn(f'nodejs {self.NEWER} is newer than the release package', refusal)
+        self.assertTrue(refusal.endswith('Nothing was changed.'))
+        self.assertEqual(out, '')  # nothing announced before the refusal
+
+    def test_an_apt_failure_or_another_version_after_it_stops_apply(self):
+        for returncodes, after in (({'install': 100}, None), ({}, self.EARLIER)):
+            with self.subTest(returncodes=returncodes, after=after):
+                commands, out, refusal = self.vendor(self.EARLIER, self.IMAGE, returncodes=returncodes, after=after)
+                self.assertEqual([c[0] for c in commands], ['python3', 'sudo', 'rm'])  # the staged file is removed
+                self.assertIsNotNone(refusal, 'apply went on')
+                self.assertIn('apt-get did not install the verified release package', refusal)
+                self.assertNotIn('Nothing was changed', refusal)
 
 
 class PlatformPackages(unittest.TestCase):
