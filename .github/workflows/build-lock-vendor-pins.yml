@@ -7,8 +7,9 @@ name: Build lock vendor pins
 # - apply-vendor-update: a device made from the image gets a later release's Node.js pin through apply:
 #   an earlier NodeSource 20.x build from the same signed index first, /etc/woow-image/image.json as
 #   build.py writes it, then woow-release.py's vendor step (refusing a changed SHA-256 or a missing file
-#   with nothing changed, then for real) and the platform step's apt commands; nodejs ends at the pin,
-#   Ubuntu npm stays absent and verify's vendor check passes;
+#   with nothing changed, then for real with no package lists left on the runner, which the step must
+#   refresh before it installs) and the platform step's apt commands; nodejs ends at the pin, Ubuntu npm
+#   stays absent and verify's vendor check passes;
 # - cli-lockfiles: the committed Claude Code and Codex npm lockfiles are regenerated from their
 #   package.json with the native installer's Node.js and must be byte-identical; npm ci from them
 #   installs the release versions and refuses a changed integrity;
@@ -16,10 +17,13 @@ name: Build lock vendor pins
 #   archive's signed index, then the apt commands of woow-release.py's platform step for real as
 #   after a direct apply (the runner has no nodejs, so Ubuntu's nodejs and npm come along; every
 #   locked platform package installed at its version in one run, and held);
-# - mutation-check: each follow-up change of this branch, undone in a scratch copy, fails its tests.
-# Logs only: no artifacts, no secrets, nothing from any other machine. Downloads retry transient
-# server errors (a 503 from raw.githubusercontent.com stopped one run). gpgv's own messages go to a
-# file: only the VALIDSIG fingerprint is printed (on a refusal, the status keywords and key IDs).
+# - mutation-check: each follow-up change of this branch, undone in a scratch copy, fails its tests; the
+#   sources the lock pins that patch_first_boot edits are fetched first (public, at the locked commits),
+#   so the overlay mutations meet the real Nextcloud source.
+# Actions are pinned by commit (actions/checkout at the commit of its tag v4.4.0). Logs only: no
+# artifacts, no secrets, nothing from any other machine. Downloads retry transient server errors (a 503
+# from raw.githubusercontent.com stopped one run). gpgv's own messages go to a file: only the VALIDSIG
+# fingerprint is printed (on a refusal, the status keywords and key IDs).
 on:
   push:
     branches: [feat/build-from-release-lock-20261227]
@@ -36,7 +40,7 @@ jobs:
     env:
       PROVENANCE: distribution/releases/2026.12.27-rc1/provenance.json
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Signing key fingerprint, InRelease signature and the Packages entry against provenance.json
         run: |
           set -euo pipefail
@@ -126,7 +130,7 @@ jobs:
     env:
       PROVENANCE: distribution/releases/2026.12.27-rc1/provenance.json
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Signing key fingerprint, InRelease signature and the Packages entry against provenance.json
         run: |
           set -euo pipefail
@@ -161,8 +165,28 @@ jobs:
         run: python3 -I distribution/ci/build-lock/run-apply-vendor.py image-device --i-am-a-throwaway-ci-runner
       - name: A changed SHA-256 or a missing file stops the vendor step with nothing changed
         run: python3 -I distribution/ci/build-lock/run-apply-vendor.py refuse --i-am-a-throwaway-ci-runner
-      - name: apply's vendor step from the release, for real (woow-release.py vendor)
-        run: python3 -I distribution/installer/woow-release.py vendor
+      - name: apply's vendor step from the release, for real (woow-release.py vendor), with no package lists on the runner
+        run: |
+          set -euo pipefail
+          # A device's package lists are as old as its image; here there are none, so the step has to refresh
+          # them before apt-get installs the verified file. The step runs again only after its apt-get update
+          # failed (the runner image's extra repositories fail now and then), which installs nothing.
+          sudo find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock -delete
+          echo "package list files before the step: $(find /var/lib/apt/lists -maxdepth 1 -type f ! -name lock | wc -l)"
+          for attempt in 1 2 3; do
+            if python3 -I distribution/installer/woow-release.py vendor 2> "$RUNNER_TEMP/vendor.err"; then
+              cat "$RUNNER_TEMP/vendor.err"
+              break
+            fi
+            cat "$RUNNER_TEMP/vendor.err"
+            grep -q 'apt-get update could not refresh the package lists' "$RUNNER_TEMP/vendor.err"
+            test "$attempt" -lt 3
+            echo "attempt $attempt: the package lists were not refreshed and nothing was installed; running the step again"
+            sleep 10
+          done
+          count="$(find /var/lib/apt/lists -maxdepth 1 -type f -name '*_Packages*' | wc -l)"
+          echo "package indexes after the step: $count"
+          test "$count" -gt 0
       - name: apply's platform step (its apt commands) on top of it, as on an image build
         run: python3 -I distribution/ci/build-lock/run-platform-apt.py --i-am-a-throwaway-ci-runner --vendor-nodejs
       - name: nodejs, npm, /usr/bin/node and verify's vendor check; a second vendor step changes nothing
@@ -172,7 +196,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: The native installer's Node.js (version and sha256 from lib/pins.sh at the locked commit)
         run: |
           set -euo pipefail
@@ -257,7 +281,7 @@ jobs:
     env:
       PROVENANCE: distribution/releases/2026.12.27-rc1/provenance.json
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Ubuntu archive InRelease signature and the netavark and aardvark-dns entries against provenance.json
         run: |
           set -euo pipefail
@@ -297,6 +321,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: The sources the selected lock pins that patch_first_boot edits (public repositories at the locked commits)
+        run: |
+          python3 -I distribution/ci/build-lock/fetch-pinned-sources.py "$RUNNER_TEMP/pinned-sources"
+          echo "WOOW_PINNED_SOURCES=$RUNNER_TEMP/pinned-sources" >> "$GITHUB_ENV"
+          echo "WOOW_REQUIRE_PINNED_SOURCES=1" >> "$GITHUB_ENV"
       - name: Undo each follow-up change in a scratch copy; its tests must fail
         run: python3 -I distribution/ci/build-lock/mutation-check.py

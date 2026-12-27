@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Mutation check for the follow-up, polish and apply-vendor changes of the build-from-release-lock branch.
+"""Mutation check for the follow-up, polish, apply-vendor and overlay changes of the build-from-release-lock
+branch.
 
 Each mutation undoes one change in a scratch copy of the repository; its targeted tests
 must then fail ("killed"). The targeted tests must pass on the unchanged copy first. The
@@ -31,6 +32,11 @@ T_CI = 'test_ci_build_lock.PlatformOnTheReleaseNode.'
 T_APPLY = T_LOCK + 'ApplyVendorStep.'
 T_CI_APPLY = 'test_ci_build_lock.ApplyVendorUpdate.'
 APPLY_VENDOR = 'distribution/ci/build-lock/run-apply-vendor.py'
+T_OVERLAY = 'test_installer_overlays.'
+T_PINNED = 'test_pinned_sources.PinnedSources.'
+OVERLAY_PATCH = 'distribution/overlays/nextcloud-rootless-backup.patch'
+VENDOR_PINS_YML = '.github/workflows/build-lock-vendor-pins.yml'
+DISTRIBUTION_YML = '.github/workflows/distribution.yml'
 
 # (finding, what the mutation undoes, file, old text, new text, targeted tests)
 MUTATIONS = [
@@ -242,6 +248,47 @@ MUTATIONS = [
      "if again.returncode or 'is the installed one' not in again.stdout or 'installing' in again.stdout:",
      'if again.returncode:',
      [T_CI_APPLY + 'test_check_needs_the_pin_no_npm_the_node_and_a_passing_required_vendor_check']),
+    ('apply vendor 2', 'the package lists are not refreshed before the vendor install', RELEASE,
+     "    if todo and run(APT_UPDATE, check=False).returncode:\n", "    if False:\n",
+     [T_APPLY + 'test_the_package_lists_are_refreshed_after_the_downloads_and_before_the_first_install',
+      T_APPLY + 'test_an_image_device_gets_the_release_package_the_build_way']),
+    ('apply vendor 2', 'a failed refresh of the package lists does not stop apply', RELEASE,
+     "    if todo and run(APT_UPDATE, check=False).returncode:\n",
+     "    if todo and run(APT_UPDATE, check=False).returncode and False:\n",
+     [T_APPLY + 'test_the_package_lists_are_refreshed_after_the_downloads_and_before_the_first_install']),
+    ('apply vendor 2', 'the verified files are kept after a failed refresh', RELEASE,
+     "        for _name, _pin, (_fetch, _install, remove) in todo:\n            run(remove, check=False)\n",
+     "        for _name, _pin, (_fetch, _install, remove) in todo:\n            pass\n",
+     [T_APPLY + 'test_the_package_lists_are_refreshed_after_the_downloads_and_before_the_first_install']),
+    ('apply vendor 2', 'every pin is checked before what apply does is decided', RELEASE,
+     "        if action == 'install' and problem:\n", "        if problem:\n",
+     [T_APPLY + 'test_a_pin_apply_does_not_install_never_stops_apply']),
+    ('apply vendor 2', 'a pin apply cannot install stops a direct apply', RELEASE,
+     "            if image_build is not None:\n                raise SystemExit(problem + '. Nothing was changed.')\n",
+     "            raise SystemExit(problem + '. Nothing was changed.')\n",
+     [T_APPLY + 'test_a_pin_apply_does_not_install_never_stops_apply']),
+    ('apply vendor 2', 'a bad pin on an image build is installed anyway', RELEASE,
+     "        if action == 'install' and problem:\n", "        if False:\n",
+     [T_APPLY + 'test_a_bad_pin_or_a_newer_version_on_an_image_build_changes_nothing']),
+    ('rule 5', 'actions/checkout by its moving tag', VENDOR_PINS_YML,
+     '  mutation-check:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n    steps:\n'
+     '      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0\n',
+     '  mutation-check:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n    steps:\n      - uses: actions/checkout@v4\n',
+     ['test_ci_build_lock.Workflows.test_the_vendor_pin_workflow_pins_its_actions_by_commit']),
+    ('overlay', 'the overlay no longer fits the pinned Nextcloud source (its own lines still agree)', OVERLAY_PATCH,
+     '\n app_dump_roles "$dest/roles.sql"\n', '\n app_dump_roles "$dest/roles.sql" # drift\n',
+     [T_PINNED + 'test_the_overlay_applies_to_the_nextcloud_commit_the_selected_lock_pins',
+      T_PINNED + 'test_patch_first_boot_completes_on_the_pinned_sources_and_a_second_run_changes_nothing']),
+    ('overlay', 'the overlay names another Nextcloud commit than the lock', OVERLAY_PATCH,
+     'Base: Woow_podman_nextcloud 19a76095e00f80167453856295c0b26b4f38beae',
+     'Base: Woow_podman_nextcloud 91dafb83d953ad53ce37be3533fde884c64f7440',
+     [T_OVERLAY + 'NextcloudOverlay.test_the_overlay_is_made_for_the_nextcloud_source_the_lock_pins']),
+    ('overlay', 'patch_first_boot leaves the Nextcloud overlay out', RELEASE,
+     "    run(['python3', ROOT / 'installer/patch-nextcloud-backup.py', SOURCES / 'Woow_podman_nextcloud'])\n", '',
+     [T_PINNED + 'test_patch_first_boot_completes_on_the_pinned_sources_and_a_second_run_changes_nothing']),
+    ('overlay', 'distribution.yml does not require the pinned-source tests', DISTRIBUTION_YML,
+     '          echo "WOOW_REQUIRE_PINNED_SOURCES=1" >> "$GITHUB_ENV"\n', '',
+     ['test_ci_build_lock.Workflows.test_the_validate_job_fetches_the_pinned_sources_and_requires_their_tests']),
     ('F12', 'old feature profile id refused', BRANDS,
      'not in (FEATURE_PROFILE, *FEATURE_PROFILE_ALIASES)', 'not in (FEATURE_PROFILE,)',
      ['test_brand_profile.BrandMaterialSafety.test_feature_profile_id_and_its_old_alias_select_the_current_profile']),
