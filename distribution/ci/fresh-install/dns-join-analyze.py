@@ -3,8 +3,9 @@
 
     dns-join-analyze.py <events.jsonl> <lookups.jsonl> <out.json>
 
-A phase runs from one "<name>-start" event to the next one (or "end"); a join phase also has a
-"<name>-started" event (the joining container is running). A lookup counts as stalled when it
+Used by dns-join-experiment.sh and bridge-mac-experiment.sh. A phase runs from one "<name>-start"
+event to the next one (or "end"); an event may say what its phase is ("what"); a join phase also
+has a "<name>-started" event (the joining container is running). A lookup counts as stalled when it
 failed or took longer than 2 s (a healthy answer from aardvark-dns takes milliseconds); stalled
 lookups less than 1.5 s apart form one stall window. Prints a table and writes the analysis.
 Exit 1 only when the data cannot answer the question (a phase without lookups).
@@ -47,7 +48,10 @@ def main():
             else:
                 windows.append({'first': t, 'last': t, 'lookups': 1, 'failed': 0 if l['ok'] else 1})
         joined = at.get(name + '-started')
-        if name == 'control':
+        what = next((e.get('what') for e in events if e['event'] == name + '-start'), '')
+        if what:
+            kind = what
+        elif name == 'control':
             kind = 'nothing joins'
         elif name.startswith('keepid-join'):
             kind = 'a container joins with --userns keep-id'
@@ -66,20 +70,21 @@ def main():
             'stall_windows': [{'from_s': round(w['first'] - start, 1), 'to_s': round(w['last'] - start, 1),
                                'lookups': w['lookups'], 'failed': w['failed']} for w in windows],
         })
-    joins = [p for p in phases if p['phase'] != 'control']
+    changes = [p for p in phases if p['phase'] != 'control']
     result = {
         'slow_ms': SLOW_MS,
         'lookups': len(lookups),
-        'joins': len(joins),
-        'joins_followed_by_a_stall': sum(1 for p in joins if p['stall_windows']),
+        'phases_after_a_change': len(changes),
+        'phases_after_a_change_with_a_stall': sum(1 for p in changes if p['stall_windows']),
         'control_stalls': sum(len(p['stall_windows']) for p in phases if p['phase'] == 'control'),
         'phases': phases,
         'events': events,
     }
     with open(sys.argv[3], 'w') as f:
         json.dump(result, f, indent=2)
-    print(f"lookups: {result['lookups']}; joins followed by a stall: {result['joins_followed_by_a_stall']} of "
-          f"{result['joins']}; stall windows in the control phase: {result['control_stalls']}")
+    print(f"lookups: {result['lookups']}; phases after a change with a stall: "
+          f"{result['phases_after_a_change_with_a_stall']} of {result['phases_after_a_change']}; "
+          f"stall windows in the control phase: {result['control_stalls']}")
     print('| Phase | What | Joined (s) | Lookups | Failed | Slow (> 2 s) | Longest (ms) | Stall windows (s after the phase start) |')
     print('| --- | --- | --- | --- | --- | --- | --- | --- |')
     for p in phases:

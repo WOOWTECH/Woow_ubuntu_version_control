@@ -1,8 +1,7 @@
 # What to run (one id per line): a package id from packages.json, or "experiment:<name>" for
 # <name>-experiment.sh. A file without any id runs every package and no experiment.
-# Run 52105140803 (head 29afd835c142) passed 16 entries; run 52113194663 (head 05625055b3f3)
-# passed hc-watchdog (again in run 52116532646) and recorded the omnigent first-install defect
-# on 3 of 4 fresh runners. Run 52116532646 also ran experiment:dns-join (no stall when plain
-# containers join). This run: omnigent on 4 fresh runners with the in-container name-lookup
-# probes (omnigent-dns-probe.py), to locate the failing lookups.
-omnigent
+# Run 52105140803 (head 29afd835c142) passed 16 entries; runs 52113194663 and 52116532646
+# passed hc-watchdog; omnigent's first install failed on 3 of 8 fresh runners (runs 1, 2 and
+# 52118360315). Run 52116532646 ran experiment:dns-join (no stall). This run: the bridge MAC
+# experiment behind the omnigent finding; no package is re-run.
+experiment:bridge-mac

@@ -45,6 +45,12 @@ could not run as designed (a pull or container start failed, or a phase has no d
   after a control phase in which nothing joins. It records every lookup's duration and error and
   reports the stall windows per phase (`dns-join.json`, `dns-join-table.log`). Behind it: the
   omnigent first-install failure in the acceptance record.
+- `bridge-mac-experiment.sh` (with the same analysis): the same probe, but the network bridge's
+  MAC address (where aardvark-dns answers) is changed on purpose inside the rootless network
+  namespace, twice: first to a value no port has (until the probe's ARP entry shows it), then
+  away from it, which is what a joining container with a lower MAC does with netavark before
+  1.9.0. Records the stall windows and when the probe's ARP entry of the gateway changes
+  (`bridge-mac.json`, `bridge-mac-table.log`, `bridge-mac-facts.log`).
 
 ## How a job passes, and what cannot make it pass
 

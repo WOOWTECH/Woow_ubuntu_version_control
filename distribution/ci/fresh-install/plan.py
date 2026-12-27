@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-EXPERIMENTS = {'dns-join'}  # distribution/ci/fresh-install/<name>-experiment.sh
+EXPERIMENTS = {'dns-join', 'bridge-mac'}  # distribution/ci/fresh-install/<name>-experiment.sh
 
 
 def main():
