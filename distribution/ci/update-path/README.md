@@ -8,7 +8,7 @@ throwaway GitHub-hosted Ubuntu 24.04 runner, starting from the versions the refe
    second sudo account, through a terminal. Cockpit refuses the main account, so on the reference machine the
    owner's Cockpit terminal is such an account and cannot read the main account's home; the block reads nothing
    from any home. As root, in a new root-owned 0700 temporary directory, it clones `WOOWTECH/Woow_cockpit`,
-   checks out release 2026.12.27.1 by its full commit, checks `git rev-parse HEAD` (and the tree and VERSION),
+   checks out release 2026.12.27.2 by its full commit, checks `git rev-parse HEAD` (and the tree and VERSION),
    installs only when the installer's plan is the rehearsed one (6 files, no directories, no removals, no
    packages, brand woowtech, the backup timer stop and start), verifies, installs the Apporo parallel entrance
    again from the same checkout with its own Pi Web mode and configuration, and puts the 9 platform packages on
@@ -26,7 +26,8 @@ through the Cockpit settings backend (after step 2: EMQX 937ab4b1 has no setting
 
 After each step: measured downtime (MQTT connect loop and a steady client, EMQX dashboard, Nextcloud status.php,
 Collabora discovery, the Apporo entrance, the main Cockpit), test data intact, which units restarted against the
-rehearsal's prediction, the EMQX settings replay bound by Cockpit 2026.12.27.1 (engine 2.0.8), the 9 holds.
+rehearsal's prediction, the EMQX settings replay bound by Cockpit 2026.12.27.2 (engine 2.0.8; the helper is the
+one of 2026.12.27.1), both entrances serving the new release's apps page files, the 9 holds.
 
 A second job, `repro-emqx-password-log`, reproduces a finding of run 52127384081: MQTT clients that connect while
 emqx.service stops get their password written to the broker's log (EMQX 5.8.9 logs the failed authentication
@@ -49,7 +50,7 @@ Files:
 | `nctest.py`, `cockpit_checks.py` | Nextcloud WebDAV data; Cockpit helper calls, logins and pages |
 | `scrub.py` | `::add-mask::` for every generated credential, one single-line command each (a multi-line secret is masked line by line); scrubs the results before upload |
 | `emqx-hand-edit.txt` | the reference machine's hand-made EMQX unit lines (resolved upstream by PR #18) |
-| `expected-cockpit-after.sha256` | the 5 installed files of release 2026.12.27.1 (public file hashes) |
+| `expected-cockpit-after.sha256` | the 5 installed files of release 2026.12.27.2 (public file hashes) |
 | `requirements-playwright.txt` | hash-pinned test tooling for the Nextcloud package's own Office browser test |
 | `office_edit.py` | the harness's own Office test: a new ODT opens in Collabora, typed text is saved back (waits for Collabora instead of reading the word count at once) |
 

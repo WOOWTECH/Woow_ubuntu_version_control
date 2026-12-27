@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# distribution/ci/update-path/run.sh: the reference machine's next maintenance step (Cockpit add-ons 2026.12.27.1,
+# distribution/ci/update-path/run.sh: the reference machine's next maintenance step (Cockpit add-ons 2026.12.27.2,
 # then EMQX, then Nextcloud, one at a time), really run on a throwaway GitHub-hosted runner. CI only: it changes
 # the machine it runs on (apt, sudo, systemd --user, podman) and must never run on a real device.
 #
@@ -32,8 +32,10 @@ SETTLE=20
 # Pins: what the reference machine runs (release lock 2026.12.27-rc1 + provenance) and the procedure's targets.
 COCKPIT_BEFORE=457111554ef10b6ded26b2e901394637082fb87f   # release 2026.12.12.2
 COCKPIT_HOSTLOCAL=29befbc9117357f179affaa36475e9b4204d6f07 # apps page files copied in by hand (provenance)
-COCKPIT_AFTER=f6f74cd53efb1f6603b0c501944d1bd17eb8c0df    # release 2026.12.27.1 (pinned in owner-sudo-step.sh)
-COCKPIT_AFTER_TREE=74f6515661970aa9872733d83fa00e23c4dc6d97
+COCKPIT_AFTER=f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e    # release 2026.12.27.2 (pinned in owner-sudo-step.sh)
+COCKPIT_AFTER_TREE=7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a
+COCKPIT_AFTER_VERSION=2026.12.27.2
+COCKPIT_AFTER_RE=${COCKPIT_AFTER_VERSION//./\\.} # the version as a regular expression (dots escaped)
 # The Apporo parallel entrance of the reference machine records this source commit: main's merge of release
 # 2026.12.12.2, the same tree as COCKPIT_BEFORE. Its configuration keys and ports are the reference machine's; the
 # public origin is a placeholder (the entrance only answers on loopback here).
@@ -888,13 +890,13 @@ phase_check1() {
   check check1 'the typed password is not in the terminal transcript (sudo does not echo it)' bash -c \
     "if grep -qF -f '$PRIV/cockpit-login-password' '$RES/owner-terminal.log'; then echo 'found'; exit 1; fi; echo 'not found'"
   check check1 'the terminal shows the same RESULT block' bash -c \
-    "grep -F 'cockpit  installed 2026.12.27.1' '$RES/owner-terminal.txt' | tail -n 1"
-  check check1 'RESULT cockpit: installed 2026.12.27.1, verified, no drift' owner_result "$log" 'cockpit  ' \
-    'cockpit  installed 2026\.12\.27\.1; backup_id=\S+; verify=verified; drift=\[\]'
+    "grep -F 'cockpit  installed $COCKPIT_AFTER_VERSION' '$RES/owner-terminal.txt' | tail -n 1"
+  check check1 "RESULT cockpit: installed $COCKPIT_AFTER_VERSION, verified, no drift" owner_result "$log" 'cockpit  ' \
+    "cockpit  installed $COCKPIT_AFTER_RE; backup_id=\\S+; verify=verified; drift=\\[\\]"
   check check1 'RESULT source: pinned commit, tree and VERSION' owner_result "$log" 'source   ' \
-    "source   commit $COCKPIT_AFTER; tree $COCKPIT_AFTER_TREE; VERSION 2026\\.12\\.27\\.1"
+    "source   commit $COCKPIT_AFTER; tree $COCKPIT_AFTER_TREE; VERSION $COCKPIT_AFTER_RE"
   check check1 'RESULT parallel: the Apporo entrance reinstalled from the same source and verified' owner_result "$log" \
-    'parallel ' "parallel from 2026\\.12\\.27\\.1 \\($COCKPIT_AFTER\\), verify=verified: apporo:reinstalled"
+    'parallel ' "parallel from $COCKPIT_AFTER_RE \\($COCKPIT_AFTER\\), verify=verified: apporo:reinstalled"
   check check1 'RESULT replay: engine 2.0.8 bound' owner_result "$log" 'replay   ' '.*: yes'
   check check1 'RESULT timer enabled/active' owner_result "$log" 'timer    ' 'timer    woowtech-cockpit-backup-schedule\.timer: enabled/active'
   check check1 'RESULT holds: 9 packages held' owner_result "$log" 'holds    ' \
@@ -906,7 +908,7 @@ phase_check1() {
     'left=$(sudo find /tmp -maxdepth 1 -name "woow-owner-step.*" | wc -l); echo "$left left"; test "$left" = 0'
   check check1 '2 the 5 files of cockpit-expected-after.sha256 match' bash -c \
     "sha256sum -c '$HERE/expected-cockpit-after.sha256' | tee /dev/stderr | test \$(grep -c ': OK\$') = 5"
-  check check1 '3 VERSION is 2026.12.27.1' same_value 2026.12.27.1 "$(cat /usr/local/lib/woowtech-cockpit-backup/VERSION)"
+  check check1 "3 VERSION is $COCKPIT_AFTER_VERSION" same_value "$COCKPIT_AFTER_VERSION" "$(cat /usr/local/lib/woowtech-cockpit-backup/VERSION)"
   check check1 "4 BOUND_REPLAY_ENGINES lists '2.0.8'" bash -c "grep -n '^BOUND_REPLAY_ENGINES' '$HELPER' | tee /dev/stderr | grep -q \"'2.0.8'\""
   backup_id=$(sed -n 's/^cockpit  .*backup_id=\([^;]*\);.*/\1/p' "$log" | tail -n 1)
   check check1 '5 the newest source backup is the run backup_id' same_value "$backup_id" "$(sudo ls /var/backups/woowtech-cockpit-source | tail -n 1)"
@@ -914,15 +916,15 @@ phase_check1() {
   check check1 '6 dpkg shows hi with the lock versions' holds_status_hi
   check check1 '7 scheduled-backup timer enabled and active' bash -c \
     'test "$(systemctl is-enabled woowtech-cockpit-backup-schedule.timer)/$(systemctl is-active woowtech-cockpit-backup-schedule.timer)" = enabled/active && echo enabled/active'
-  check check1 '8 the installer record: source_version 2026.12.27.1, brand woowtech' sudo_json_ok \
-    /var/lib/woowtech-cockpit/installed.json "d.get('source_version') == '2026.12.27.1' and d.get('brand') == 'woowtech'"
+  check check1 "8 the installer record: source_version $COCKPIT_AFTER_VERSION, brand woowtech" sudo_json_ok \
+    /var/lib/woowtech-cockpit/installed.json "d.get('source_version') == '$COCKPIT_AFTER_VERSION' and d.get('brand') == 'woowtech'"
   check check1 '9 restarted = the prediction: the backup timer (stopped and started) and the Apporo entrance only' \
     restarts_are "$WORK/snap-step1-before.json" "$WORK/snap-step1-after.json" \
     'woowtech-cockpit-backup-schedule.timer cockpit-apporo-pi-public.service cockpit-apporo-pi-local.service apporo-cockpit-pwa.service' \
     'apporo-cockpit-pwa'
   check check1 "10 Cockpit serves the Services, Backup and Apps pages after a new login ($ADMIN)" \
     helper_call ui "$ADMIN" "$PRIV/cockpit-login-password"
-  check check1 'Apporo: the entrance record names f6f74cd5 (a new release is current)' apporo_receipt_commit_is "$COCKPIT_AFTER"
+  check check1 "Apporo: the entrance record names ${COCKPIT_AFTER:0:8} (a new release is current)" apporo_receipt_commit_is "$COCKPIT_AFTER"
   check check1 'Apporo: the frontend Quadlet equals the release copy (rewritten by the reinstall)' bash -c \
     "cmp '$QDIR/apporo-cockpit-pwa.container' /etc/cockpit/parallel-ingress/apporo/current/quadlet.container && grep -E '^Volume=' '$QDIR/apporo-cockpit-pwa.container'"
   check check1 'Apporo: the recorded backend equals the installed helper' bash -c \
@@ -930,8 +932,16 @@ phase_check1() {
   check check1 'Apporo: Pi gateway units and the frontend unit active' apporo_units_active
   check check1 'Apporo: verify from a checkout of the same source' bash -c \
     "cd '$apporo_src' && git -c advice.detachedHead=false checkout --quiet --detach '$COCKPIT_AFTER' && sudo env PYTHONDONTWRITEBYTECODE=1 python3 -B parallel-ingress/manage.py verify --instance apporo 2>'$RES/apporo-after-verify.err' | tee '$RES/apporo-after-verify.json' | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d[\"status\"], d[\"source_commit\"][:12], d[\"brand\"]); sys.exit(0 if d[\"status\"] == \"verified\" and d[\"source_commit\"] == sys.argv[1] else 1)' '$COCKPIT_AFTER' || { tail -n 20 '$RES/apporo-after-verify.err'; exit 1; }"
-  check check1 'Apporo: the entrance now serves the new apps page (app-settings.js of 2026.12.27.1)' entrance_page_is \
+  check check1 "Apporo: the entrance now serves the new apps page (app-settings.js of $COCKPIT_AFTER_VERSION)" entrance_page_is \
     "$APPORO_URL" /cockpit/@localhost/woowtechapps/app-settings.js "$(sha_of_commit_file "$apporo_src" "$COCKPIT_AFTER" apps-catalog/app-settings.js)"
+  # omnigent-settings.js is the one installed file that changed from 2026.12.27.1 to 2026.12.27.2: both entrances
+  # must serve the new release's copy (the main Cockpit from the common layer, the Apporo one from its own release).
+  check check1 "the main Cockpit serves omnigent-settings.js of $COCKPIT_AFTER_VERSION ($ADMIN logged in)" entrance_page_is \
+    https://127.0.0.1:9090 /cockpit/@localhost/woowtechapps/omnigent-settings.js \
+    "$(sha_of_commit_file "$apporo_src" "$COCKPIT_AFTER" apps-catalog/omnigent-settings.js)"
+  check check1 "Apporo: the entrance serves omnigent-settings.js of $COCKPIT_AFTER_VERSION" entrance_page_is \
+    "$APPORO_URL" /cockpit/@localhost/woowtechapps/omnigent-settings.js \
+    "$(sha_of_commit_file "$apporo_src" "$COCKPIT_AFTER" apps-catalog/omnigent-settings.js)"
   check check1 'Apporo: the Cockpit Origins line was left as it was (no Cockpit restart needed)' bash -c \
     "sudo grep -E '^Origins' /etc/cockpit/cockpit.conf | sed 's|https://[a-z0-9.-]*|https://<origin>|g'; sudo cmp /etc/cockpit/cockpit.conf '$WORK/cockpit.conf.before-step1'"
   info check1 'EMQX settings in Cockpit before the EMQX update (937ab4b1 has no settings contract)' \
@@ -1015,7 +1025,7 @@ phase_check2() {
     'emqx.service emqx-entrance.service' 'woow-emqx woow-emqx-entrance'
   local get
   get=$(helper_call settings-get "$HELPER" "$OWNER" emqx.service)
-  check check2 'Cockpit 2026.12.27.1 reads the EMQX settings: engine 2.0.8' json_ok "$get" \
+  check check2 "Cockpit $COCKPIT_AFTER_VERSION reads the EMQX settings: engine 2.0.8" json_ok "$get" \
     "d.get('ok') is True and d.get('engine') == '2.0.8' and d.get('schema') == 2"
   check check2 'bound replay: the new helper accepts engine 2.0.8 (a made-up run id is refused as stale-run)' json_ok \
     "$(helper_call settings-apply "$HELPER" "$OWNER" emqx.service '{"id": "20261227-000000-0001"}')" "d.get('code') == 'stale-run'"
