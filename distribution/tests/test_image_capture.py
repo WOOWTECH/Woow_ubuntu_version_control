@@ -197,6 +197,29 @@ class CaptureRefusalTests(unittest.TestCase):
             self.assertIn('not a block device', err.getvalue())
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_a_ci_scoped_image_is_flashed_only_onto_a_throwaway_ci_vm(self):
+        # build.py --ci-scope images are never shippable: the manifest carries the scope (from the seal
+        # record) and flash refuses the image unless the CI run says the target is its throwaway VM disk
+        for manifest in ({}, {'ci_scope': None}):
+            cap.refuse_ci_scoped(manifest)
+        with self.assertRaises(lib.Refusal) as refused:
+            cap.refuse_ci_scoped({'ci_scope': 'stage2'})
+        self.assertIn('--ci-scope stage2', str(refused.exception))
+        self.assertIn('Nothing was written', str(refused.exception))
+        cap.refuse_ci_scoped({'ci_scope': 'stage2'}, ci_throwaway_vm=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'woow-ci.img.zst'
+            image.write_bytes(b'not really an image')
+            manifest = cap.write_sidecars(image, 'r' * 64, 1, b'{}', {'release': 'r1', 'ci_scope': 'stage1'})
+            self.assertEqual(manifest['ci_scope'], 'stage1')
+            self.assertIsNone(cap.write_sidecars(image, 'r' * 64, 1, b'{}', {'release': 'r1'})['ci_scope'])
+        # main checks the flag after the disk checks and the confirmation, before anything is written
+        source = (Path(cap.__file__)).read_text()
+        self.assertLess(source.index("raise lib.Refusal('--confirm-erase must repeat"),
+                        source.index('refuse_ci_scoped(manifest, args.ci_throwaway_vm)'))
+        self.assertLess(source.index('refuse_ci_scoped(manifest, args.ci_throwaway_vm)'),
+                        source.index('print(json.dumps(flash(args.image'))
+
     def test_flash_requires_repeating_the_device(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
             code = cap.main(['flash', '--image', str(Path(tmp) / 'x.img.zst'), '--device', '/dev/null',

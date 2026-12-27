@@ -268,6 +268,25 @@ class SealTests(unittest.TestCase):
         self.assertEqual(check['status'], 'fail')
         self.assertIn('the image needs the file for first boot', check['detail'])
 
+    def test_a_ci_scoped_build_is_marked_in_the_seal_record_and_warned_by_verify(self):
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        self.sealer().run()
+        checks = {c['name']: c for c in verify.static_checks(context())['checks']}
+        self.assertEqual(checks['ci-scoped-image']['status'], 'pass')
+        self.assertNotIn('ci_scope', json.loads((self.root / lib.SEAL_RECORD).read_text()))
+        # a build made with build.py --ci-scope (image.json names the scope), on a new build tree
+        self.root = Path(self.tmp.name) / 'scoped'
+        self.home = build_tree(self.root)
+        meta = self.root / 'etc/woow-image/image.json'
+        meta.write_text(json.dumps(dict(json.loads(meta.read_text()), ci_scope='stage1')))
+        self.sealer().run()
+        self.assertEqual(json.loads((self.root / lib.SEAL_RECORD).read_text())['ci_scope'], 'stage1')
+        result = verify.static_checks(context())
+        check = next(c for c in result['checks'] if c['name'] == 'ci-scoped-image')
+        self.assertEqual(check['status'], 'warn')
+        self.assertIn('never shippable', check['detail'])
+        self.assertIn('ci-scoped-image', result['warnings'])
+
     def test_seal_removes_new_scope_items(self):
         self.sealer().run()
         r, h = self.root, self.root / self.home

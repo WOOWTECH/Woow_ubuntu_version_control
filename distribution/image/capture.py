@@ -31,7 +31,10 @@ verify   recompute both checksums of an image file against its manifest, search
          the image folder, needs free space for the used part of the disk).
 flash    write a verified image onto an UNMOUNTED disk of a second device; the disk
          path must be repeated with --confirm-erase. The disk is opened
-         exclusively, written, flushed and read back.
+         exclusively, written, flushed and read back. An image of a build made
+         with build.py --ci-scope (its manifest names the scope) is never
+         shippable: flash refuses it unless --ci-throwaway-vm says the target is
+         a throwaway CI virtual machine disk.
 """
 import argparse
 import errno
@@ -72,6 +75,9 @@ EXT_RO_COMPAT_ORPHAN_PRESENT = 0x10000
 # Paths and account names handed to debugfs; anything else is refused, never quoted.
 DISK_PATH = re.compile(r'^/[A-Za-z0-9._@+/-]*$')
 ACCOUNT_NAME = re.compile(r'^[a-z_][a-z0-9_-]{0,31}$')
+CI_SCOPE_FLASH_REFUSAL = ('This image comes from a build made with build.py --ci-scope {scope} for a throwaway CI virtual '
+                          'machine (distribution/ci/vm-e2e): it is never shippable and is not flashed onto a device. '
+                          'Only the CI run passes --ci-throwaway-vm. Nothing was written.')
 VERIFY_RESERVE_BYTES = 1024 ** 3
 
 
@@ -729,7 +735,9 @@ def write_sidecars(output, raw_sha256, raw_bytes, seal_bytes=None, seal=None, le
                 'created_utc': lib.utc_now(), 'internal_only': True, 'internal_only_reason': INTERNAL_ONLY,
                 'seal_record_sha256': lib.sha256_bytes(seal_bytes) if seal_bytes else None,
                 'release': (seal or {}).get('release'), 'repo_commit': (seal or {}).get('repo_commit'),
-                'lock_sha256': (seal or {}).get('lock_sha256')}
+                'lock_sha256': (seal or {}).get('lock_sha256'),
+                # build.py --ci-scope (seal.py copies it from image.json): never shippable, flash refuses it
+                'ci_scope': (seal or {}).get('ci_scope')}
     lib.write_json(manifest_path(output), manifest, mode=0o644)
     return manifest
 
@@ -862,7 +870,15 @@ def verify_image(image, manifest=None, work_dir=None, runner=None, reserve=VERIF
     return {'image': image.name, 'passed': not problems, 'problems': problems, 'canary_absent': canary_absent,
             'disk_checked': disk['checked'], 'seal_state': disk['state'], 'started_since_seal': started,
             'boot_traces': disk['traces'], 'capture_method': manifest.get('capture_method'),
-            'internal_only': manifest.get('internal_only', True), 'release': manifest.get('release')}
+            'internal_only': manifest.get('internal_only', True), 'release': manifest.get('release'),
+            'ci_scope': manifest.get('ci_scope')}
+
+
+def refuse_ci_scoped(manifest, ci_throwaway_vm=False):
+    """A CI-scoped image (manifest 'ci_scope') goes only onto a throwaway CI virtual machine disk."""
+    scope = (manifest or {}).get('ci_scope')
+    if scope and not ci_throwaway_vm:
+        raise lib.Refusal(CI_SCOPE_FLASH_REFUSAL.format(scope=scope))
 
 
 def flash(image, device, manifest, readback=True):
@@ -922,6 +938,9 @@ def main(argv=None):
     fl.add_argument('--device', required=True)
     fl.add_argument('--confirm-erase', required=True, help='Repeat the target disk path to confirm erasing it')
     fl.add_argument('--no-readback', action='store_true')
+    fl.add_argument('--ci-throwaway-vm', action='store_true',
+                    help='CI only: the target is a throwaway CI virtual machine disk, so an image of a build made '
+                         'with build.py --ci-scope may be written (never on a device)')
     args = parser.parse_args(argv)
     try:
         if args.command == 'verify':
@@ -949,6 +968,7 @@ def main(argv=None):
                     print(json.dumps({'would_capture': facts['device'], 'size_bytes': plan['size'],
                                       'release': seal.get('release'), 'output': str(args.output),
                                       'seal_state': seal.get('state'), 'started_since_seal': False,
+                                      'ci_scope': seal.get('ci_scope'),
                                       'canary_check': needle is not None,
                                       'canary_search': 'runs only during a real capture (the copied stream is searched)',
                                       'layout': plan_summary(plan)}, indent=2))
@@ -962,6 +982,7 @@ def main(argv=None):
         if args.confirm_erase != args.device:
             raise lib.Refusal('--confirm-erase must repeat the exact --device path.')
         manifest = lib.load_json(manifest_path(args.image))
+        refuse_ci_scoped(manifest, args.ci_throwaway_vm)
         if facts['size_bytes'] is not None and facts['size_bytes'] < manifest['raw_bytes']:
             raise lib.Refusal('The target disk is smaller than the image.')
         if lib.sha256_file(args.image) != manifest['compressed_sha256']:

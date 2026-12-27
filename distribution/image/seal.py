@@ -501,6 +501,9 @@ class Sealer:
                       'build_identity': self.identity_hashes(), 'images': self.image_ids(),
                       'quadlets': self.quadlet_digests(), 'placeholder_hostname': self.manifest['placeholder_hostname'],
                       'canary': self.canary()}
+            if image.get('ci_scope'):
+                # build.py --ci-scope: capture.py copies it into the image manifest, and flash refuses the image
+                record['ci_scope'] = image['ci_scope']
             if not self.dry_run:
                 lib.write_json(progress, record, mode=0o644, root=self.root)
         self.stop_services()

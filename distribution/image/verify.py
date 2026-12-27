@@ -409,6 +409,14 @@ def static_checks(ctx):
     report = Report('static')
     seal = ctx.seal
     report.ok('seal-record', seal.get('state') == 'sealed', f"{lib.SEAL_RECORD} state {seal.get('state')!r}")
+    image_meta = lib.under(ctx.root, 'etc/woow-image/image.json')
+    scope = (lib.load_json(image_meta).get('ci_scope') if image_meta.is_file() else None) or seal.get('ci_scope')
+    # A CI-scoped build (build.py --ci-scope, refused without --ci-throwaway-vm) is a warning here, not a
+    # failure, so the CI run can verify its own image; capture.py flash refuses such an image.
+    report.add('ci-scoped-image', 'warn' if scope else 'pass',
+               (f'built with build.py --ci-scope {scope} for a throwaway CI virtual machine: never shippable; '
+                'capture.py flash refuses it without --ci-throwaway-vm, and it must not be released') if scope else
+               'not a CI-scoped build')
     for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS, lib.CANARY_RECORD):
         report.ok('no-build-marker:' + Path(marker).name, not lib.exists(lib.under(ctx.root, marker)), marker)
     if not ctx.user:
