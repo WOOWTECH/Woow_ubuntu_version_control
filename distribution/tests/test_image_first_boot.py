@@ -412,6 +412,16 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(self.user_boot(release).user_phase(), {'skipped': 'user phase already done'})
         self.assertEqual(len(self.runner.calls), calls)
 
+    def test_plan_entry_options_reach_the_release_installer(self):
+        # a CI-scoped image (build.py --ci-scope stage2) names its packages in the plan: --apps ...
+        release = self.release()
+        steps = [s for s in self.plan['user_steps'] if s.get('builtin') or s.get('release_action') in ('apps', 'native')]
+        steps = [dict(s, args=['--apps', 'emqx', 'n8n']) if s.get('release_action') == 'apps' else s for s in steps]
+        self.plan = dict(self.plan, user_steps=steps)
+        self.user_boot(release).user_phase()
+        actions = [c[2:] for c in self.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
+        self.assertEqual(actions, [['apps', '--address', '198.51.100.20', '--apps', 'emqx', 'n8n'], ['native']])
+
     def test_failed_release_step_resumes_at_that_step(self):
         release = self.release()
         self.runner.release_rc = {'office': 1}

@@ -164,6 +164,49 @@ class CiScopeTests(unittest.TestCase):
         self.assertNotIn('ci_scope', image)
         self.assertEqual(image['first_boot_plan_sha256'], build.lib.sha256_file(IMAGE / 'first-boot-plan.json'))
 
+    def test_stage2_adds_only_the_public_image_packages_and_names_them(self):
+        builder = self.make(ci_scope='stage2', ci_throwaway_vm=True, temporary_sudo=True)
+        view = builder.view()
+        self.assertFalse(view['release_eligible'])
+        scoped = {row['id'] for row in view['steps'] if row['in_ci_scope']}
+        self.assertEqual(scoped, {'preflight', 'mark-build-machine', 'desktop-extras', 'purge-unneeded-packages',
+                                  'release-platform', 'release-sources', 'release-images', 'release-apps',
+                                  'release-native', 'release-cockpit', 'remote-tailscale', 'remote-rustdesk',
+                                  'plant-canary', 'install-first-boot', 'build-record'})
+        apps = list(build.CI_SCOPES['stage2']['apps'])
+        # every container of these packages runs a public image the lock pins by digest
+        installer = build._load('woow_release_stage2_test', '../installer/woow-release.py')
+        lock = installer.LOCK
+        self.assertEqual(sorted(apps), sorted(set(apps) & set(installer.APPS)))
+        public = {name for name, c in lock['containers'].items()
+                  if not lock['images'][c['image_id']]['private_material']
+                  and '@sha256:' in lock['images'][c['image_id']]['reference']}
+        for name in ('woow-emqx', 'woow-emqx-entrance', 'n8n', 'n8n-postgres', 'n8n-runners', 'n8n-valkey',
+                     'n8n-webhook', 'n8n-worker', 'n8n-worker-runners', 'code-server'):
+            self.assertIn(name, public)
+        with mock.patch.object(build.lib, 'machine_id_sha256', return_value='e' * 64), \
+                mock.patch.object(build.subprocess, 'run',
+                                  return_value=subprocess.CompletedProcess([], 0, 'c' * 40 + '\n', '')), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            builder.run()
+        calls = [c for c in builder.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
+        self.assertEqual([c[2] for c in calls], ['platform', 'sources', 'images', 'apps', 'native', 'cockpit'])
+        for call in calls:
+            if call[2] in ('images', 'apps'):
+                self.assertEqual(call[call.index('--apps') + 1:call.index('--apps') + 1 + len(apps)], apps)
+            else:
+                self.assertNotIn('--apps', call)
+        for skipped in ('release-office', 'release-mcp', 'release-local-links', 'release-backup-catalog',
+                        'release-verify', 'component-woowtechbot'):
+            self.assertIn(f'[ci-scope] {skipped}: outside the CI scope stage2', out.getvalue())
+        # the stage 2 first-boot plan re-runs the installers of the same packages only
+        plan = build.scoped_first_boot_plan(json.loads((IMAGE / 'first-boot-plan.json').read_text()), 'stage2')
+        self.assertEqual([s['id'] for s in plan['user_steps']], ['device-record', 'apps', 'native', 'cockpit'])
+        self.assertEqual(plan['user_steps'][1]['args'], ['--apps', *apps])
+        self.assertNotIn('args', plan['user_steps'][2])
+        stage1 = build.scoped_first_boot_plan(json.loads((IMAGE / 'first-boot-plan.json').read_text()), 'stage1')
+        self.assertTrue(all('args' not in s for s in stage1['user_steps']))
+
     def test_a_scoped_step_is_not_done_for_a_normal_build(self):
         scoped = self.make(ci_scope='stage1', ci_throwaway_vm=True)
         step = next(s for s in scoped.plan['steps'] if s['id'] == 'release-native')

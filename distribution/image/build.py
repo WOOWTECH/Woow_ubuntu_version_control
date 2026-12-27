@@ -60,7 +60,18 @@ CI_SCOPES = {
         'release_actions': ('platform', 'sources', 'native', 'cockpit'),
         'first_boot_release_actions': ('native', 'cockpit'),
     },
+    'stage2': {
+        'summary': 'stage1 plus the application packages whose images are all public (EMQX, n8n, code-server), '
+                   'pulled by the digest the lock records; no private image, no MCP, office, local links or components',
+        'kinds': ('builtin', 'apt', 'remote'),
+        'release_actions': ('platform', 'sources', 'images', 'apps', 'native', 'cockpit'),
+        'first_boot_release_actions': ('apps', 'native', 'cockpit'),
+        # woow-release.py --apps: images and apps of these packages only (their images import as public pulls)
+        'apps': ('emqx', 'n8n', 'woow-code-server'),
+    },
 }
+# woow-release.py actions that take --apps
+CI_SCOPE_APP_ACTIONS = ('images', 'apps')
 # The service account's user manager (user@<uid>.service, started by linger at boot) gets its own
 # PAM service. first-boot.py gives the account an initial password that must be changed at the first
 # desktop login (chage -d 0, login option A). Ubuntu's /etc/pam.d/systemd-user includes
@@ -121,7 +132,13 @@ def ci_scope_problem(scope, throwaway_vm):
 def scoped_first_boot_plan(plan, scope):
     """The first-boot plan of a CI-scoped image: only the user steps whose release action it contains."""
     keep = CI_SCOPES[scope]['first_boot_release_actions']
-    steps = [s for s in plan['user_steps'] if s.get('builtin') or s.get('release_action') in keep]
+    apps = CI_SCOPES[scope].get('apps')
+    steps = []
+    for step in plan['user_steps']:
+        if step.get('builtin') or step.get('release_action') in keep:
+            if apps and step.get('release_action') in CI_SCOPE_APP_ACTIONS:
+                step = dict(step, args=['--apps', *apps])
+            steps.append(step)
     return dict(plan, user_steps=steps, ci_scope=scope)
 
 
@@ -187,6 +204,9 @@ class Build:
             command += ['--address', self.args.address]
         if step['action'] == 'cockpit' and self.args.brand:
             command += ['--brand', self.args.brand]
+        apps = CI_SCOPES[self.ci_scope].get('apps') if self.ci_scope is not None else None
+        if apps and step['action'] in CI_SCOPE_APP_ACTIONS:
+            command += ['--apps', *apps]
         return [command]
 
     def remote_package(self, step):

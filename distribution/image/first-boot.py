@@ -432,6 +432,8 @@ class FirstBoot:
         command = ['python3', self.user_repo() / 'distribution/installer/woow-release.py', entry['release_action']]
         if entry.get('address'):
             command += ['--address', address]
+        # extra installer options of the plan entry (a CI-scoped image names its packages: --apps ...)
+        command += [str(arg) for arg in entry.get('args', [])]
         logs = self.user_path(lib.USER_STATE + '/logs')
         logs.mkdir(parents=True, exist_ok=True)
         log_path = logs / f'{number:02d}-{entry["id"]}.log'
