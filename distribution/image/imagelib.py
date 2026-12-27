@@ -64,6 +64,16 @@ FORBIDDEN_TEST_ROOTS = {'/', '/home', '/etc', '/var', '/usr', '/root', '/boot', 
 GATE_DROPIN = '05-woow-first-boot-gate.conf'
 ACCOUNT_DROPIN = '10-woow-account-gate.conf'
 
+# Release setting "ssh" in first-boot-plan.json (decided 2026-12-27): delivered
+# devices have no SSH. seal.py masks both units in the sealed tree, first boot
+# creates no host keys. The openssh-server package stays installed.
+SSH_UNITS = ('ssh.service', 'ssh.socket')
+SSH_SETTINGS = ('off', 'on')
+# GPT type of the EFI system partition: the only FAT partition the image may carry.
+ESP_TYPE = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+# GPT type of a BIOS boot partition (GRUB's core image on a GPT disk): copied as it is.
+BIOS_BOOT_TYPE = '21686148-6449-6E6F-744E-656564454649'
+
 # Patterns for values that must never be inside an image or a public report.
 # Matches are reported by pattern name and file path only, never by value.
 SECRET_PATTERNS = {
@@ -86,6 +96,10 @@ HOST_DETAIL_PATTERNS = {
     'email': re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'),
     'home-path': re.compile(r'(?<![\w.-])/(?:home|Users)/[A-Za-z0-9._-]+'),
 }
+# Optional deny list of this machine's own names (host names, nicknames, domains), comma-separated in
+# this environment variable. It is local only: read at every check, never written into the repository,
+# matched case-insensitively as plain text and reported by its position in the list, never by value.
+HOST_DENYLIST_ENV = 'WOOW_HOST_DENYLIST'
 
 
 class Refusal(Exception):
@@ -184,6 +198,61 @@ def expand(root, pattern, home):
     if any(ch in rel for ch in '*?['):
         return sorted(base.glob(rel))
     return [base / rel]
+
+
+def resolve_in_root(root, path, limit=40):
+    """Where path leads inside root, following symlinks the way the device sees them.
+
+    An absolute link target starts at root and '..' never climbs above it, so the
+    result is always inside root. None when the path does not exist, is not under
+    root, or its links loop or chain more than limit times.
+    """
+    base = Path(root)
+    try:
+        parts = list(Path(path).relative_to(base).parts)
+    except ValueError:
+        return None
+    current, hops = base, 0
+    while parts:
+        part = parts.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            current = current.parent if current != base else base
+            continue
+        candidate = current / part
+        if candidate.is_symlink():
+            hops += 1
+            if hops > limit:
+                return None
+            target = os.readlink(candidate)
+            if target.startswith('/'):
+                current = base
+            parts = [p for p in Path(target).parts if p != '/'] + parts
+            continue
+        if not os.path.lexists(candidate):
+            return None
+        current = candidate
+    return current
+
+
+def ssh_setting(plan=None, seal=None):
+    """'off' (delivered devices have no SSH, the default) or 'on'.
+
+    The seal record wins, because it says what seal.py did to this disk; then the
+    release setting in first-boot-plan.json. Anything but exactly 'on' is 'off'.
+    """
+    if isinstance(seal, dict) and seal.get('ssh') in SSH_SETTINGS:
+        return seal['ssh']
+    setting = plan.get('ssh') if isinstance(plan, dict) else None
+    value = setting.get('delivered_devices') if isinstance(setting, dict) else None
+    return 'on' if value == 'on' else 'off'
+
+
+def ssh_masked(root, unit):
+    """True when the unit is masked in the tree itself: /etc/systemd/system/<unit> links to /dev/null."""
+    path = under(root, 'etc/systemd/system/' + unit)
+    return path.is_symlink() and os.readlink(path) == '/dev/null'
 
 
 def exists(path):
@@ -357,12 +426,27 @@ def scan_secret_patterns(path, limit=1024 * 1024):
     return sorted(name for name, pattern in SECRET_PATTERNS.items() if pattern.search(data))
 
 
+def host_denylist(environ=None):
+    """Entries of the local deny list (WOOW_HOST_DENYLIST, comma-separated); blank entries are ignored."""
+    raw = (os.environ if environ is None else environ).get(HOST_DENYLIST_ENV) or ''
+    return [entry.strip() for entry in raw.split(',') if entry.strip()]
+
+
 def host_detail_findings(text, extra=()):
-    """Names of host-detail patterns (and literal extra values) present in text."""
+    """Names of what must not leave this machine and is present in text, never the values themselves.
+
+    Host-detail patterns, secret patterns (tokens and private keys, SECRET_PATTERNS), literal extra
+    values (reported by their label) and the entries of the local deny list (reported as
+    'local-denylist-<n>', n counted from 1 in WOOW_HOST_DENYLIST).
+    """
     found = sorted(name for name, pattern in HOST_DETAIL_PATTERNS.items() if pattern.search(text))
+    data = text.encode('utf-8', 'replace')
+    found += sorted(name for name, pattern in SECRET_PATTERNS.items() if pattern.search(data))
     for label, value in extra:
         if value and value in text:
             found.append(label)
+    folded = text.casefold()
+    found += [f'local-denylist-{number}' for number, entry in enumerate(host_denylist(), 1) if entry.casefold() in folded]
     return found
 
 

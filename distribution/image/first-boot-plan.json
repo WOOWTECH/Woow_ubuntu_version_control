@@ -10,8 +10,11 @@
     "show_on_login_screen": true,
     "note": "The service account gets a new random password that must be changed at the first login. It is stored root-only in the handover file and shown on the local login screen until it is changed."
   },
+  "ssh": {
+    "delivered_devices": "off",
+    "note": "Release setting, decided 2026-12-27: delivered devices have no SSH; maintenance goes through the Cockpit terminal, RustDesk or Tailscale. \"off\": seal.py masks ssh.service and ssh.socket in the sealed tree and keeps the openssh-server package; first boot creates no SSH host keys and never unmasks SSH. \"on\": seal leaves SSH alone and first boot creates new host keys. golden-image.md explains how an engineer turns SSH on for one device later."
+  },
   "identity": {
-    "ssh_host_keys": true,
     "snakeoil_certificate": true,
     "rustdesk_password": true
   },

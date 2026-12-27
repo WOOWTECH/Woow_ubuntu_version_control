@@ -3,10 +3,16 @@
 
 Stops the services, removes every per-device identity, login, service secret,
 log and history listed in seal-manifest.json, keeps the images and unit files,
-adds first-boot and account gates, enables the first-boot units and writes the
-seal record. It runs only on the machine that build.py marked as the build
-machine (--root /), or on a fake tree marked for tests. --dry-run lists the
-actions and changes nothing.
+adds first-boot and account gates, enables the first-boot units, masks SSH for
+delivered devices (release setting "ssh" in first-boot-plan.json, default off)
+and writes the seal record. It runs only on the machine that build.py marked as
+the build machine (--root /), or on a fake tree marked for tests. --dry-run
+lists the actions and changes nothing.
+
+SSH is masked in the tree itself (links to /dev/null), never through systemctl:
+an SSH session that runs seal keeps working until the power-off, but the sealed
+disk and every device made from it start without SSH. Seal is therefore the
+last step that may run over SSH on the build machine.
 
 Deleting a file does not erase its old disk blocks; capture.py takes care of
 that by copying ext4 file systems with e2image (free blocks become zeros). Swap
@@ -118,6 +124,15 @@ class Sealer:
         if problem is None:
             return 'test-tree'
         raise lib.Refusal('--root must be / on the marked build machine, or a test tree (' + problem + '). Nothing was changed.')
+
+    def ssh_mode(self):
+        """The release setting for SSH on delivered devices: 'off' (the default) or 'on'."""
+        setting = self.plan.get('ssh', {'delivered_devices': 'off'})
+        value = setting.get('delivered_devices') if isinstance(setting, dict) else None
+        if value not in lib.SSH_SETTINGS:
+            raise lib.Refusal("first-boot-plan.json: ssh.delivered_devices must be 'off' or 'on', not "
+                              f'{value!r}. Nothing was changed.')
+        return value
 
     def check_inside(self, path):
         """Every write stays inside the root, also when a parent folder is a symlink."""
@@ -431,6 +446,30 @@ class Sealer:
                     link.parent.mkdir(parents=True, exist_ok=True)
                     link.symlink_to('/etc/systemd/system/' + unit)
 
+    def ssh_off(self, mode):
+        """Delivered devices have no SSH (release setting, decided 2026-12-27).
+
+        Masks ssh.service and ssh.socket in the tree itself, as links to /dev/null,
+        also on the build machine: never through systemctl, so the SSH session that
+        runs seal keeps working until the power-off. The openssh-server package
+        stays installed, so an engineer can turn SSH on for one device later
+        (golden-image.md). A local copy of either unit is replaced by the mask.
+        """
+        if mode != 'off':
+            return
+        for unit in lib.SSH_UNITS:
+            if lib.ssh_masked(self.root, unit):
+                continue
+            link = lib.under(self.root, 'etc/systemd/system/' + unit)
+            self.check_inside(link)
+            self.actions.setdefault('ssh-off', []).append(self.rel(link))
+            if self.dry_run:
+                continue
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if lib.exists(link):
+                lib.remove(link)
+            link.symlink_to('/dev/null')
+
     def kept(self):
         report = {}
         for item in self.manifest['keep']:
@@ -440,6 +479,7 @@ class Sealer:
 
     def run(self, confirmed=False):
         mode = self.authorize(confirmed)
+        ssh = self.ssh_mode()
         image_meta = lib.under(self.root, 'etc/woow-image/image.json')
         image = lib.load_json(image_meta) if image_meta.is_file() else {}
         progress = lib.under(self.root, IN_PROGRESS)
@@ -473,7 +513,8 @@ class Sealer:
         self.lock_accounts()
         self.gates()
         self.enable_first_boot()
-        record.update({'state': 'sealed', 'sealed_utc': lib.utc_now(),
+        self.ssh_off(ssh)
+        record.update({'state': 'sealed', 'sealed_utc': lib.utc_now(), 'ssh': ssh,
                        'first_boot_gated_user_units': self.user_units(),
                        'first_boot_gated_system_units': self.manifest['first_boot_gate']['system_units'],
                        'account_gated_units': [g['unit'] for g in self.plan['account_gated']],
@@ -490,6 +531,9 @@ class Sealer:
         report = {'schema_version': lib.SCHEMA, 'tool': 'golden-image-seal', 'mode': mode, 'dry_run': self.dry_run,
                   'actions': self.actions if self.dry_run else {k: len(v) for k, v in self.actions.items()},
                   'kept': kept, 'warnings': self.warnings, 'canary_recorded': bool(record.get('canary')),
+                  'ssh': ('off: ssh.service and ssh.socket are masked; after the power-off this disk and every '
+                          'device made from it start without SSH' if ssh == 'off' else
+                          'on: release setting keeps SSH; first boot creates new host keys'),
                   'next': 'power off, boot the live USB, run verify.py static, then capture.py capture'}
         if self.dry_run:
             report['commands'] = [' '.join(c) for c in self.runner.calls]

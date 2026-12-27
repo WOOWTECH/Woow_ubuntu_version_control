@@ -130,7 +130,9 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual((r / 'etc/machine-id').read_text().strip(), NEW_ID)
         self.assertEqual((r / 'etc/hostname').read_text().strip(), 'woow-' + NEW_ID[:6])
         self.assertIn('127.0.1.1\twoow-' + NEW_ID[:6], (r / 'etc/hosts').read_text())
-        self.assertTrue((r / 'etc/ssh/ssh_host_ed25519_key.pub').is_file())
+        # no SSH on delivered devices (release setting, the default): no host keys are made
+        self.assertEqual(list((r / 'etc/ssh').glob('ssh_host_*')), [])
+        self.assertEqual(self.runner.keygen, 0)
         handover = json.loads((r / fb.HANDOVER / 'device-handover.json').read_text())
         password = handover['initial_password']
         self.assertTrue(password and handover['rustdesk_id'] == '987654321' and handover['rustdesk_password'])
@@ -222,7 +224,7 @@ class FirstBootTests(unittest.TestCase):
         self.assertTrue((self.root / lib.FIRST_BOOT_DONE).is_file())
         self.assertEqual(self.runner.count('systemd-machine-id-setup'), 1)
         self.assertEqual(self.runner.count('chpasswd'), 1)
-        self.assertEqual(self.runner.keygen, 1)
+        self.assertEqual(self.runner.keygen, 0)  # SSH is off: no host keys, before or after the resume
         self.assertEqual(json.loads((self.root / fb.HANDOVER / 'device-handover.json').read_text())['initial_password'], first_password)
 
     def test_refuses_a_disk_that_is_not_a_sealed_image(self):
@@ -296,11 +298,62 @@ class FirstBootTests(unittest.TestCase):
             self.boot().identity()
 
     def test_build_ssh_keys_are_replaced(self):
+        self.set_ssh('on')  # only a release that keeps SSH makes host keys
         write(self.root, 'etc/ssh/ssh_host_ed25519_key', 'old private')
         write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 ' + BUILD_KEY.decode() + ' build\n')
         self.boot().identity()
         self.assertEqual(self.runner.keygen, 1)
         self.assertNotIn(BUILD_KEY.decode(), (self.root / 'etc/ssh/ssh_host_ed25519_key.pub').read_text())
+
+    def set_ssh(self, value):
+        path = self.root / lib.SEAL_RECORD
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), ssh=value)))
+
+    def test_ssh_off_first_boot_creates_no_host_keys_and_never_unmasks(self):
+        # seal.py masked both units in the image (links to /dev/null)
+        units = self.root / 'etc/systemd/system'
+        for unit in ('ssh.service', 'ssh.socket'):
+            os.symlink('/dev/null', units / unit)
+        for seal_value in (None, 'off'):
+            if seal_value:
+                self.set_ssh(seal_value)
+            results = self.boot().identity()
+            self.assertEqual(results['ssh'], 'off')
+            self.assertNotIn('ssh-host-keys', results)
+            self.assertFalse((self.root / lib.FIRST_BOOT_STEPS / 'ssh-host-keys.json').exists())
+            for step in ('machine-id', 'hostname', 'service-account'):
+                marker = self.root / lib.SYSTEM_STATE / f'first-boot/{step}.json'
+                if marker.exists():
+                    marker.unlink()
+            self.set_seal_state('sealed')
+        self.boot().run()
+        self.assertTrue((self.root / lib.FIRST_BOOT_DONE).is_file())
+        self.assertEqual(list((self.root / 'etc/ssh').glob('ssh_host_*')), [])
+        self.assertEqual(self.runner.keygen, 0)
+        for unit in ('ssh.service', 'ssh.socket'):
+            self.assertEqual(os.readlink(units / unit), '/dev/null', unit)
+        touched = [c for c in self.runner.calls if any('ssh' in a or 'unmask' in a for a in c)]
+        self.assertEqual(touched, [])
+        # the first-boot code never builds an unmask command at all
+        source = (IMAGE / 'first-boot.py').read_text()
+        self.assertNotIn("'unmask'", source)
+        self.assertNotIn('"unmask"', source)
+
+    def test_a_release_that_keeps_ssh_gets_new_host_keys(self):
+        self.set_ssh('on')
+        results = self.boot().identity()
+        self.assertEqual(results['ssh-host-keys'], 'ran')
+        self.assertEqual(self.runner.keygen, 1)
+        self.assertTrue((self.root / 'etc/ssh/ssh_host_ed25519_key.pub').is_file())
+        # the plan's setting counts when the seal record names none
+        path = self.root / lib.SEAL_RECORD
+        record = json.loads(path.read_text())
+        record.pop('ssh')
+        record['state'] = 'sealed'
+        path.write_text(json.dumps(record))
+        plan = dict(self.plan, ssh={'delivered_devices': 'on'})
+        self.assertEqual(lib.ssh_setting(plan, record), 'on')
+        self.assertEqual(lib.ssh_setting(self.plan, record), 'off')
 
     def test_cloned_rustdesk_id_is_refused(self):
         self.runner.rustdesk_id = '123456789'
