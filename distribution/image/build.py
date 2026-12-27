@@ -10,7 +10,7 @@ import argparse
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import subprocess
@@ -37,6 +37,11 @@ USER_REPO = '.local/share/woow-image/repo'
 SUDOERS_BUILD = '/etc/sudoers.d/woow-image-build'
 # sudo skips files whose name contains a dot: the checked rule is installed here, then renamed into place.
 SUDOERS_BUILD_STAGED = '/etc/sudoers.d/.woow-image-build.partial'
+# Vendor packages, by build-plan step kind: the provenance.json section that pins each one (never
+# platform_packages). remote: the remote-access packages; vendor: other vendor packages (Node.js 20).
+VENDOR_SECTIONS = {'remote': 'remote_access', 'vendor': 'vendor_packages'}
+# The only folders an apt repository file of a vendor package is installed into (directly, no subfolder).
+APT_REPOSITORY_DIRS = ('/etc/apt/sources.list.d', '/usr/share/keyrings')
 UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service',
          'woow-first-login-check.service', 'woow-first-login-check.timer')
 # Steps that may run before this machine carries the build marker.
@@ -102,6 +107,14 @@ def load_provenance(lock_path):
     """The release's provenance.json next to its lock ({} when the release has none)."""
     path = Path(lock_path).parent / 'provenance.json'
     return lib.load_json(path) if path.is_file() else {}
+
+
+def apt_repository_path(path):
+    """True for a file directly in one of APT_REPOSITORY_DIRS: no other folder, no subfolder, no '..'."""
+    if not isinstance(path, str):
+        return False
+    pure = PurePosixPath(path)
+    return str(pure.parent) in APT_REPOSITORY_DIRS and pure.name not in ('', '.', '..')
 
 
 def git(*args):
@@ -225,20 +238,27 @@ class Build:
         return [command]
 
     def remote_package(self, step):
-        return self.provenance.get('remote_access', {}).get('packages', {}).get(step.get('package'))
+        return self.provenance.get(self.vendor_section(step), {}).get('packages', {}).get(step.get('package'))
+
+    @staticmethod
+    def vendor_section(step):
+        """The provenance.json section that pins this step's vendor package (remote_access by default)."""
+        return VENDOR_SECTIONS.get(step.get('kind', 'remote'), 'remote_access')
 
     def remote_problem(self, step):
         entry = self.remote_package(step)
         if not entry:
-            return f'provenance.json of release {self.release} has no remote_access entry for {step.get("package")}'
+            return f'provenance.json of release {self.release} has no {self.vendor_section(step)} entry for {step.get("package")}'
         repository = entry.get('apt_repository', {}).get('files', [])
         for item in [entry, *repository]:
+            # type(...) is int: a JSON true is a Python bool, which isinstance(..., int) would accept as size 1
             if not (str(item.get('url', '')).startswith('https://') and
                     re.fullmatch('[0-9a-f]{64}', str(item.get('sha256', ''))) and
-                    isinstance(item.get('size'), int) and item['size'] > 0):
+                    type(item.get('size')) is int and item['size'] > 0):
                 return f'{step.get("package")}: every file needs an https URL, a SHA-256 and a size in provenance.json'
-        if any(not str(item.get('path', '')).startswith('/') for item in repository):
-            return f'{step.get("package")}: every apt repository file needs its absolute install path'
+        if not all(apt_repository_path(item.get('path')) for item in repository):
+            return (f'{step.get("package")}: every apt repository file needs its install path, a file directly in '
+                    + ' or '.join(APT_REPOSITORY_DIRS))
         return None
 
     def fetch(self, item, staged):
@@ -247,7 +267,8 @@ class Build:
                 '--output', staged]
 
     def remote_commands(self, step):
-        """Remote-access packages from provenance.json remote_access (never platform_packages).
+        """Vendor packages from provenance.json (never platform_packages): remote_access for the
+        remote-access packages (kind remote), vendor_packages for the others (kind vendor, Node.js 20).
 
         Every file is checked against its recorded size and SHA-256 before it is
         installed: apt-get only ever sees a vendor package whose digest equals the
@@ -269,7 +290,7 @@ class Build:
         return commands
 
     def commands(self, step):
-        if step['kind'] == 'remote':
+        if step['kind'] in VENDOR_SECTIONS:
             return self.remote_commands(step) if not self.blocked(step) else []
         if step['kind'] == 'release':
             return self.release_command(step)
@@ -296,7 +317,7 @@ class Build:
     def blocked(self, step):
         if step.get('status') == 'pending-new-lock':
             return 'pending-new-lock: ' + step.get('repo', step['id']) + ' has no pinned installer in release ' + self.release
-        if step['kind'] == 'remote':
+        if step['kind'] in VENDOR_SECTIONS:
             problem = self.remote_problem(step)
             if problem:
                 return 'not pinned: ' + problem

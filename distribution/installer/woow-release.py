@@ -33,6 +33,18 @@ PROVENANCE = json.loads(_provenance_file.read_text()) if _provenance_file.is_fil
 # Claude Code and Codex at the release's versions, installed over the native
 # installer's own pins (see install_native_clis). Empty: keep the installer's pins.
 NATIVE_CLIS = PROVENANCE.get('native', {}).get('cli_pins', {}).get('packages', {})
+# The release's Node.js (provenance.json vendor_packages): the golden-image build installs it from its
+# vendor (build-plan step vendor-nodejs) before the platform step. It provides node and npm and conflicts
+# with Ubuntu's npm, so platform_install leaves Ubuntu's nodejs and npm out once it is installed.
+VENDOR_NODEJS = PROVENANCE.get('vendor_packages', {}).get('packages', {}).get('nodejs')
+UBUNTU_NODE_PACKAGES = ('nodejs', 'npm')
+# An image build: the golden-image build marks its machine (build.py mark-build-machine, imagelib.BUILD_MARKER)
+# and writes the image record (build.py install-first-boot), which a device made from the image keeps. There
+# verify requires the vendor packages the build installs; after a direct apply it only reports them.
+IMAGE_BUILD_FILES = (Path('/etc/woow-image/build-machine.json'), Path('/etc/woow-image/image.json'))
+PLATFORM_APT_PACKAGES = ('podman', 'uidmap', 'slirp4netns', 'fuse-overlayfs', 'dbus-user-session', 'git', 'curl', 'jq',
+                         'openssl', 'zstd', 'age', 'rsync', 'python3', 'python3-venv', 'nodejs', 'npm', 'build-essential',
+                         'tmux', 'xz-utils', 'unzip', 'iproute2')
 STATE = Path.home() / '.local/state/woow-release' / RELEASE
 SOURCES = STATE / 'sources'
 QDIR = Path.home() / '.config/containers/systemd'
@@ -67,6 +79,7 @@ PI_MODE_STATE = Path('/etc/woowtech-cockpit/pi-web-mode.json')  # what deploy.py
 PI_PUBLIC_UNIT = 'woowtech-piweb-gateway-public.service'
 PI_VPN_PROXY = 'woow-pi-vpn-proxy'
 PI_VPN_PROXY_SOURCE = Path('/usr/local/share/woowtech-cockpit/pi-web/woow-pi-vpn-proxy.container')
+PI_VPN_NGINX = Path('/etc/woowtech-cockpit/pi-web/vpn-nginx.conf')  # deploy.py renders it (0644); the proxy mounts it
 # Retired upstream (Cockpit 2026.12.09.1): deploy.py refuses to apply while either is active.
 LEGACY_PI_UNITS = ('woowtech-piweb-gateway.service', 'woowtech-piweb-gateway-vpn.service')
 PWA_DIR = Path.home() / '.local/share/woowtech-cockpit-pwa'
@@ -140,15 +153,58 @@ def platform_install():
     run(['sudo', 'install', '-D', '-m', '0644', ROOT / 'overlays/user-manager.conf', f'/etc/systemd/system/user@{os.getuid()}.service.d/woow-release.conf'])
     run(['sudo', 'systemctl', 'daemon-reload'])
     run(['sudo', 'apt-get', 'update'])
-    packages = ['podman', 'uidmap', 'slirp4netns', 'fuse-overlayfs', 'dbus-user-session', 'git', 'curl', 'jq', 'openssl', 'zstd', 'age', 'rsync', 'python3', 'python3-venv', 'nodejs', 'npm', 'build-essential', 'tmux', 'xz-utils', 'unzip', 'iproute2']
-    run(['sudo', 'apt-get', 'install', '-y', *packages])
-    run(['sudo', 'apt-get', 'install', '-y', *[k + '=' + v for k, v in LOCK['platform_packages'].items()]])
+    vendor_node = vendor_nodejs_installed()
+    if VENDOR_NODEJS and not vendor_node:
+        print(f'The release Node.js (nodejs {VENDOR_NODEJS["version"]}, golden-image build step vendor-nodejs) is not '
+              'installed: installing Ubuntu nodejs and npm instead, so this device cannot get a cloudflare Pi entrance.',
+              flush=True)
+    run(['sudo', 'apt-get', 'install', '-y', *platform_apt_install(vendor_node)])
     run(['sudo', 'apt-mark', 'hold', *LOCK['platform_packages']])
     run(['sudo', 'loginctl', 'enable-linger', output(['id', '-un'])])
     run(['systemctl', '--user', 'start', 'podman.socket'])
     run(['systemctl', '--user', 'enable', 'podman.socket'])
     run(['sudo', 'bash', ROOT / 'installer/ensure-swap.sh'])
     (STATE / 'packages.txt').write_text(output(['dpkg-query', '-W', '-f=${Package}\t${Version}\n']) + '\n')
+
+def platform_apt_packages(vendor_node):
+    """The platform step's Ubuntu packages: without Ubuntu's nodejs and npm when the release's Node.js is installed.
+    It provides both; with Ubuntu's npm in the same apt-get run, apt does not replace it but refuses the whole run
+    with unmet dependencies ('Unable to correct problems, you have held broken packages', build-lock-vendor-pins.yml)."""
+    return [p for p in PLATFORM_APT_PACKAGES if not (vendor_node and p in UBUNTU_NODE_PACKAGES)]
+
+def platform_apt_install(vendor_node, lock=None):
+    """apt-get install arguments of the platform step: the Ubuntu packages, and every platform package of the lock at
+    its exact version, in one run. podman pulls netavark and aardvark-dns (container networking) as dependencies;
+    pinned in the same run, apt never installs another candidate of them first, which a later pinned run could not
+    replace (apt-get -y refuses a downgrade)."""
+    pins = (LOCK if lock is None else lock)['platform_packages']
+    return [p for p in platform_apt_packages(vendor_node) if p not in pins] + [k + '=' + v for k, v in pins.items()]
+
+def installed_version(package):
+    """The version of an installed Debian package, or None (also for a removed package that left its configuration)."""
+    query = subprocess.run(['dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', package], capture_output=True, text=True)
+    status, _, version = query.stdout.strip().partition(' ')
+    return version if query.returncode == 0 and status == 'installed' and version else None
+
+def vendor_nodejs_installed(pin=None):
+    """True when the nodejs package of the release (provenance.json vendor_packages) is the installed one."""
+    pin = VENDOR_NODEJS if pin is None else pin
+    return bool(pin) and installed_version('nodejs') == pin['version']
+
+def platform_status(lock=None):
+    """Each locked platform package's installed version and whether it is the locked one; True when all are held."""
+    lock = LOCK if lock is None else lock
+    packages = {}
+    for package, expected in lock['platform_packages'].items():
+        query = subprocess.run(['dpkg-query', '-W', '-f=${Version}', package], capture_output=True, text=True)
+        packages[package] = {'version': query.stdout.strip(), 'matches': query.returncode == 0 and query.stdout.strip() == expected}
+    holds = subprocess.run(['apt-mark', 'showhold'], capture_output=True, text=True)
+    return packages, holds.returncode == 0 and set(lock['platform_packages']).issubset(holds.stdout.splitlines())
+
+def image_build_file(files=None):
+    """The file that makes this machine an image build (IMAGE_BUILD_FILES), or None after a direct apply."""
+    return next((path for path in (IMAGE_BUILD_FILES if files is None else files)
+                 if path.exists() or path.is_symlink()), None)
 
 def mcp_checkouts(lock=None):
     """Each MCP product's checkout: the commit its locked admin image was built from.
@@ -505,6 +561,12 @@ def install_native_clis(log, pins=None, native_root=None):
     npm lockfile it was installed from on the reference machine: the committed
     files must match the SHA-256 in provenance.json, and npm ci checks every
     package tarball against the lockfile's sha512 integrity before installing.
+
+    install.sh keeps its default stages, clis included: the CLIs are downloaded
+    twice (the installer pins, then these), and install.sh run by itself puts
+    its older pins back (verify reports that; rerun native). Leaving the clis
+    stage out would need an explicit stage list, which would have to repeat
+    install.sh's own choice of its optional Antigravity stage.
     """
     pins = NATIVE_CLIS if pins is None else pins
     native_root = Path.home() / '.local/share/pi-agent' if native_root is None else native_root
@@ -532,7 +594,10 @@ def install_native_clis(log, pins=None, native_root=None):
         for musl in prefix.glob('node_modules/*/*-linux-*-musl'):
             shutil.rmtree(musl)
         installed = json.loads((prefix / 'node_modules' / pin['package'] / 'package.json').read_text()).get('version')
-        query = subprocess.run([prefix / 'node_modules/.bin' / pin['bin'], '--version'], capture_output=True, text=True, timeout=120)
+        # With the native Node first on PATH, as for npm ci: a CLI started by '#!/usr/bin/env node' (codex) must not
+        # depend on whatever node the system has.
+        query = subprocess.run([prefix / 'node_modules/.bin' / pin['bin'], '--version'], capture_output=True, text=True,
+                               timeout=120, env=env)
         found = re.search(r'\d+\.\d+\.\d+', query.stdout)
         if installed != pin['version'] or query.returncode or not found or found[0] != pin['version']:
             raise SystemExit(f'{name} is not {pin["version"]} after npm ci; see private native-pi.log')
@@ -588,7 +653,9 @@ def pi_entrance(path=None):
         data = None if path.is_symlink() else json.loads(path.read_text())
     except ValueError:
         data = None
-    keys = PI_ENTRANCE_KEYS.get(data.get('mode')) if isinstance(data, dict) else None
+    mode = data.get('mode') if isinstance(data, dict) else None
+    # a mode that is not a string (a list, for example) is refused like an unknown one, never looked up
+    keys = PI_ENTRANCE_KEYS.get(mode) if isinstance(mode, str) else None
     origins = [data.get(k) for k in ('cockpit_origin', 'vpn_origin') if k in data] if keys else []
     if (keys is None or not set(data) <= keys or 'cockpit_origin' not in data
             or (data['mode'] == 'vpn' and 'vpn_origin' not in data)
@@ -616,8 +683,21 @@ def deployed_pi_mode(state=None):
         mode = json.loads(state.read_text()).get('mode')
     except (ValueError, AttributeError):
         mode = None
-    if state.is_symlink() or mode not in PI_ENTRANCE_KEYS:
+    if state.is_symlink() or not isinstance(mode, str) or mode not in PI_ENTRANCE_KEYS:
         raise SystemExit(f'{state} is not a Pi entrance state that deploy.py writes; nothing was changed.')
+    return mode
+
+def installed_pwa_mode(receipt):
+    """The Pi mode of the installed PWA from its receipt (pwa-gateway/install.sh), or None when it has none."""
+    if not receipt.exists() and not receipt.is_symlink():
+        return None
+    try:
+        mode = None if receipt.is_symlink() else json.loads(receipt.read_text()).get('mode')
+    except (ValueError, AttributeError, OSError):
+        mode = None
+    if not isinstance(mode, str) or mode not in PI_ENTRANCE_KEYS:
+        raise SystemExit(f'{receipt} is not a PWA receipt that pwa-gateway/install.sh writes (mode cloudflare or vpn). '
+                         'Move it away and rerun to install the PWA again in vpn mode. Nothing was changed.')
     return mode
 
 def pwa_mode(entrance, deployed, receipt=None):
@@ -629,9 +709,10 @@ def pwa_mode(entrance, deployed, receipt=None):
     if deployed and not entrance:
         raise SystemExit(f'This device has a {deployed} Pi entrance but no {PI_ENTRANCE.name}; write it again with '
                          'the same mode and origins, then rerun. Nothing was changed.')
+    if entrance:
+        return entrance['mode']  # the device's choice wins over an installed PWA
     receipt = PWA_DIR / 'pi-web-mode.json' if receipt is None else Path(receipt)
-    installed = json.loads(receipt.read_text()).get('mode') if receipt.is_file() else None
-    return (entrance or {}).get('mode') or installed or 'vpn'
+    return installed_pwa_mode(receipt) or 'vpn'
 
 def public_node_problem(node=Path('/usr/bin/node')):
     """deploy.py runs the public gateway with /usr/bin/node and refuses anything older than Node.js 20."""
@@ -642,11 +723,22 @@ def public_node_problem(node=Path('/usr/bin/node')):
     major = re.fullmatch(r'v(\d+)\.\d+\.\d+', found)
     if major and int(major[1]) >= 20:
         return None
+    release = (f'nodejs {VENDOR_NODEJS["version"]} from provenance.json vendor_packages (golden-image build step '
+               'vendor-nodejs)') if VENDOR_NODEJS else 'a newer nodejs package'
     return (f'The cloudflare Pi entrance runs its gateway with {node}, which must be Node.js 20 or later (found '
-            f'{found or "none"}; Ubuntu 24.04 ships 18). Install a newer nodejs package first. Nothing was changed.')
+            f'{found or "none"}; Ubuntu 24.04 ships 18). Install {release} first. Nothing was changed.')
 
-def install_pi_vpn_proxy(source=None):
-    """deploy.py's VPN proxy Quadlet, run on the image the lock already has for the PWA (by ID, no pull)."""
+def pi_vpn_proxy_files(unit=None, config=None):
+    """sha256 of the VPN proxy's user Quadlet and of the vpn-nginx.conf it mounts (None for a missing file)."""
+    paths = (QDIR / (PI_VPN_PROXY + '.container') if unit is None else Path(unit),
+             PI_VPN_NGINX if config is None else Path(config))
+    return tuple(digest(path) if path.is_file() else None for path in paths)
+
+def install_pi_vpn_proxy(source=None, before=None):
+    """deploy.py's VPN proxy Quadlet, run on the image the lock already has for the PWA (by ID, no pull).
+
+    before: pi_vpn_proxy_files() taken before deploy.py ran. The proxy is restarted only when its unit or
+    vpn-nginx.conf changed since then (None: treated as changed); otherwise a running proxy is left alone."""
     source = PI_VPN_PROXY_SOURCE if source is None else Path(source)
     text = source.read_text()
     pwa = LOCK['containers']['woow-cockpit-pwa']
@@ -659,8 +751,12 @@ def install_pi_vpn_proxy(source=None):
     QDIR.mkdir(parents=True, exist_ok=True)
     (QDIR / (PI_VPN_PROXY + '.container')).write_text(text)
     run(['systemctl', '--user', 'daemon-reload'])
-    # On a golden-image device the unit waits for its account marker (first-boot-plan.json, piweb-vpn).
-    run(['systemctl', '--user', 'start', PI_VPN_PROXY + '.service'])
+    # A running proxy keeps the unit and the nginx file it started with (deploy.py replaces vpn-nginx.conf, which
+    # the container mounts): after a change (new origins, a new image) it is restarted, which also starts a stopped
+    # one. Without a change, start leaves a running proxy alone and starts a stopped one. On a golden-image device
+    # the unit waits for its account marker (first-boot-plan.json, piweb-vpn).
+    changed = before is None or pi_vpn_proxy_files() != tuple(before)
+    run(['systemctl', '--user', 'restart' if changed else 'start', PI_VPN_PROXY + '.service'])
 
 def cockpit(address, selection=None, presentation_only=False):
     branded = selection is not None and selection['mode'] in ('production', 'development')
@@ -703,12 +799,14 @@ def cockpit(address, selection=None, presentation_only=False):
     run(['sudo', 'env', 'PYTHONDONTWRITEBYTECODE=1', 'python3', repo / 'scripts/manage.py', 'verify'], env=env)
     run(['bash', repo / 'pwa-gateway/install.sh', '--pi-web-mode', mode], env=env)
     if entrance:
+        # the proxy's unit and nginx file as they are before deploy.py: it is restarted only when either changes
+        proxy_before = pi_vpn_proxy_files() if entrance['mode'] == 'vpn' else None
         # deploy.py renders every file from the pinned templates, the brand and this device's origins
         # (also on a brand change), and refuses before writing while another mode or a legacy unit is active.
         run(['sudo', 'env', 'PYTHONDONTWRITEBYTECODE=1', 'BRAND=' + brand, 'bash', repo / 'pi-web-integration/install.sh',
              *deploy_args(entrance), '--pwa-config', PWA_DIR / 'nginx.conf', '--apply'], env=env)
         if entrance['mode'] == 'vpn':
-            install_pi_vpn_proxy()
+            install_pi_vpn_proxy(before=proxy_before)
     else:
         print(f'No Pi entrance configured for this device ({PI_ENTRANCE.name}); Cockpit shows no Pi page until one '
               'is set up (cloudflare or vpn).', flush=True)
@@ -729,7 +827,7 @@ def verify_presentation(repo, selection, system_root=Path('/'), home=None, entra
         raise ValueError('Cockpit PWA Quadlet differs from its locked source')
     pwa = home / '.local/share/woowtech-cockpit-pwa'
     receipt = json.loads((pwa / 'pi-web-mode.json').read_text()) if (pwa / 'pi-web-mode.json').is_file() else {}
-    mode = receipt.get('mode')
+    mode = receipt.get('mode') if isinstance(receipt, dict) else None
     if mode not in ('cloudflare', 'vpn') or (deployed and mode != deployed) or (entrance and mode != entrance['mode']):
         raise ValueError('Installed Cockpit PWA has no receipt for the Pi mode of this device')
     with tempfile.TemporaryDirectory(prefix='brand-check-', dir=STATE) as temp:
@@ -782,7 +880,7 @@ def pi_entrance_status():
     try:
         entrance = pi_entrance()
         deployed = deployed_pi_mode()
-    except (SystemExit, ValueError, OSError) as error:
+    except (SystemExit, ValueError, OSError, TypeError) as error:
         return {'passed': False, 'error': str(error)}
     status = {'configured': entrance['mode'] if entrance else None, 'deployed': deployed,
               'legacy_units_active': [unit for unit in LEGACY_PI_UNITS if unit_active(unit)]}
@@ -847,14 +945,22 @@ def verify(selection=None, allow_development=False):
     plugin_installer = native_root / 'plugins/pi-omnigent-plugin/src/installer.mjs'
     overlay_record = json.loads(overlay.read_text()) if overlay.is_file() else {}
     result['native_startup_overlay_matches'] = plugin_installer.is_file() and overlay_record.get('probe_timeout_ms') == 30000 and overlay_record.get('installed_sha256') == digest(plugin_installer)
-    result['platform_packages'] = {}
-    for package, expected in LOCK['platform_packages'].items():
-        query = subprocess.run(['dpkg-query', '-W', '-f=${Version}', package], capture_output=True, text=True)
-        result['platform_packages'][package] = {'version': query.stdout.strip(), 'matches': query.returncode == 0 and query.stdout.strip() == expected}
-    holds = subprocess.run(['apt-mark', 'showhold'], capture_output=True, text=True)
+    result['platform_packages'], platform_held = platform_status()
+    # The release's Node.js (vendor_packages). Required on an image build (build-plan step vendor-nodejs installs
+    # it): missing or another version fails. Only reported after a direct apply: such a machine keeps Ubuntu's
+    # nodejs 18 and still passes; only a cloudflare Pi entrance needs Node.js 20, and cockpit refuses that
+    # entrance before any change (public_node_problem).
+    image_build = image_build_file()
+    result['image_build'] = str(image_build) if image_build else None
+    result['vendor_packages'] = {}
+    if VENDOR_NODEJS:
+        found = installed_version('nodejs')
+        result['vendor_packages']['nodejs'] = {'version': found, 'release': VENDOR_NODEJS['version'],
+                                               'matches': found == VENDOR_NODEJS['version'],
+                                               'required': image_build is not None}
     policy = Path('/etc/needrestart/conf.d/woow-release.conf')
     result['maintenance'] = {
-        'release_packages_held': holds.returncode == 0 and set(LOCK['platform_packages']).issubset(holds.stdout.splitlines()),
+        'release_packages_held': platform_held,
         'backup_restart_policy_matches': policy.is_file() and digest(policy) == digest(ROOT / 'overlays/needrestart-woow-release.conf'),
     }
     stop_budget = subprocess.run(['systemctl', 'show', f'user@{os.getuid()}.service', '-p', 'TimeoutStopUSec', '--value'], capture_output=True, text=True)
@@ -888,6 +994,7 @@ def verify(selection=None, allow_development=False):
     result['passed'] = result['passed'] and all(result['maintenance'].values())
     result['passed'] = result['passed'] and result['native_startup_overlay_matches']
     result['passed'] = result['passed'] and result['pi_entrance']['passed']
+    result['passed'] = result['passed'] and all(p['matches'] for p in result['vendor_packages'].values() if p['required'])
     result['branding'] = verify_brand(selection)
     result['runtime_passed'] = result['passed'] and result['branding']['passed']
     result['release_eligible'] = result['branding']['release_eligible']

@@ -16,6 +16,9 @@ NEW = 'const result = await run(command, args, { env, timeoutMs: 30_000 }); // W
 # default upstream (PROBE_TIMEOUT_MS in src/common.mjs); nothing is patched then.
 UPSTREAM_PROBE = 'const result = await run(command, args, { env, timeoutMs: probeTimeoutMs(env) });'
 UPSTREAM_DEFAULT = 'export const PROBE_TIMEOUT_MS = 30_000;'
+# The plugin versions whose upstream default was reviewed (the one native v0.2.27 pins). Any other
+# version is refused even when both lines above match: it needs its own review first.
+REVIEWED_UPSTREAM_DEFAULT = ('0.3.51-antigravity.0',)
 
 
 def main():
@@ -30,7 +33,8 @@ def main():
                 raise SystemExit('Omnigent dependency probe contract changed.')
             target.write_text(text.replace(OLD, NEW))
         source = 'release-overlay'
-    elif text.count(UPSTREAM_PROBE) == 1 and UPSTREAM_DEFAULT in (root / 'src/common.mjs').read_text():
+    elif (version in REVIEWED_UPSTREAM_DEFAULT and text.count(UPSTREAM_PROBE) == 1
+          and UPSTREAM_DEFAULT in (root / 'src/common.mjs').read_text()):
         source = 'upstream-default'
     else:
         raise SystemExit('Unreviewed Omnigent plugin version; startup overlay not applied.')

@@ -1,8 +1,9 @@
-"""Checks every committed release lock with the rules the installer applies to 2026.11.15-rc1.
+"""Checks every committed release lock with the rules the installer applies to its own release.
 
-Newer locks are not installed yet (woow-release.py still pins 2026.11.15-rc1), so these
-tests keep them honest until the installer switches: same shape, immutable references,
-provenance and brand material bound to the exact lock bytes, and no host details.
+woow-release.py installs 2026.12.27-rc1 (RELEASE); 2026.11.15-rc1 stays checked as the
+earlier validated release. Every lock gets the same rules: same shape, immutable
+references, provenance and brand material bound to the exact lock bytes, the vendor
+package pins, and no host details in the newer release files.
 """
 import hashlib
 import importlib.util
@@ -212,6 +213,69 @@ class ReleaseLocks(unittest.TestCase):
                 self.assertTrue(entry['proof'] and set(entry['proof']) <= set(provenance['proof_methods']))
                 # platform_install would apt-get install them without their vendor sources.
                 self.assertNotIn(name, lock['platform_packages'])
+
+    def test_nodejs_20_is_pinned_from_its_vendor_signed_index(self):
+        # deploy.py of the pinned Cockpit needs Node.js 20 or later at /usr/bin/node for a cloudflare
+        # Pi entrance; Ubuntu 24.04 ships 18. The image follows the reference machine's package.
+        lock = locks()['2026.12.27-rc1']
+        provenance = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())
+        node = provenance['vendor_packages']['packages']['nodejs']
+        self.assertEqual(set(provenance['vendor_packages']['packages']), {'nodejs'})
+        self.assertEqual((node['version'], node['architecture'], node['node_version']),
+                         ('20.20.2-1nodesource1', 'amd64', 'v20.20.2'))
+        index = node['apt_index']
+        self.assertEqual(index['repository'], 'https://deb.nodesource.com/node_20.x')
+        self.assertEqual((index['suite'], index['component']), ('nodistro', 'main'))
+        self.assertEqual(node['url'], index['repository'] + '/pool/main/n/nodejs/nodejs_20.20.2-1nodesource1_amd64.deb')
+        self.assertEqual(index['in_release']['url'], index['repository'] + '/dists/nodistro/InRelease')
+        self.assertEqual(index['packages_index']['path'], 'main/binary-amd64/Packages')
+        self.assertRegex(index['signing_key']['fingerprint'], r'^[0-9A-F]{40}$')
+        self.assertIn(index['signing_key']['fingerprint'], node['source'])
+        self.assertTrue(index['signing_key']['url'].startswith('https://deb.nodesource.com/'))
+        for item in (node, index['signing_key'], index['in_release'], index['packages_index']):
+            self.assertRegex(item['sha256'], r'^[a-f0-9]{64}$')
+        for item in (node, index['signing_key'], index['packages_index']):
+            self.assertIs(type(item['size']), int)
+            self.assertGreater(item['size'], 0)
+        self.assertIn('vendor-signed-index', node['proof'])
+        self.assertTrue(set(node['proof']) <= set(provenance['proof_methods']))
+        # the release platform step would install Ubuntu's nodejs 18 instead
+        self.assertNotIn('nodejs', lock['platform_packages'])
+        # the Node.js 20 gap is closed, so it is no phase-2 blocker any more
+        self.assertFalse([item for item in provenance['phase_2_blockers'] if 'Node.js 20' in item])
+
+    def test_netavark_and_aardvark_dns_are_platform_packages_from_the_ubuntu_signed_index(self):
+        # Container networking of every Podman package (added 2026-12-28): the versions the reference
+        # machine runs, from the Ubuntu archive, with the size and sha256 of its signed Packages index.
+        lock = locks()['2026.12.27-rc1']
+        provenance = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())
+        section = provenance['platform_packages']
+        self.assertEqual(set(section['packages']), {'netavark', 'aardvark-dns'})
+        self.assertEqual({k: lock['platform_packages'][k] for k in section['packages']},
+                         {'netavark': '1.4.0-4', 'aardvark-dns': '1.4.0-5'})
+        self.assertEqual(lock['platform_packages']['podman'], '4.9.3+ds1-1ubuntu0.2')
+        self.assertEqual(list(lock['platform_packages']), sorted(lock['platform_packages']))
+        index = section['apt_index']
+        self.assertEqual((index['repository'], index['suite'], index['component']),
+                         ('https://archive.ubuntu.com/ubuntu', 'noble', 'universe'))
+        self.assertEqual(index['in_release']['url'], index['repository'] + '/dists/noble/InRelease')
+        self.assertEqual(index['packages_index']['path'], 'universe/binary-amd64/Packages.xz')
+        self.assertEqual(index['signing_key']['fingerprint'], 'F6ECB3762474EDA9D21B7022871920D1991BC93C')
+        for item in (index['in_release'], index['packages_index']):
+            self.assertRegex(item['sha256'], r'^[a-f0-9]{64}$')
+        for name, entry in section['packages'].items():
+            with self.subTest(package=name):
+                self.assertEqual(entry['version'], lock['platform_packages'][name])
+                self.assertEqual(entry['architecture'], 'amd64')
+                first = name[0]
+                self.assertEqual(entry['url'], f'{index["repository"]}/pool/universe/{first}/{name}/'
+                                               f'{name}_{entry["version"]}_amd64.deb')
+                self.assertRegex(entry['sha256'], r'^[a-f0-9]{64}$')
+                self.assertIs(type(entry['size']), int)
+                self.assertGreater(entry['size'], 0)
+                self.assertIn(index['signing_key']['fingerprint'], entry['source'])
+                self.assertIn('vendor-signed-index', entry['proof'])
+                self.assertTrue(set(entry['proof']) <= set(provenance['proof_methods']))
 
     def test_new_release_files_record_no_environment_values(self):
         # Host env and config files are recorded by variable NAME only.

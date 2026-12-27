@@ -608,6 +608,78 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(builder.commands(step), [])
                 self.assertFalse(builder.view()['release_eligible'])
 
+    def test_a_vendor_pin_needs_a_real_size_and_repository_files_in_the_apt_folders(self):
+        tailscale = self.make().provenance['remote_access']['packages']['tailscale']
+        keyring, source = tailscale['apt_repository']['files']
+
+        def builder_for(value):
+            return build.Build(args(), home=self.tmp.name, release=self.release, identity=('c' * 40, False),
+                               gather=lambda: dict(FRESH), marked=lambda: True,
+                               provenance={'remote_access': {'packages': {'tailscale': value}}})
+
+        refused = {
+            'size true': dict(tailscale, size=True),
+            'keyring size true': dict(tailscale, apt_repository={'files': [dict(keyring, size=True), source]}),
+            'size as text': dict(tailscale, size=str(tailscale['size'])),
+            'size zero': dict(tailscale, size=0),
+            'keyring into /etc': dict(tailscale, apt_repository={'files': [dict(keyring, path='/etc/passwd'), source]}),
+            'list into a subfolder': dict(tailscale, apt_repository={'files': [
+                keyring, dict(source, path='/etc/apt/sources.list.d/extra/tailscale.list')]}),
+            'list out by ..': dict(tailscale, apt_repository={'files': [
+                keyring, dict(source, path='/etc/apt/sources.list.d/../apt.conf.d/99tailscale')]}),
+            'the folder itself': dict(tailscale, apt_repository={'files': [
+                keyring, dict(source, path='/etc/apt/sources.list.d')]}),
+            'the parent by ..': dict(tailscale, apt_repository={'files': [
+                dict(keyring, path='/usr/share/keyrings/..'), source]}),
+            'trusted.gpg.d': dict(tailscale, apt_repository={'files': [
+                dict(keyring, path='/etc/apt/trusted.gpg.d/tailscale.gpg'), source]}),
+            'no path': dict(tailscale, apt_repository={'files': [{k: v for k, v in keyring.items() if k != 'path'},
+                                                                  source]}),
+            'path not text': dict(tailscale, apt_repository={'files': [dict(keyring, path=['/usr/share/keyrings/x']),
+                                                                        source]})}
+        for name, value in refused.items():
+            builder = builder_for(value)
+            step = self.remote_step(builder, 'tailscale')
+            with self.subTest(case=name):
+                self.assertTrue(builder.blocked(step).startswith('not pinned: tailscale: '))
+                self.assertEqual(builder.commands(step), [])
+        for path in ('/usr/share/keyrings/tailscale-archive-keyring.gpg', '/usr/share/keyrings//tailscale.gpg',
+                     '/etc/apt/sources.list.d/tailscale.sources'):
+            builder = builder_for(dict(tailscale, apt_repository={'files': [dict(keyring, path=path), source]}))
+            with self.subTest(accepted=path):
+                self.assertIsNone(builder.blocked(self.remote_step(builder, 'tailscale')))
+
+    def test_nodejs_20_is_installed_from_its_vendor_pin_before_the_platform_step(self):
+        # The cloudflare Pi entrance (Cockpit deploy.py) needs Node.js 20 or later at /usr/bin/node.
+        builder = self.make()
+        node = builder.provenance['vendor_packages']['packages']['nodejs']
+        self.assertNotIn('nodejs', self.release[1]['platform_packages'])
+        step = self.remote_step(builder, 'nodejs')
+        self.assertEqual((step['id'], step['kind']), ('vendor-nodejs', 'vendor'))
+        self.assertEqual(build.VENDOR_SECTIONS[step['kind']], 'vendor_packages')
+        order = [s['id'] for s in builder.plan['steps']]
+        self.assertEqual(order.index('vendor-nodejs') + 1, order.index('release-platform'))
+        self.assertIsNone(builder.blocked(step))
+        stage = Path(self.tmp.name) / build.DOWNLOADS
+        deb = str(stage / 'nodejs_20.20.2-1nodesource1_amd64.deb')
+        self.assertEqual([[str(a) for a in c] for c in builder.commands(step)],
+                         [['python3', str(build.FETCH), '--url', node['url'], '--sha256', node['sha256'], '--size',
+                           str(node['size']), '--output', deb],
+                          ['sudo', 'apt-get', 'install', '-y', deb], ['rm', '-f', deb]])
+        self.assertEqual((node['version'], node['size'], node['sha256']),
+                         ('20.20.2-1nodesource1', 32213756,
+                          '7bfe593d0ec3b752215aa97f360c994a8259207694ca2f830505621dc9c19cef'))
+        # no NodeSource apt source or key goes onto the device
+        self.assertNotIn('apt_repository', node)
+        # a vendor step reads vendor_packages only: the same pin under remote_access does not count
+        moved = build.Build(args(), home=self.tmp.name, release=self.release, identity=('c' * 40, False),
+                            gather=lambda: dict(FRESH), marked=lambda: True,
+                            provenance={'remote_access': {'packages': {'nodejs': node}}})
+        self.assertEqual(moved.blocked(self.remote_step(moved, 'nodejs')),
+                         'not pinned: provenance.json of release 2026.12.27-rc1 has no vendor_packages entry for nodejs')
+        self.assertEqual(moved.commands(self.remote_step(moved, 'nodejs')), [])
+        self.assertFalse(moved.view()['release_eligible'])
+
     def test_every_step_of_the_release_plan_runs_with_the_recording_runner_only(self):
         runner = RecordingRunner()
         builder = self.make(allow_pending=True, runner=runner, address='198.51.100.9', brand='apporo',
@@ -647,6 +719,9 @@ class BuildTests(unittest.TestCase):
         self.assertLess(calls.index(cockpit), calls.index('sudo tee /etc/woow-image/image.json'))
         self.assertLess(max(calls.index(c) for c in calls if 'tailscale_1.104.5_amd64.deb' in c),
                         min(calls.index(c) for c in calls if 'woow-release.py verify' in c))
+        # Node.js 20 is in place before the platform step (which then leaves Ubuntu's nodejs out)
+        self.assertLess(max(calls.index(c) for c in calls if 'nodejs_20.20.2-1nodesource1_amd64.deb' in c),
+                        min(calls.index(c) for c in calls if 'woow-release.py platform' in c))
 
 
     def test_plan_only_main_prints_json(self):

@@ -85,7 +85,7 @@ python3 distribution/installer/woow-release.py verify
 - 模型供應商、PaaS／Cloudflare、ngrok、VPN 節點及外部 Kubernetes 需要新設備獨立授權。原設備的 Token、Tunnel ID、OAuth、MCP 設定中的外部憑證、Matter fabric、工作流程與使用者檔案都不複製。
 - MCP 使用原部署已採用的未簽章發行流程，仍檢查來源是已合併提交、工作樹乾淨、建置標籤及映像 ID。它不是第三方簽署的供應鏈證明。
 
-內部 Cockpit 使用 HTTP `:9090`。Pi Web 不再使用區網閘道 `:19094`：上游 Cockpit 已退役 LAN／VPN 閘道服務，安裝器也不再安裝。每台設備在 `~/.config/woow-release/pi-entrance.json` 選擇固定 Cockpit `pi-web-integration/deploy.py` 的一種模式：`cloudflare`（`{"mode": "cloudflare", "cockpit_origin": "https://…"}`，公開閘道 `woowtech-piweb-gateway-public.service`，需要 `/usr/bin/node` 20 以上）或 `vpn`（另加 `vpn_origin`，可選 `tailnet_label`；`woow-pi-vpn-proxy` 容器，使用版本鎖裡同一個 nginx 映像 ID）。沒有這個檔案就不安裝 Pi 入口，PWA 以不含 Pi 路由的 vpn 模式安裝；母片建置機器不設定入口。對外 HTTPS 由新設備的 Cloudflare／PaaS 授權設定；不繼承來源設備的網域和安全存取規則。
+內部 Cockpit 使用 HTTP `:9090`。Pi Web 不再使用區網閘道 `:19094`：上游 Cockpit 已退役 LAN／VPN 閘道服務，安裝器也不再安裝。每台設備在 `~/.config/woow-release/pi-entrance.json` 選擇固定 Cockpit `pi-web-integration/deploy.py` 的一種模式：`cloudflare`（`{"mode": "cloudflare", "cockpit_origin": "https://…"}`，公開閘道 `woowtech-piweb-gateway-public.service`，需要 `/usr/bin/node` 20 以上：母片由建置步驟 `vendor-nodejs` 先裝版本鎖記錄的 NodeSource nodejs 20.20.2-1nodesource1，系統套件步驟就不再裝 Ubuntu 的 nodejs 18 和 npm；沒照建置計畫建的機器仍是 Ubuntu 的 18，裝不了這個模式；母片建置和從母片做出來的設備上，`verify` 一定要有這個版本）或 `vpn`（另加 `vpn_origin`，可選 `tailnet_label`；`woow-pi-vpn-proxy` 容器，使用版本鎖裡同一個 nginx 映像 ID；再跑一次時，只有容器設定檔或 `vpn-nginx.conf` 真的變了才重新啟動這個容器，沒變就讓它繼續跑）。沒有這個檔案就不安裝 Pi 入口，PWA 以不含 Pi 路由的 vpn 模式安裝；母片建置機器不設定入口。對外 HTTPS 由新設備的 Cloudflare／PaaS 授權設定；不繼承來源設備的網域和安全存取規則。
 
 OpenDesign 的 Paseo bridge 程式已包含在相同映像中，但首次安裝預設關閉；原專案要求專屬 HTTPS origin 及允許清單。取得新設備的 HTTPS 網址後，設定 `OPENDESIGN_PASEO_ORIGIN`、`OD_ALLOWED_ORIGINS` 及 `WOOW_OD_PASEO=on`，再重跑 OpenDesign 安裝階段。這是等待新網址的設定差異，不能宣稱已完成 Paseo 外部連線驗收。
 
@@ -93,7 +93,7 @@ OpenDesign 的 Paseo bridge 程式已包含在相同映像中，但首次安裝�
 
 原生 Pi 以新生成的 operator 帳號連到這台設備的 Omnigent，host 由持續運行的 Pi Web 服務管理。`2026.11.15-rc1` 對固定的 Omnigent plugin 0.3.31 加上一項明確覆寫：CLI 版本偵測由 5 秒延長為 30 秒；N100 VM 的 Pi 冷啟動曾實測超過 6 秒。`2026.12.27-rc1` 的 plugin 0.3.51-antigravity.0 上游預設已是 30 秒，安裝器只核對並記錄 `upstream-default`，不改檔；其他版本一律拒絕。兩者都不變更登入、host 身分或模型授權判定。
 
-原生 Pi 安裝器 v0.2.27 自帶 Claude Code 2.1.296 與 Codex 0.162.1 的釘選，沒有正式的覆寫方式。`2026.12.27-rc1` 在它之後另跑一步：以提交在 `releases/2026.12.27-rc1/native-clis/` 的 npm 檔案執行 `npm ci`，安裝 Claude Code 2.1.346 與 Codex 0.177.4。這些檔案的 SHA-256 記錄在 `provenance.json`，npm 依 lockfile 的 sha512 完整性檢查每個套件；`verify` 與母片的 `verify.py dynamic` 都核對兩個版本。
+原生 Pi 安裝器 v0.2.27 自帶 Claude Code 2.1.296 與 Codex 0.162.1 的釘選，沒有正式的覆寫方式。`2026.12.27-rc1` 在它之後另跑一步：以提交在 `releases/2026.12.27-rc1/native-clis/` 的 npm 檔案執行 `npm ci`，安裝 Claude Code 2.1.346 與 Codex 0.177.4。這些檔案的 SHA-256 記錄在 `provenance.json`，npm 依 lockfile 的 sha512 完整性檢查每個套件；`verify` 與母片的 `verify.py dynamic` 都核對兩個版本（`verify.py dynamic` 以版本的 `provenance.json` 為準，母片沒有記錄就判定失敗）。`install.sh` 照預設步驟執行，所以兩個工具會先裝上它的釘選版、再由 `npm ci` 換掉（下載兩次）；單獨重跑 `install.sh` 會裝回舊版，`verify` 會報出來，重跑 `native` 即可換回。
 
 `woow-native-connection.service` 隨 Pi Web 啟動，等本機 Omnigent 的 HTTP 健康檢查可用後，透過插件正式 `boot` 流程恢復已授權連線，並在冷啟動偵測失敗時有限期重試。它保留 host 程序所在的 systemd cgroup；Pi Web 停止時會一同停止。沒有登入紀錄、身分不符或使用者改連其他 server 時，不會偷偷登入或覆寫連線。
 

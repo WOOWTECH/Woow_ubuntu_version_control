@@ -101,12 +101,15 @@ output if it is found; `capture.py verify` searches again on the finished file.
 | 3 | Split the install into image build and first boot | Tools in this directory; to be proven on the build machine |
 | 4 | Produce the image and flash a second N100 | Waiting for phases 2 and 3; follow the acceptance checklist |
 
-`woow-release.py` is still pinned to release `2026.11.15-rc1` (47 containers).
-The five newer containers (woowtechbot, woow-mcp-edge, headscale-ngrok,
-apporo-cockpit-pwa, apporo-cockpit-tunnel), the health-check watchdog,
-Tailscale and RustDesk are steps in `build-plan.json` marked `pending-new-lock`.
-`build.py` refuses a release build while any step is pending; `--allow-pending`
-is for lab builds that are never shipped.
+`woow-release.py` installs release `2026.12.27-rc1`
+([its README](../releases/2026.12.27-rc1/README.md)). The five newer
+containers (woowtechbot, woow-mcp-edge, headscale-ngrok, apporo-cockpit-pwa,
+apporo-cockpit-tunnel) and the health-check watchdog have no pinned installer
+yet: they are steps in `build-plan.json` marked `pending-new-lock`. Tailscale,
+RustDesk and Node.js 20 are vendor packages pinned in that release's
+`provenance.json` (steps `remote-tailscale`, `remote-rustdesk`,
+`vendor-nodejs`). `build.py` refuses a release build while any step is pending;
+`--allow-pending` is for lab builds that are never shipped.
 
 ## Who does what
 
