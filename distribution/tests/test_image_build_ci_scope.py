@@ -96,7 +96,7 @@ class CiScopeTests(unittest.TestCase):
         self.assertTrue(all('in_ci_scope' not in row for row in view['steps']))
         self.assertTrue(all(self.make().in_scope(step) for step in self.make().plan['steps']))
 
-    def test_stage1_runs_platform_native_and_cockpit_only_and_is_never_release_eligible(self):
+    def test_stage1_runs_platform_remote_access_native_and_cockpit_only_and_is_never_release_eligible(self):
         builder = self.make(ci_scope='stage1', ci_throwaway_vm=True, temporary_sudo=True)
         view = builder.view()
         self.assertFalse(view['release_eligible'])
@@ -104,6 +104,7 @@ class CiScopeTests(unittest.TestCase):
         scoped = {row['id'] for row in view['steps'] if row['in_ci_scope']}
         self.assertEqual(scoped, {'preflight', 'mark-build-machine', 'desktop-extras', 'purge-unneeded-packages',
                                   'release-platform', 'release-sources', 'release-native', 'release-cockpit',
+                                  'remote-tailscale', 'remote-rustdesk',
                                   'plant-canary', 'install-first-boot', 'build-record'})
         with mock.patch.object(build.lib, 'machine_id_sha256', return_value='e' * 64), \
                 mock.patch.object(build.subprocess, 'run',
@@ -112,6 +113,12 @@ class CiScopeTests(unittest.TestCase):
             builder.run()
         actions = [c[2] for c in builder.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
         self.assertEqual(actions, ['platform', 'sources', 'native', 'cockpit'])
+        # remote access comes from provenance.json, each file checked by fetch-verified.py
+        fetched = [c[c.index('--url') + 1] for c in builder.runner.calls
+                   if c[0] == 'python3' and len(c) > 2 and str(c[1]) == str(build.FETCH)]
+        for package in ('tailscale', 'rustdesk'):
+            url = builder.remote_package({'package': package})['url']
+            self.assertIn(url, fetched)
         cockpit = next(c for c in builder.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py') and c[2] == 'cockpit')
         self.assertEqual(cockpit[3:], ['--address', '198.51.100.15', '--brand', 'woowtech'])
         for skipped in ('release-images', 'release-apps', 'release-verify', 'component-woowtechbot'):

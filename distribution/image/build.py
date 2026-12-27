@@ -49,11 +49,14 @@ DOWNLOADS = '.cache/woow-image/downloads'
 # CI ONLY: reduced builds for a throwaway virtual machine on a CI runner
 # (distribution/ci/vm-e2e). --ci-scope is refused unless --ci-throwaway-vm is
 # also given, and a scoped build is never release eligible. A scope keeps every
-# builtin and apt step, the release actions it names and no component; first boot
-# then re-runs only the release actions the scoped image contains.
+# step of the kinds it names (builtin and apt always), the release actions it
+# names and no component; first boot then re-runs only the release actions the
+# scoped image contains.
 CI_SCOPES = {
     'stage1': {
-        'summary': 'platform packages, native Pi Agent and Cockpit; no application containers',
+        'summary': 'platform packages, remote access (Tailscale, RustDesk), native Pi Agent and Cockpit; '
+                   'no application containers',
+        'kinds': ('builtin', 'apt', 'remote'),
         'release_actions': ('platform', 'sources', 'native', 'cockpit'),
         'first_boot_release_actions': ('native', 'cockpit'),
     },
@@ -219,9 +222,10 @@ class Build:
         """False for a step outside the CI scope (CI-only reduced builds); every step is in a normal build."""
         if self.ci_scope is None:
             return True
-        if step['kind'] in ('builtin', 'apt'):
+        scope = CI_SCOPES[self.ci_scope]
+        if step['kind'] in scope['kinds']:
             return True
-        return step['kind'] == 'release' and step.get('action') in CI_SCOPES[self.ci_scope]['release_actions']
+        return step['kind'] == 'release' and step.get('action') in scope['release_actions']
 
     def blocked(self, step):
         if step.get('status') == 'pending-new-lock':
