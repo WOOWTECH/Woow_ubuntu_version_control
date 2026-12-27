@@ -155,8 +155,10 @@ def evaluate(folder, commit=None, stage=1):
         return all(pre_checks.get(n, {}).get('ok') for n in names)
 
     c.not_covered('A1', 'Hardware', 'virtual machine on a GitHub runner, not an N100 (firmware and hardware not covered)')
-    c.ok('A2', 'Fresh Ubuntu 24.04 Desktop', pre_ok('desktop', 'fresh'), 'build',
-         'preflight desktop and fresh checks; the desktop is ubuntu-desktop-minimal installed on the noble cloud image')
+    fresh = ('no-woow-services', 'no-containers', 'no-images', 'profile-ports-free')
+    c.ok('A2', 'Fresh Ubuntu 24.04 Desktop', pre_ok('desktop', *fresh), 'build',
+         'preflight desktop, no-woow-services, no-containers, no-images and profile-ports-free checks (first run, '
+         'not resuming); the desktop is ubuntu-desktop-minimal installed on the noble cloud image')
     c.ok('A3', 'Service account', pre_ok('sudo', 'normal-user'), 'build', 'preflight sudo and normal-user checks')
     c.not_covered('A4', 'Stable address', 'QEMU user network (documentation range 198.51.100.0/24); no router')
     c.ok('A5', 'Preflight', None if code is None else (code == 0 and bool(pre and pre.get('passed'))), 'build',
@@ -454,8 +456,8 @@ def evaluate(folder, commit=None, stage=1):
                         ('woowtech-piweb-gateway-vpn.service', 'woowtech-piweb-gateway-public.service'))
         pi_ok = http1.get('pi-web') == 200 and facts1.get('pi_version') == lock_pi and gates_off
         c.add('H18', 'Native Pi Web and gateway', 'partial' if pi_ok else 'fail', 'device',
-              f"Pi Web -> {http1.get('pi-web')}, LAN gateway :19094 -> {http1.get('piweb-lan-gateway')}, pi "
-              f"{facts1.get('pi_version')} (lock {lock_pi}), VPN and public gateways off {gates_off}; logging in needs a browser")
+              f"Pi Web -> {http1.get('pi-web')}, pi {facts1.get('pi_version')} (lock {lock_pi}), VPN and public "
+              f"gateways off {gates_off} (no Pi entrance is configured in the image); logging in needs a browser")
         build_preview = build.get('piweb_preview') or {}
         device_preview = facts1.get('piweb_preview') or {}
         shared = sorted(f for f, v in device_preview.items() if v.get('previewModeId_sha256') and
@@ -494,13 +496,12 @@ def evaluate(folder, commit=None, stage=1):
     c.not_covered('F5', 'Banner removed after change', 'needs a person to change the password at the login screen')
     c.not_covered('F9', 'Offline first boot (optional)', 'not run')
     c.not_covered('F16', 'SSH can be turned on for one device (optional)', 'not run')
-    c.not_covered('G4', 'RustDesk', 'RustDesk is a pending-new-lock component; not in release ' + str(release))
-    c.not_covered('G6', 'Tailscale', 'Tailscale is a pending-new-lock component; not in release ' + str(release))
+    remote_access(c, boot1, res.load('build-facts.json') or {}, dyn1, release)
     for ident, title in (('H2', 'Home Assistant'), ('H3', 'EMQX'), ('H4', 'n8n'), ('H5', 'LiteLLM'), ('H6', 'Hermes'),
                          ('H7', 'Open Design'), ('H8', 'Omnigent'), ('H9', 'Nextcloud'), ('H10', 'Odoo'), ('H11', 'Headscale'),
                          ('H12', 'Cloudflare tunnel web GUI'), ('H13', 'code-server'), ('H14', 'MCP management'),
                          ('H15', 'MCP edge'), ('H17', 'woowtechbot (internal only)'), ('H19', 'Backup'),
-                         ('H20', 'Health-check watchdog'), ('H21', 'RustDesk'), ('H22', 'Tailscale')):
+                         ('H20', 'Health-check watchdog')):
         reason = ('internal-only image; never built or pulled in public CI' if ident == 'H17' else
                   'stage 1 has no application containers or components (stage 2 adds the public-image packages)')
         c.not_covered(ident, title, reason)
@@ -534,6 +535,39 @@ def evaluate(folder, commit=None, stage=1):
     c.ok('VM-IMAGE-UNCHANGED', 'The captured image is unchanged at the end', unchanged, 'device',
          f"sha256 after capture {harness.get('image_sha256_after_capture')}, at the end {harness.get('image_sha256_at_end')}")
     return c
+
+
+def remote_access(c, boot1, build, dyn1, release):
+    """G4, G6, H21, H22: RustDesk and Tailscale, when the release installs them (remote build steps)."""
+    facts1 = boot1.get('facts') or {}
+    rustdesk, tailscale = facts1.get('rustdesk') or {}, facts1.get('tailscale') or {}
+    if not boot1:
+        for ident, title in (('G4', 'RustDesk'), ('G6', 'Tailscale'), ('H22', 'Tailscale')):
+            c.ok(ident, title, None, 'device', 'no boot 1 report')
+        c.not_covered('H21', 'RustDesk', 'connecting needs another computer and the RustDesk relay')
+        return
+    if rustdesk.get('installed'):
+        hand = boot1.get('handover') or {}
+        build_id = (build.get('rustdesk') or {}).get('id_sha256')
+        new_id = bool(rustdesk.get('id_sha256')) and rustdesk.get('id_sha256') != build_id
+        good = new_id and hand.get('rustdesk_id_present') and hand.get('rustdesk_password_present') and \
+            status_of(dyn1, 'rustdesk-id-new') in ('pass', None)
+        c.add('G4', 'RustDesk', 'partial' if good else 'fail', 'device',
+              f"device ID differs from the build VM {new_id} (hashes only); hand-over has an ID "
+              f"{hand.get('rustdesk_id_present')} and a password {hand.get('rustdesk_password_present')}; "
+              f"rustdesk-id-new {status_of(dyn1, 'rustdesk-id-new')}; logging in with the password needs another computer")
+    else:
+        c.not_covered('G4', 'RustDesk', 'RustDesk is not installed by release ' + str(release))
+    c.not_covered('H21', 'RustDesk', 'connecting needs another computer and the RustDesk relay')
+    if tailscale.get('installed'):
+        state = tailscale.get('backend_state')
+        out = state in ('NeedsLogin', 'Stopped', 'NoState', None)
+        c.ok('G6', 'Tailscale', out and status_of(dyn1, 'tailscale-not-joined') in ('pass', None), 'device',
+             f"backend state {state}; tailscale-not-joined {status_of(dyn1, 'tailscale-not-joined')}")
+        c.ok('H22', 'Tailscale', out, 'device', f'installed, backend state {state}')
+    else:
+        c.not_covered('G6', 'Tailscale', 'Tailscale is not installed by release ' + str(release))
+        c.not_covered('H22', 'Tailscale', 'Tailscale is not installed by release ' + str(release))
 
 
 def probe_summary(path):

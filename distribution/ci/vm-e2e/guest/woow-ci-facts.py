@@ -611,13 +611,12 @@ def device_hook(user=SERVICE_USER):
         report['handover'] = handover_facts(user)
         report['login_screen'] = login_screen_facts(report['handover'].get('initial_password_present'))
         report['http'] = {name: http_status(url) for name, url in HTTP.items()}
-        ipv4 = [a for a in (report['facts'].get('ipv4') or [])]
-        report['http']['piweb-lan-gateway'] = http_status(f'http://{ipv4[0]}:19094/') if ipv4 else None
         report['units'] = {u: systemctl_value(u, 'ActiveState') for u in (
             'woowtech-piweb-gateway.service', 'woowtech-piweb-gateway-vpn.service', 'woowtech-piweb-gateway-public.service',
-            'cockpit.socket', 'NetworkManager.service', 'gdm.service', 'ssh.service', 'ssh.socket')}
+            'cockpit.socket', 'NetworkManager.service', 'gdm.service', 'ssh.service', 'ssh.socket', 'rustdesk.service',
+            'tailscaled.service')}
         report['user_units'] = {u: systemctl_value(u, 'ActiveState', user) for u in (
-            'pi-web.service', 'woow-cockpit-pwa.service', 'woow-native-connection.service')}
+            'pi-web.service', 'woow-cockpit-pwa.service', 'woow-native-connection.service', 'woow-pi-vpn-proxy.service')}
         report['disk'] = disk_facts()
         write('device.json', report)
         note('facts written; running verify.py dynamic')

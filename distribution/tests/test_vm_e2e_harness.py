@@ -52,8 +52,9 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     def put(name, data):
         (folder / name).write_text(json.dumps(data))
 
-    pre_names = ['desktop', 'fresh', 'sudo', 'normal-user', 'uefi', 'root-ext4-partition', 'one-ext-partition',
-                 'fat-only-efi-partition', 'no-other-partitions', 'no-swap-partition']
+    pre_names = ['desktop', 'sudo', 'normal-user', 'uefi', 'root-ext4-partition', 'one-ext-partition',
+                 'fat-only-efi-partition', 'no-other-partitions', 'no-swap-partition', 'no-woow-services',
+                 'no-containers', 'no-images', 'profile-ports-free']
     put('preflight.json', wrapped({'passed': True, 'checks': [{'name': n, 'ok': True, 'detail': ''} for n in pre_names]}))
     put('build-dry-run.json', wrapped({'plan': {'repo_commit': 'c0ffee', 'repo_dirty': False}, 'preflight': {'passed': True}}))
     put('build-checks.json', {'ci_scope_without_flag': {'exit_code': 2, 'refused': True}})
@@ -113,7 +114,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                     'agent_logins_present': [], 'tunnel_dirs_non_empty': [], 'user_folders_non_empty': [],
                     'bash_history_bytes': 0, 'netplan': ['01-network-manager-all.yaml'], 'nm_connections': ['Wired:x'],
                     'passwd_status': ['P', '01/01/1970'], 'swap': ['/var/lib/woow-release/swapfile file'],
-                    'pi_version': '1.4.0', 'piweb_preview': preview_device}
+                    'pi_version': json.loads((ROOT / 'distribution/releases' / release / 'lock.json').read_text())
+                    ['native_pi_version'], 'piweb_preview': preview_device}
     boot1 = {'first_boot': {'status': {'first_boot_done': True, 'user_done': True, 'seal_state': 'booted'},
                             'system_step_records': {'grow-root': {'grown': True, 'unused_mib_before': 20480, 'problems': []}}},
              'units': {'gdm.service': 'active', 'woowtech-piweb-gateway-vpn.service': 'inactive',
@@ -156,7 +158,7 @@ class EvaluateTest(unittest.TestCase):
             self.assertIn('known_lock_gap', rows['D1'])
             self.assertEqual(rows['VM-PREVIEW']['result'], 'fail')
             self.assertIn('Pi Web 0.10.0', rows['VM-PREVIEW']['known_lock_gap'])
-            for ident in ('A5', 'A9', 'B2', 'B8', 'C3', 'C4', 'D2', 'D3b', 'D4', 'D4b', 'E1', 'E2', 'E3', 'F2', 'F3',
+            for ident in ('A2', 'A3', 'A5', 'A7', 'A8', 'A9', 'B2', 'B8', 'C3', 'C4', 'D2', 'D3b', 'D4', 'D4b', 'E1', 'E2', 'E3', 'F2', 'F3',
                           'F11', 'F13', 'F14', 'F15', 'G1', 'G2', 'G3', 'I2', 'VM-ACCESS-SEALED', 'VM-ACCESS-DEVICE',
                           'VM-CI-SCOPE', 'VM-IMAGE-UNCHANGED'):
                 self.assertEqual(rows[ident]['result'], 'pass', ident + ': ' + rows[ident]['detail'])
@@ -229,6 +231,33 @@ class EvaluateTest(unittest.TestCase):
             path.write_text(json.dumps(data))
             _, rows = self.rows(folder)
             self.assertEqual(rows['I2']['result'], 'fail')
+
+    def test_remote_access_per_device(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+            build_path = Path(folder) / 'build-facts.json'
+            build_facts = json.loads(build_path.read_text())
+            build_facts['rustdesk'] = {'installed': True, 'id_sha256': 'id-build'}
+            build_path.write_text(json.dumps(build_facts))
+            device_path = Path(folder) / 'device/boot1/device.json'
+            device = json.loads(device_path.read_text())
+            device['facts']['rustdesk'] = {'installed': True, 'id_sha256': 'id-device'}
+            device['facts']['tailscale'] = {'installed': True, 'backend_state': 'NeedsLogin'}
+            device['handover'].update(rustdesk_id_present=True, rustdesk_password_present=True)
+            device_path.write_text(json.dumps(device))
+            checklist, rows = self.rows(folder)
+            self.assertEqual(rows['G4']['result'], 'partial')
+            self.assertEqual(rows['G6']['result'], 'pass')
+            self.assertEqual(rows['H22']['result'], 'pass')
+            self.assertEqual(rows['H21']['result'], 'not-covered')
+            self.assertEqual(checklist.failing(), [])
+            # a cloned RustDesk ID or a joined tailnet fails
+            device['facts']['rustdesk']['id_sha256'] = 'id-build'
+            device['facts']['tailscale']['backend_state'] = 'Running'
+            device_path.write_text(json.dumps(device))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['G4']['result'], 'fail')
+            self.assertEqual(rows['G6']['result'], 'fail')
 
     def test_main_writes_reports_and_exit_code(self):
         with tempfile.TemporaryDirectory() as folder:
