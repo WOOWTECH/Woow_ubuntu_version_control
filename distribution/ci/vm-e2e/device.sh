@@ -100,8 +100,9 @@ sudo install -D -m 0644 "$HARNESS_DIR/guest/woow-ci-gate-stand-in.system.service
   "$ci_root/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service"
 user_units="$ci_root/home/$SERVICE_USER/.config/systemd/user"
 owner=$(sudo stat -c '%u:%g' "$ci_root/home/$SERVICE_USER")
-[ -d "$user_units" ] || die "no user unit folder ~/.config/systemd/user of $SERVICE_USER in the image"
-[ -d "$user_units/default.target.wants" ] || sudo install -d -o "${owner%:*}" -g "${owner#*:}" -m 0755 "$user_units/default.target.wants"
+# the service account's home is private to it: every test inside it runs with sudo
+sudo test -d "$user_units" || die "no user unit folder ~/.config/systemd/user of $SERVICE_USER in the image"
+sudo test -d "$user_units/default.target.wants" || sudo install -d -o "${owner%:*}" -g "${owner#*:}" -m 0755 "$user_units/default.target.wants"
 sudo ln -sfn /usr/local/lib/systemd/user/headscale-ngrok.service "$user_units/default.target.wants/headscale-ngrok.service"
 sudo chown -h "$owner" "$user_units/default.target.wants/headscale-ngrok.service"
 sudo ln -sfn /usr/local/lib/systemd/system/cockpit-apporo-pi-public.service \
