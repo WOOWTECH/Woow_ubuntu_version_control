@@ -4,8 +4,8 @@
     mask-check.py <work dir> <exit status of the inner collect.sh> <result json> <config dir>
                   <exit status of the collect.sh run with the failing file scrub>
 
-<work dir>/expected holds the generated values (value-*; value-url, value-urlenv and
-value-urlquery are the passwords inside the URLs) and the secret texts (secret-*);
+<work dir>/expected holds the generated values (value-*; value-url, value-urlenv, value-urlquery
+and value-urlescaped are the passwords inside the URLs) and the secret texts (secret-*);
 <work dir>/console.txt is the captured console output of the inner collect.sh run, whose
 RUNNER_TEMP was <work dir>/inner; <work dir>/console-broken.txt that of the run with the failing
 file scrub (RUNNER_TEMP <work dir>/inner-broken); <config dir> is the directory whose */*.env files
@@ -23,7 +23,7 @@ cred = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cred)
 # What collect.sh prints when the file scrub does not exit 0 (and nothing else prints it).
 SCRUB_FAILED = 'collect.sh: the file scrub did not exit 0: logs withheld (not printed, not kept)'
-URL_VALUES = ('url', 'urlenv', 'urlquery')
+URL_VALUES = ('url', 'urlenv', 'urlquery', 'urlescaped')
 
 
 def failing_scrub_checks(console, rc, out_dir, must_mask):
@@ -72,7 +72,8 @@ def main(argv):
     missing = sorted(must_mask - masks)
     checks['every secret line and generated value has its own mask'] = not missing
     url_passwords = {(expected / f'value-{name}').read_text() for name in URL_VALUES}
-    checks['the passwords inside the URLs (secret, env file, one-line JSON secret) have their own masks'] = \
+    checks['the passwords inside the URLs (secret, env file, one-line JSON secret, JSON inside a JSON string) '
+           'have their own masks'] = \
         url_passwords <= masks
 
     logs = work / 'inner/fresh-out'

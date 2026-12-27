@@ -2,9 +2,10 @@
 # CI only (throwaway runner): harness self-test of the credential masking in collect.sh, with real
 # podman secrets of the multi-line shapes the packages create: the EMQX bootstrap CSV (header line
 # plus user line), the code-server config.yaml and an odoo.conf, plus a connection string under a
-# plain key (db_uri = postgres://user:password@host/db) and a one-line JSON secret whose URL holds a
-# token query parameter, an env file (with a database URL under a plain key) and a container whose
-# log prints the secrets, the URL password in another URL and alone, and the token as "token=...".
+# plain key (db_uri = postgres://user:password@host/db), a one-line JSON secret whose URL holds a
+# token query parameter and one whose URL (with another token) is JSON inside a JSON string
+# (backslash-escaped quotes), an env file (with a database URL under a plain key) and a container whose
+# log prints the secrets, the URL password in another URL and alone, and each token as "token=...".
 # Run 52105140803 printed the second and later lines of such secrets in clear; this checks that it
 # cannot happen again. Unlike the experiments, it is a check: the job fails when a masking
 # check fails.
@@ -19,7 +20,7 @@
 #    holds a value.
 # 4. mask-check.py: collect.sh exited 0; its console shows only single-line mask commands before
 #    the "masked N" line; every line of every secret and every generated value (the two URL
-#    passwords and the JSON secret's token included) has its own mask; the scrubbed logs hold none
+#    passwords and the JSON secrets' tokens included) has its own mask; the scrubbed logs hold none
 #    of them; the guard stops the output of the masking code before 666b035 (negative control); and
 #    with the failing scrub collect.sh failed for that reason (the guard passed and printed its
 #    "masked N" line, then collect.sh printed its scrub failure message), printed no log and left no
@@ -37,7 +38,7 @@ mkdir -p "$OUT/logs" "$WORK/expected" "$WORK/inner"
 chmod 700 "$WORK"
 
 # ---- 1. throwaway values, masked before any use -------------------------------------------------
-for name in mqtt code db admin env url urlenv urlquery; do
+for name in mqtt code db admin env url urlenv urlquery urlescaped; do
   value=$(python3 -I -c 'import secrets; print(secrets.token_urlsafe(24))')
   echo "::add-mask::$value"
   printf '%s' "$value" >"$WORK/expected/value-$name"
@@ -52,7 +53,9 @@ printf '[options]\ndb_host = fresh-postgres\ndb_port = 5432\ndb_user = odoo\ndb_
 printf 'db_uri = postgres://fresh-app:%s@fresh-db:5432/app' "$(value url)" >"$WORK/expected/secret-db-uri"
 printf '{"name":"fresh-api","url":"https://fresh-api.example/v1/hook?mode=ro&token=%s"}' "$(value urlquery)" \
   >"$WORK/expected/secret-json-url"
-for name in emqx-bootstrap code-server-config odoo-conf db-uri json-url; do
+printf '{"name":"fresh-api","config":"{\\"url\\":\\"https://fresh-api.example/v1/hook?mode=ro&token=%s\\"}"}' \
+  "$(value urlescaped)" >"$WORK/expected/secret-json-escaped"
+for name in emqx-bootstrap code-server-config odoo-conf db-uri json-url json-escaped; do
   podman secret create "fresh-mask-$name" "$WORK/expected/secret-$name" >/dev/null
 done
 mkdir -p "$HOME/.config/fresh-mask"
@@ -71,19 +74,22 @@ got=$(podman pull -q --arch=amd64 "$reference" | tail -n1)
 echo "printer image: $reference (${ident:0:12}, matches the lock)"
 podman run --name fresh-mask-printer --user 0:0 --entrypoint /bin/sh \
   --secret fresh-mask-emqx-bootstrap --secret fresh-mask-code-server-config --secret fresh-mask-odoo-conf \
-  --secret fresh-mask-db-uri --secret fresh-mask-json-url "$reference" -c 'for f in /run/secrets/fresh-mask-*; do cat "$f"; echo; done
+  --secret fresh-mask-db-uri --secret fresh-mask-json-url --secret fresh-mask-json-escaped "$reference" \
+  -c 'for f in /run/secrets/fresh-mask-*; do cat "$f"; echo; done
 uri=$(cat /run/secrets/fresh-mask-db-uri); pw=${uri#*://*:}; pw=${pw%%@*}
 echo "connecting to postgresql://other:$pw@elsewhere:5432/app?sslmode=disable"; echo "retrying with $pw"
 hook=$(cat /run/secrets/fresh-mask-json-url); tok=${hook##*token=}; tok=${tok%%\"*}
-echo "calling the hook with token=$tok"' >/dev/null
+echo "calling the hook with token=$tok"
+esc=$(cat /run/secrets/fresh-mask-json-escaped); etok=${esc##*token=}; etok=${etok%%\\*}
+echo "calling the escaped hook with token=$etok"' >/dev/null
 echo "secrets: $(podman secret ls --format '{{.Name}}' | grep -c '^fresh-mask-'); printer exited with $(podman container inspect --format '{{.State.ExitCode}}' fresh-mask-printer)"
 
 # ---- 3. collect.sh as the workflow runs it, console captured --------------------------------------
 # A package log (no journal or container log: the token rule does not apply) with both URL passwords
-# and the JSON secret's token.
+# and the JSON secrets' tokens.
 mkdir -p "$WORK/inner/fresh-out/logs"
-printf 'install printed postgresql://other:%s@elsewhere/app and %s, then token=%s\n' "$(value url)" "$(value urlenv)" \
-  "$(value urlquery)" >"$WORK/inner/fresh-out/logs/install.log"
+printf 'install printed postgresql://other:%s@elsewhere/app and %s, then token=%s and token=%s\n' "$(value url)" \
+  "$(value urlenv)" "$(value urlquery)" "$(value urlescaped)" >"$WORK/inner/fresh-out/logs/install.log"
 if RUNNER_TEMP=$WORK/inner bash "$HERE/collect.sh" experiment-mask-inner >"$WORK/console.txt" 2>&1; then
   inner=0
 else

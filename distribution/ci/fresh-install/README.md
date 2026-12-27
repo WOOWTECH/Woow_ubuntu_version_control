@@ -63,12 +63,13 @@ could not run as designed (a pull or container start failed, or a phase has no d
   run through the same job (`experiment:mask`); its job fails when a check fails. It creates real
   podman secrets of the multi-line shapes the packages create (the EMQX bootstrap CSV, the
   code-server config, an odoo.conf), a connection string under a plain key
-  (`db_uri = postgres://user:password@host/db`) and a one-line JSON secret whose URL holds a
-  `token` query parameter, from values generated and masked in the job, an env file (with a
+  (`db_uri = postgres://user:password@host/db`), a one-line JSON secret whose URL holds a
+  `token` query parameter and one whose URL (another token) is JSON inside a JSON string
+  (backslash-escaped quotes), from values generated and masked in the job, an env file (with a
   database URL under a plain key) and a container whose log prints the secrets, the URL password in
-  another URL and alone, and the token as `token=...`; it runs `collect.sh` with its console
+  another URL and alone, and each token as `token=...`; it runs `collect.sh` with its console
   captured, and checks: only single-line mask commands before the "masked N" line, a mask for every
-  line and every generated value (the URL passwords and the token included), no secret line or value
+  line and every generated value (the URL passwords and the tokens included), no secret line or value
   in any collected file, and that the guard stops the output of the masking code up to `fea0b2c`
   (negative control). It then runs `collect.sh` once more with a file scrub that fails and checks
   that it failed for that reason (the guard passed and printed its "masked N" line, then
@@ -133,8 +134,11 @@ could not run as designed (a pull or container start failed, or a phase has no d
   `scheme://user:password@host` and credential-like query parameters such as `?password=`, as
   written and percent-decoded: `db_uri = postgres://u:PW@db/x` names no credential key; a URL is
   read up to a quote or an angle bracket, so a URL inside one-line JSON or YAML gives the bare
-  value, and also as far as the URL syntax allows, for a password that holds such a character); the
-  joined multi-line value is used only to scrub the log files. Until
+  value, and also as far as the URL syntax allows, for a password that holds such a character; a
+  JSON or YAML string ends the URL at its closing quote, no value keeps the punctuation or a
+  backslash after the URL, and a URL written inside a JSON string with escapes such as `\"`, `\/`
+  or `\u0026` is also read with the escapes undone); the joined multi-line value is used only to
+  scrub the log files. Until
   the masks are registered, the guard (`credentials.py guard`) lets nothing but the mask commands
   and the "masked N" line reach the console; any other line is withheld and fails the step, and
   then no log is printed or kept. **Up to `fea0b2c` this was not so:** a multi-line secret went to

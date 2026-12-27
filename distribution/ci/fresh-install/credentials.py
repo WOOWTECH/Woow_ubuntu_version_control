@@ -29,8 +29,9 @@ first, then single lines).
 A password inside a URL gets its own mask under any key or none: a connection string such as
 db_uri = postgres://u:PW@db/x names no credential key, so its password is taken from the URL itself
 (url_secrets): from the secrets, from every string of the admins' config.json and from every value
-of the env files. A URL inside one-line JSON or YAML gives the bare value: the quote and the
-punctuation after the URL are not part of it.
+of the env files. A URL inside one-line JSON or YAML gives the bare value: the quote, the
+punctuation after the URL and a trailing backslash are not part of it, and a URL written inside a
+JSON string with escapes (\\", \\/, \\u0026) is also read with the escapes undone.
 """
 import json
 import re
@@ -57,8 +58,17 @@ URL_USERINFO = (re.compile(URL_START + r'''[^\s/?#@:"'<>]*:([^\s/?#"'<>]+)@'''),
                 re.compile(URL_START + r'[^\s/?#@:]*:([^\s/?#]+)@'))
 URL_QUERY = (re.compile(URL_START + r'''[^\s?#"'<>]*\?([^\s#"'<>]+)'''),
              re.compile(URL_START + r'[^\s?#]*\?([^\s#]+)'))
-# Trimmed from the end of the second reading: what follows a URL in JSON, YAML flow or prose.
+# Trimmed from the end of every value found in a URL (both readings, as written and decoded): what
+# follows a URL in JSON, YAML flow or prose, and the backslash of an escaped quote.
 AROUND = '"\',;)]}'
+# Where a JSON or YAML string ends: a quote (with the backslashes that escape it inside another
+# JSON string) before a comma, a closing bracket, a colon or the end of a line. The URL ends there:
+# '{"url":"https://h/x?token=T","mode":"ro"}' gives T, not 'T","mode":"ro'. A quote inside a
+# password ("it's") is followed by none of these and stays.
+STRING_END = re.compile(r'''\\*["']\s*(?=[,}\]:]|$)''', re.M)
+# The JSON string escapes a URL can carry when it is written inside a JSON string: \" \\ \/ and
+# \u0020 to \u007e (Go's encoder writes & < > as \u0026 \u003c \u003e).
+JSON_ESCAPE = re.compile(r'\\(["\\/]|u00[2-7][0-9A-Fa-f])')
 # The file scrub: IPv4 addresses other than 127.0.0.1, and long mixed-case tokens (journal and
 # container logs only).
 IPV4 = re.compile(r'(?<![0-9.])(?!127\.0\.0\.1(?![0-9]))(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])')
@@ -102,23 +112,52 @@ def query_values(query):
     return values
 
 
+def json_unescaped(text):
+    """text with its JSON string escapes undone (JSON_ESCAPE; a control character stays escaped)."""
+    def undo(match):
+        code = match[1]
+        if code[0] != 'u':
+            return code
+        char = chr(int(code[1:], 16))
+        return char if char.isprintable() else match[0]
+    return JSON_ESCAPE.sub(undo, text)
+
+
+def readings(text):
+    """text, then text with its JSON string escapes undone, again for JSON inside a JSON string (at
+    most three times): '{\\"url\\":\\"https://h/x?token=T\\"}' also reads as '{"url":"https://h/x?token=T"}'."""
+    found = [text]
+    for _ in range(3):
+        undone = json_unescaped(found[-1])
+        if undone == found[-1]:
+            break
+        found.append(undone)
+    return found
+
+
+def bare(value):
+    """A value found in a URL without the quotes before it and the punctuation and backslashes after it."""
+    return value.lstrip('"\'').rstrip(AROUND + '\\')
+
+
 def url_secrets(text):
     """The passwords inside the URLs of text, whatever key holds it: the password of each URL's
     user information and the value of each credential-like query parameter, as written and
-    percent-decoded (both forms can reach a log). Each URL is read up to a quote or an angle
-    bracket and, for a password that holds such a character, as far as the URL syntax allows
-    (that reading without the punctuation that follows a URL in the text); both are kept."""
-    (userinfo, userinfo_all), (query, query_all) = URL_USERINFO, URL_QUERY
-    found = [match[1] for match in userinfo.finditer(text)]
-    for match in query.finditer(text):
-        found += query_values(match[1])
-    wide = [match[1] for match in userinfo_all.finditer(text)]
-    for match in query_all.finditer(text):
-        wide += query_values(match[1])
-    found += [value.lstrip('"\'').rstrip(AROUND) for value in wide]
+    percent-decoded (both forms can reach a log). text is read as it is and with its JSON string
+    escapes undone (readings), each reading ending every JSON or YAML string where it ends
+    (STRING_END). Each URL is read up to a quote or an angle bracket and, for a password that holds
+    such a character, as far as the URL syntax allows; both readings are kept, each value without
+    the quotes, punctuation and backslashes around it (bare)."""
+    found = []
+    for reading in readings(text):
+        reading = STRING_END.sub(' ', reading)
+        for userinfo, query in zip(URL_USERINFO, URL_QUERY):
+            found += [match[1] for match in userinfo.finditer(reading)]
+            for match in query.finditer(reading):
+                found += query_values(match[1])
     parts = []
     for raw in found:
-        for value in (raw, unquote(raw)):
+        for value in (bare(raw), bare(unquote(raw))):
             if len(value) >= MIN_LENGTH and value not in parts:
                 parts.append(value)
     return parts

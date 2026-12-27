@@ -232,9 +232,10 @@ class UrlPasswords(unittest.TestCase):
         token = 'FakeTok3n-abcdef'
         self.assertEqual(cred.url_secrets(f'{{"url":"https://h.example/x?token={token}"}}'), [token])
         self.assertEqual(cred.url_secrets(f"url: 'https://h.example/x?mode=ro&token={token}'"), [token])
-        self.assertIn(token, cred.url_secrets(f'{{url: https://h.example/x?token={token}, mode: ro}}'))
+        self.assertEqual(cred.url_secrets(f'{{url: https://h.example/x?token={token}, mode: ro}}'), [token])
+        self.assertEqual(cred.url_secrets(f'{{"url":"https://h.example/x?token={token}","mode":"ro"}}'), [token])
         # a later @ in another JSON string does not end the user-information password
-        self.assertIn(PW_URL, cred.url_secrets(f'{{"db":"postgres://u:{PW_URL}@db","tag":"build@nightly"}}'))
+        self.assertEqual(cred.url_secrets(f'{{"db":"postgres://u:{PW_URL}@db","tag":"build@nightly"}}'), [PW_URL])
         # a password that holds a quote is still read in full
         self.assertEqual(cred.url_secrets("postgres://u:it's-a-Fake-1@db/x"), ["it's-a-Fake-1"])
         secret = f'{{"name":"fresh-api","url":"https://h.example/v1/hook?mode=ro&token={token}"}}'
@@ -249,6 +250,64 @@ class UrlPasswords(unittest.TestCase):
             Path(logs, 'install.log').write_text(f'calling the hook with token={token}\n{secret}\n')
             self.assertEqual(cred.scrub(listing, logs), 1)
             self.assertEqual(Path(logs, 'install.log').read_text(), 'calling the hook with token=***\n***\n')
+
+    def test_a_url_inside_an_escaped_json_string_gives_the_bare_value(self):
+        # JSON inside a JSON string (backslash-escaped quotes), also nested, and the escapes \/ and &
+        # that JSON encoders write inside a URL (made-up token)
+        token = 'FakeTok3n-abcdef'
+        cases = {
+            'escaped quotes': f'{{\\"url\\":\\"https://h.example/x?token={token}\\"}}',
+            'escaped quotes, more keys': f'{{\\"name\\":\\"api\\",\\"url\\":\\"https://h.example/x?token={token}\\",\\"on\\":true}}',
+            'escaped twice': f'{{\\\\\\"url\\\\\\":\\\\\\"https://h.example/x?token={token}\\\\\\"}}',
+            'escaped slashes': f'{{"url":"https:\\/\\/h.example\\/x?token={token}"}}',
+            'escaped ampersand': f'{{"url":"https://h.example/x?mode=ro\\u0026token={token}"}}',
+            'in a JSON string value': json.dumps({'config': json.dumps({'url': f'https://h.example/x?token={token}'})}),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertEqual(cred.url_secrets(text), [token])
+        userinfo = f'{{\\"db\\":\\"postgres://u:{PW_URL}@db\\",\\"tag\\":\\"build@nightly\\"}}'
+        self.assertEqual(cred.url_secrets(userinfo), [PW_URL])
+        # an escaped control character is not undone (it would split the value)
+        self.assertEqual(cred.json_unescaped('a\\u000ab\\u0041'), 'a\\u000abA')
+        secret = f'{{"name":"fresh-api","config":"{{\\"url\\":\\"https://h.example/v1/hook?mode=ro&token={token}\\"}}"}}'
+        values = values_for(secret)
+        self.assertIn(token, values)
+        self.assertIn(token, self.masks(values))
+        self.assertFalse([v for v in values if v != secret and v.endswith('\\')])
+        with tempfile.TemporaryDirectory() as tmp:
+            listing, logs = Path(tmp, 'list'), Path(tmp, 'logs')
+            logs.mkdir()
+            listing.write_text(''.join(json.dumps(v) + '\n' for v in values))
+            Path(logs, 'install.log').write_text(f'calling the hook with token={token}\n{secret}\n')
+            self.assertEqual(cred.scrub(listing, logs), 1)
+            self.assertEqual(Path(logs, 'install.log').read_text(), 'calling the hook with token=***\n***\n')
+
+    def test_no_value_keeps_the_punctuation_or_backslash_around_a_url(self):
+        token = 'FakeTok3n-abcdef'
+        self.assertEqual(cred.url_secrets(f'url=https://h.example/x?token={token}\\'), [token])
+        self.assertEqual(cred.url_secrets(f'(see https://h.example/x?token={token});'), [token])
+        # percent-encoded: as written, and decoded without the backslash it ends with
+        self.assertEqual(cred.url_secrets('https://h.example/x?token=Fake-Tok3n%5C'), ['Fake-Tok3n%5C', 'Fake-Tok3n'])
+        texts = [
+            f'{{"url":"https://h.example/x?token={token}","mode":"ro"}}',
+            f'{{url: https://h.example/x?token={token}, mode: ro}}',
+            f'[{{"u": "https://h.example/x?token={token}"}}, {{"u": "postgres://u:{PW_URL}@db"}}]',
+            f'{{\\"url\\":\\"https://h.example/x?token={token}\\"}}',
+            f'{{\\"db\\":\\"postgres://u:{PW_URL}@db\\",\\"tag\\":\\"build@nightly\\"}}',
+            f"db: 'postgres://u:{PW_URL}@db'",
+            f'"postgres://u:{PW_URL}@db",',
+            f'url=https://h.example/x?token={token}\\',
+            "postgres://u:it's-a-Fake-1@db/x",
+        ]
+        for text in texts:
+            with self.subTest(text):
+                found = cred.url_secrets(text)
+                self.assertTrue(found)
+                for value in found:
+                    self.assertFalse(value.endswith(tuple(cred.AROUND + '\\')), value)
+                    self.assertFalse(value.startswith(('"', "'")), value)
+                    self.assertIsNone(cred.STRING_END.search(value), value)
 
     def test_urls_without_a_password_give_nothing(self):
         for text in ('https://example.com/x', 'ssh://git@localhost:22/x', 'redis://default@cache:6379',
