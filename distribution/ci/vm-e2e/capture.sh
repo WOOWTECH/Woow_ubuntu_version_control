@@ -125,7 +125,9 @@ group 'D4b independent canary search in the decompressed image'
 # The canary comes from the manifest next to the image (not uploaded); it is never printed.
 reversed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["canary"]["needle_reversed"])' "$manifest")
 canary=$(printf '%s' "$reversed" | rev)
-[ -n "$canary" ] && [ "$reversed" != '(not printed)' ] || die "no canary in the image manifest"
+if [ -z "$canary" ] || [ "$reversed" = '(not printed)' ]; then
+  die "no canary in the image manifest"
+fi
 # count-needle.py reads in bounded memory: grep -a holds a whole line, and the image has
 # gigabytes of zero bytes without a newline (that took all the runner's memory once).
 if hits=$(zstd -dc -q "$GOLDEN_IMAGE" | NEEDLE="$canary" python3 -I "$HARNESS_DIR/count-needle.py"); then
