@@ -225,8 +225,10 @@ in the repository's `main/binary-amd64/Packages` index; its sha256 is listed in
 `6F71F525282841EEDAF851B42F59B5F99B1BE0B4` (`provenance.json`,
 `vendor_packages`). Nothing was taken from the reference machine's apt
 configuration. The workflow `build-lock-vendor-pins.yml` checks the signature
-and the index entry again on a GitHub runner and installs the package there
-with the build's own commands.
+and the index entry again on a GitHub runner, installs the package there with
+the build's own commands and then runs the platform step's apt commands on top
+of it, as on an image build (no Ubuntu `nodejs` or `npm`, every lock pin in one
+run, held): the package stays installed.
 
 The build step `vendor-nodejs` downloads the package, checks size and sha256,
 and installs it with `apt-get` before `release-platform`. The platform step
@@ -239,6 +241,15 @@ Without it (a machine not built from `build-plan.json`) the platform step
 installs Ubuntu's nodejs 18 as before and says that a `cloudflare` Pi entrance
 cannot be installed; `cockpit` refuses that entrance before changing
 anything.
+
+For the update path: a device made from the image stays an image build for
+good (seal keeps `/etc/woow-image/image.json`), and `apply`, which ends with
+`verify`, installs no vendor package (only the build step `vendor-nodejs`
+does). A later release that changes this pin would therefore fail `verify` on
+such devices until the new package reaches them, so that release needs a
+vendor step in `apply` or in its update path first (`provenance.json`
+`vendor_packages.update_path`). This release is not affected: its image
+installs this pin.
 
 The image gets the package only: no NodeSource apt source or key is installed
 on devices. Node.js 20 reached its end of life on 2026-04-30 and 20.20.2 is its

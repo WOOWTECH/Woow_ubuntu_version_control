@@ -1,16 +1,20 @@
 name: Build lock vendor pins
 # Real runs for release 2026.12.27-rc1 on throwaway GitHub runners, public sources only:
 # - nodejs-20: the NodeSource pin of provenance.json against the vendor's signed index, then
-#   build.py's own vendor-nodejs step installs it, and the pinned Cockpit gateway starts on it;
+#   build.py's own vendor-nodejs step installs it, the apt commands of woow-release.py's platform
+#   step run on top of it as on an image build (no Ubuntu nodejs or npm, every lock pin in one run,
+#   held) and it stays, and the pinned Cockpit gateway starts on it;
 # - cli-lockfiles: the committed Claude Code and Codex npm lockfiles are regenerated from their
 #   package.json with the native installer's Node.js and must be byte-identical; npm ci from them
 #   installs the release versions and refuses a changed integrity;
 # - platform-packages: the netavark and aardvark-dns pins of provenance.json against the Ubuntu
-#   archive's signed index, then the apt commands of woow-release.py's platform step for real (every
+#   archive's signed index, then the apt commands of woow-release.py's platform step for real as
+#   after a direct apply (the runner has no nodejs, so Ubuntu's nodejs and npm come along; every
 #   locked platform package installed at its version in one run, and held);
 # - mutation-check: each follow-up change of this branch, undone in a scratch copy, fails its tests.
 # Logs only: no artifacts, no secrets, nothing from any other machine. Downloads retry transient
-# server errors (a 503 from raw.githubusercontent.com stopped one run).
+# server errors (a 503 from raw.githubusercontent.com stopped one run). gpgv's own messages go to a
+# file: only the VALIDSIG fingerprint is printed (on a refusal, the status keywords and key IDs).
 on:
   push:
     branches: [feat/build-from-release-lock-20261227]
@@ -47,7 +51,8 @@ jobs:
           found="$(gpg --batch --homedir "$dir/gnupg" --with-colons --show-keys "$dir/keyring.gpg" | awk -F: '$1 == "fpr" {print $10; exit}')"
           echo "primary key fingerprint $found"
           test "$found" = "$fingerprint"
-          gpgv --keyring "$dir/keyring.gpg" --status-fd 3 --output "$dir/Release" "$dir/InRelease" 3> "$dir/status"
+          gpgv --keyring "$dir/keyring.gpg" --status-fd 3 --output "$dir/Release" "$dir/InRelease" 3> "$dir/status" 2> "$dir/gpgv.log" \
+            || { awk '$2 ~ /^(BADSIG|ERRSIG|NO_PUBKEY|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ {print $2, $3}' "$dir/status"; echo 'gpgv refused InRelease'; exit 1; }
           signer="$(awk '$2 == "VALIDSIG" {print $NF}' "$dir/status")"
           echo "InRelease: good signature, primary key $signer"
           test "$signer" = "$fingerprint"
@@ -80,16 +85,12 @@ jobs:
           print('woow-release.py: cloudflare entrance node check passes; platform leaves out nodejs and npm')
           print(' '.join(packages))
           PY
-      - name: apt keeps this nodejs when the platform step installs its Ubuntu packages (simulation only)
+      - name: The platform step's apt commands for real on top of this nodejs, as on an image build; nodejs stays
         run: |
           set -euo pipefail
-          sudo apt-get update -qq || echo 'apt-get update reported a problem; simulating with the lists the runner has'
-          packages="$(python3 -I -c 'import importlib.util; s = importlib.util.spec_from_file_location("r", "distribution/installer/woow-release.py"); r = importlib.util.module_from_spec(s); s.loader.exec_module(r); print(" ".join(r.platform_apt_packages(True)))')"
-          # shellcheck disable=SC2086  # one word per package
-          sudo apt-get install -s -y $packages > "$RUNNER_TEMP/platform-simulation.txt"
-          grep -E '^(Inst|Remv|Conf) nodejs ' "$RUNNER_TEMP/platform-simulation.txt" && { echo 'the platform packages would replace nodejs'; exit 1; }
-          echo 'platform packages: nodejs 20.20.2-1nodesource1 stays'
-          echo 'For comparison, with Ubuntu npm as the earlier platform list had it:'
+          python3 -I distribution/ci/build-lock/run-platform-apt.py --i-am-a-throwaway-ci-runner --vendor-nodejs
+          test "$(/usr/bin/node --version)" = v20.20.2
+          echo 'For comparison, with Ubuntu npm as the earlier platform list had it (simulation only):'
           sudo apt-get install -s -y npm 2>&1 | grep -E '^(Inst|Remv) (nodejs|npm) |^E: ' || true
       - name: The pinned Cockpit public gateway starts on /usr/bin/node
         run: |
@@ -217,7 +218,8 @@ jobs:
           curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/InRelease" "$(pin in_release.url)"
           curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/Packages.xz" "$repository/dists/$(pin suite)/$(pin packages_index.path)"
           # the runner's own Ubuntu archive keyring (package ubuntu-keyring); the signer must be the recorded key
-          gpgv --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg --status-fd 3 --output "$dir/Release" "$dir/InRelease" 3> "$dir/status"
+          gpgv --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg --status-fd 3 --output "$dir/Release" "$dir/InRelease" 3> "$dir/status" 2> "$dir/gpgv.log" \
+            || { awk '$2 ~ /^(BADSIG|ERRSIG|NO_PUBKEY|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ {print $2, $3}' "$dir/status"; echo 'gpgv refused InRelease'; exit 1; }
           signer="$(awk '$2 == "VALIDSIG" {print $NF}' "$dir/status")"
           echo "InRelease: good signature, primary key $signer"
           test "$signer" = "$fingerprint"

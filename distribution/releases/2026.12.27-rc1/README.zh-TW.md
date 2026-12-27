@@ -175,7 +175,8 @@ Xvfb 畫面上；交出去的機器要不要也這樣，還沒決定（等負責
 `dists/nodistro/InRelease` 裡，而 InRelease 用 gpgv 對 NodeSource 金鑰
 `6F71F525282841EEDAF851B42F59B5F99B1BE0B4` 驗證通過（`provenance.json` 的 `vendor_packages`）。
 沒有從參考機的 apt 設定拿任何東西。`build-lock-vendor-pins.yml` 這個工作流程會在 GitHub 的機器上
-重新檢查簽章和索引，並用建置本身的指令把套件裝一次。
+重新檢查簽章和索引，用建置本身的指令把套件裝一次，再像母片建置那樣接著跑系統套件步驟的 apt 指令
+（不裝 Ubuntu 的 `nodejs` 和 `npm`，所有版本鎖的套件在同一次安裝裡指定版本，再鎖住版本）：這個套件仍然保留。
 
 建置步驟 `vendor-nodejs` 在 `release-platform` 之前下載套件、核對大小和 sha256，再用 `apt-get` 安裝。
 之後系統套件步驟就不裝 Ubuntu 的 `nodejs` 和 `npm`（這個套件自己提供 `npm` 10.8.2，而且和 Ubuntu 的 npm 互斥）。
@@ -183,6 +184,11 @@ Xvfb 畫面上；交出去的機器要不要也這樣，還沒決定（等負責
 一定要有這個版本（`vendor_packages`），沒裝或版本不同就判定失敗；直接用 `apply` 裝的機器只在報告裡列出來。
 沒有這個套件時（不是照 `build-plan.json` 建的機器），系統套件步驟照舊裝 Ubuntu 的 nodejs 18，並提示這台裝不了
 `cloudflare` 模式的 Pi 入口；`cockpit` 也會在改任何東西之前就拒絕裝這種入口。
+
+關於更新流程：從母片做出來的設備會一直算是母片建置（封裝時保留 `/etc/woow-image/image.json`），而 `apply`
+（最後會跑 `verify`）不會安裝任何供應商套件（只有建置步驟 `vendor-nodejs` 會）。所以之後的版本如果換掉這個
+固定版本，在新套件送到這些設備之前，`verify` 都會判定失敗；那個版本要先在 `apply` 或它的更新流程裡加上安裝
+供應商套件的步驟（`provenance.json` 的 `vendor_packages.update_path`）。這個版本不受影響：母片裝的就是這個版本。
 
 母片只裝套件本身，設備上不加 NodeSource 的 apt 來源或金鑰。Node.js 20 已在 2026-04-30 停止支援，
 20.20.2 是最後一版，那個套件庫不會再有更新；第二片母片應該換成仍在支援的 Node.js 版本。

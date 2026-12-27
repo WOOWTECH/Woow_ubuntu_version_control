@@ -183,6 +183,42 @@ class PlatformIndex(unittest.TestCase):
         self.assertFalse([c for c in skipped if 'apt-get' in c or 'apt-mark' in c])
 
 
+class PlatformOnTheReleaseNode(unittest.TestCase):
+    """run-platform-apt.py --vendor-nodejs: the platform step on top of the release Node.js (image builds)."""
+
+    def test_the_install_names_no_ubuntu_node_on_top_of_the_release_node_and_it_must_stay(self):
+        self.assertEqual(platform_apt.ubuntu_node_in(['sudo', 'apt-get', 'install', '-y', 'git', 'podman=4.9.3']), [])
+        self.assertEqual(platform_apt.ubuntu_node_in(['sudo', 'apt-get', 'install', '-y', 'nodejs', 'git', 'npm=9.2.0']),
+                         ['nodejs', 'npm=9.2.0'])
+        with mock.patch.object(platform_apt.release, 'vendor_nodejs_installed', return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            [install] = [c for c in platform_apt.recorded_commands() if c[:3] == ['sudo', 'apt-get', 'install']]
+        self.assertEqual(platform_apt.ubuntu_node_in(install), [])
+        with mock.patch.object(platform_apt.release, 'vendor_nodejs_installed', return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()):
+            [install] = [c for c in platform_apt.recorded_commands() if c[:3] == ['sudo', 'apt-get', 'install']]
+        self.assertEqual(platform_apt.ubuntu_node_in(install), ['nodejs', 'npm'])  # the direct-apply variant
+        release_node = platform_apt.release.VENDOR_NODEJS['version']
+        cases = {
+            'kept': ({'nodejs': release_node}, []),
+            'replaced by Ubuntu nodejs and npm': ({'nodejs': '18.19.1+dfsg-6ubuntu5', 'npm': '9.2.0~ds1-2'}, 2),
+            'removed': ({}, 1),
+            'Ubuntu npm next to it': ({'nodejs': release_node, 'npm': '9.2.0~ds1-2'}, 1),
+        }
+        for name, (installed, expected) in cases.items():
+            with self.subTest(name), mock.patch.object(platform_apt.release, 'installed_version', side_effect=installed.get):
+                problems = platform_apt.vendor_node_kept()
+                self.assertEqual(problems if expected == [] else len(problems), expected)
+
+    def test_without_the_release_node_the_image_build_variant_runs_nothing(self):
+        with mock.patch.dict(platform_apt.os.environ, {'GITHUB_ACTIONS': 'true'}), \
+                mock.patch.object(platform_apt.release, 'vendor_nodejs_installed', return_value=False), \
+                mock.patch.object(platform_apt.subprocess, 'run', side_effect=AssertionError('nothing runs')), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(platform_apt.main(['--i-am-a-throwaway-ci-runner', '--vendor-nodejs']), 1)
+        self.assertIn('the release Node.js is not installed', err.getvalue())
+
+
 class Mutations(unittest.TestCase):
     def test_every_mutation_names_a_file_and_tests_that_exist(self):
         for finding, what, path, old, new, tests in mutations.MUTATIONS:
@@ -239,6 +275,19 @@ class Workflows(unittest.TestCase):
         self.assertIn('test "$signer" = "$fingerprint"', body)
         self.assertIn('run-platform-apt.py --i-am-a-throwaway-ci-runner', body)
         self.assertLess(body.index('check-vendor-index.py'), body.index('run-platform-apt.py'))
+
+    def test_the_nodejs_job_runs_the_platform_step_on_top_of_the_release_node(self):
+        body = dict(self.jobs(self.text('build-lock-vendor-pins.yml')))['nodejs-20']
+        self.assertIn('run-platform-apt.py --i-am-a-throwaway-ci-runner --vendor-nodejs', body)
+        self.assertLess(body.index('run-vendor-step.py vendor-nodejs'), body.index('run-platform-apt.py'))
+        self.assertNotIn('apt-get install -s -y $packages', body)  # no simulation stands in for the real run
+
+    def test_gpgv_messages_stay_out_of_the_log(self):
+        # gpgv names the signing key's user ID; only the VALIDSIG fingerprint is printed
+        lines = [line for line in self.text('build-lock-vendor-pins.yml').splitlines() if line.strip().startswith('gpgv ')]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIn('2> "$dir/gpgv.log"', line)
 
     def test_the_new_ci_files_carry_no_host_details(self):
         # the logs of this public repository's workflows are public

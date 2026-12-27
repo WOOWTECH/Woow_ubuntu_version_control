@@ -22,10 +22,12 @@ BUILD = 'distribution/image/build.py'
 VERIFY = 'distribution/image/verify.py'
 BRANDS = 'distribution/installer/brand_profile.py'
 STARTUP = 'distribution/installer/patch-native-startup.py'
+PLATFORM_APT = 'distribution/ci/build-lock/run-platform-apt.py'
 T_LOCK = 'test_release_build_lock.'
 T_BRAND = 'test_release_brand.BrandIntegration.'
 T_BUILD = 'test_image_preflight_build.BuildTests.'
 T_SEAL = 'test_image_seal.DynamicNativeCliTests.'
+T_CI = 'test_ci_build_lock.PlatformOnTheReleaseNode.'
 
 # (finding, what the mutation undoes, file, old text, new text, targeted tests)
 MUTATIONS = [
@@ -137,6 +139,13 @@ MUTATIONS = [
      ' if p not in pins] + [', '] + [',
      [T_LOCK + 'PlatformPackages.test_the_platform_step_installs_every_lock_pin_in_one_apt_run_and_holds_it',
       T_LOCK + 'PlatformPackages.test_a_locked_package_is_never_also_listed_unpinned']),
+    ('CI image build', 'Ubuntu nodejs or npm in the platform install not seen on top of the release Node.js',
+     PLATFORM_APT, "if a.split('=', 1)[0] in release.UBUNTU_NODE_PACKAGES]", 'if False]',
+     [T_CI + 'test_the_install_names_no_ubuntu_node_on_top_of_the_release_node_and_it_must_stay']),
+    ('CI image build', 'a replaced release Node.js not reported after the platform install', PLATFORM_APT,
+     '    if not release.vendor_nodejs_installed():\n        problems.append',
+     '    if False:\n        problems.append',
+     [T_CI + 'test_the_install_names_no_ubuntu_node_on_top_of_the_release_node_and_it_must_stay']),
     ('F12', 'old feature profile id refused', BRANDS,
      'not in (FEATURE_PROFILE, *FEATURE_PROFILE_ALIASES)', 'not in (FEATURE_PROFILE,)',
      ['test_brand_profile.BrandMaterialSafety.test_feature_profile_id_and_its_old_alias_select_the_current_profile']),
