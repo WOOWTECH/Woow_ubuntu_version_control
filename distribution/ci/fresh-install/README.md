@@ -58,6 +58,8 @@ could not run as designed (a pull or container start failed, or a phase has no d
   commit before Woow_podman_nextcloud PR #13, and `install-k8s`, whose failure is accepted only
   when the k8s admin reports "no cluster configured" and the upstream smoke then passes
   (`k8s-no-cluster-smoke`, required).
+- Background diagnostics only write data and never decide a result: the omnigent watchers
+  (`omnigent-db-watch.py`, `omnigent-dns-probe.py`) and the experiments below.
 - Waits end in a failure, never in a pass: container health still `starting` after 240 s, a URL
   without an answer, a k8s admin that never settles, a heal that does not happen in 150 s.
 - Commands whose exit status is deliberately not a check are labelled where they run: cleanup

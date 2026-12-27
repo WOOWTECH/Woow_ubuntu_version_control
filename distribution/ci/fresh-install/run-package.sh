@@ -175,7 +175,12 @@ omnigent_unwatch() {
 }
 
 recipe_omnigent() {
-  local rc
+  local rc probe_pid
+  # Diagnostic data for the first-install finding of runs 1 and 2: name lookups of
+  # omnigent-postgres from inside omnigent-server and omnigent-runner, side by side, for 180 s
+  # from each container's start (omnigent-dns-probe.py). Data only: the install step decides.
+  python3 -I "$HERE/omnigent-dns-probe.py" "$LOGS" 180 &
+  probe_pid=$!
   omnigent_watch watch-install
   step install yes bash "$SRC/scripts/install.sh" --yes
   rc=$?
@@ -188,6 +193,8 @@ recipe_omnigent() {
     step install-rerun no bash "$SRC/scripts/install.sh" --yes
     omnigent_unwatch
   fi
+  wait "$probe_pid"
+  echo "dns probes: launcher exit status $? (diagnostic data, not a check)"
   return "$rc"
 }
 

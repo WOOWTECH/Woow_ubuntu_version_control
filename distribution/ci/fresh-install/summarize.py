@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Merge the per-package result.json files of one workflow run into summary.json and a table.
 
-    summarize.py <directory with one sub-directory per downloaded artifact> <run URL> [matrix JSON]
+    summarize.py <directory with the downloaded artifacts> <run URL> [matrix JSON]
 
-With the matrix of the plan job, a job without a result.json is listed as "missing". Exit 1 when
-any job did not pass or is missing, so the summary never reads greener than the jobs.
+result.json files are found at any depth: download-artifact puts each artifact in its own
+sub-directory when the pattern matches several, but unpacks a single match directly into the
+directory. With the matrix of the plan job, a job without a result.json is listed as "missing".
+Exit 1 when any job did not pass, is missing or has two results, so the summary never reads
+greener than the jobs.
 """
 import json
 import os
@@ -16,7 +19,7 @@ def main():
     root, run_url = Path(sys.argv[1]), sys.argv[2]
     planned = json.loads(sys.argv[3])['include'] if len(sys.argv) > 3 and sys.argv[3] else []
     rows = []
-    for result in sorted(root.glob('*/result.json')):
+    for result in sorted(root.rglob('result.json')):
         data = json.loads(result.read_text())
         meta = data.get('source') or {}
         proof = [s['step'] for s in data.get('steps', []) if s['required'] and s['rc'] == 0]
@@ -39,6 +42,12 @@ def main():
             'images_note': data.get('images_note', ''),
         })
     seen = {r['job'] for r in rows}
+    for job in sorted(seen):
+        twice = [r for r in rows if r['job'] == job]
+        if len(twice) > 1:
+            for r in twice:
+                r['result'] = 'duplicate'
+                r['problems'] = r['problems'] + ['two result.json files for this job']
     for job in planned:
         if job['name'] not in seen:
             rows.append({'package': job['id'], 'job': job['name'], 'repo': '', 'commit': '', 'ref': '',

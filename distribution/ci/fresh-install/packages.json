@@ -117,7 +117,7 @@
       "http": [{"url": "http://127.0.0.1:8000/health", "expect": [200]}],
       "images": "server (public GHCR) and PostgreSQL from the lock by digest; localhost/woow-omnigent-runner built in the job by install.sh (Containerfile.runner)",
       "not_covered": ["Model provider sign-in for the runner (external authorization)", "Image ID equality with the reference machine for the locally built runner image"],
-      "repeat": 3,
+      "repeat": 4,
       "disk": "normal",
       "timeout": 75
     },
