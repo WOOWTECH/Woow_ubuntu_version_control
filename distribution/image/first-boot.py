@@ -66,11 +66,15 @@ def unsealed_problem(root, seal, states=FIRST_BOOT_STATES):
     identity phase as its first act, so a resumed first boot sees 'booted'.
     """
     state = seal.get('state')
+    if not seal:
+        return 'no golden-image seal record (/' + lib.SEAL_RECORD + '); first boot runs only on a flashed device'
     if state == 'sealed' and state not in states:
         return ("the seal record still says 'sealed': the identity phase has not started on this disk, and the "
                 'user phase runs only after it, during the first boot of a flashed device')
     if state not in states:
-        return 'no sealed golden-image record (' + lib.SEAL_RECORD + '); first boot runs only on a flashed device'
+        why = ': seal.py did not finish on this disk' if state == 'in-progress' else ''
+        return (f'the seal record (/{lib.SEAL_RECORD}) says {state!r}, not ' + ' or '.join(map(repr, states)) + why +
+                '; first boot runs only on a flashed device made from a sealed golden image')
     for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
         if lib.exists(lib.under(root, marker)):
             return marker + ' exists: this is the build machine, not a flashed device'

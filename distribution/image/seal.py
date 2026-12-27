@@ -503,12 +503,13 @@ class Sealer:
         base = lib.under(self.root, 'var/log')
         if not base.is_dir():
             return
-        # journald keeps a folder per machine named after its machine-id: the build
-        # machine's machine-id must not travel as a folder name either.
+        # journald keeps a folder per machine named after its machine-id, and one per
+        # journal namespace ('<machine-id>.<namespace>'): the build machine's
+        # machine-id must not travel as a folder name either.
         journal = base / 'journal'
         if journal.is_dir() and not journal.is_symlink():
             for child in sorted(journal.iterdir()):
-                if lib.MACHINE_ID_NAME.match(child.name):
+                if lib.JOURNAL_MACHINE_FOLDER.match(child.name):
                     self.act('logs', child, 'remove')
         for path in sorted(base.rglob('*'), reverse=True):
             if path.is_symlink() or not path.is_file():

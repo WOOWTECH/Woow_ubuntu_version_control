@@ -26,6 +26,9 @@ STANDARD_NETPLAN = ('# Let NetworkManager manage all devices on this system\nnet
 # Assembled at run time (a join, which the compiler does not fold into one constant) so secret
 # scanners do not mistake this fake key for a real one, in the source or in a compiled .pyc.
 FAKE_KEY = ''.join(['-----BEGIN OPENSSH ', 'PRIVATE KEY-----\nAAAA\n-----END OPENSSH ', 'PRIVATE KEY-----\n'])
+# What npm's config documentation shows as an example (assembled the same way).
+VENDOR_EXAMPLE = ''.join(['cert and key options take PEM text, for example "-----BEGIN RSA ',
+                          'PRIVATE KEY-----\\nXXXX..." (example only)\n'])
 
 
 def write(root, rel, text='', mode=None):
@@ -249,6 +252,101 @@ class SealTests(unittest.TestCase):
         result = verify.static_checks(verify.Context(self.root, user='woow', home=self.home))
         self.assertIn('secret-scan', result['failed'])
         self.assertIn('var/backups/woowtech-other/key.pem', next(c for c in result['checks'] if c['name'] == 'secret-scan')['detail'])
+
+    def kept_program_trees(self):
+        manifest = json.loads((IMAGE / 'seal-manifest.json').read_text())
+        return [pattern.replace('~', self.home, 1) for pattern in verify.kept_program_trees(manifest)]
+
+    def test_kept_program_trees_are_skipped_for_key_formats_but_not_for_the_canary(self):
+        # Vendor docs and tests in the kept Pi programs carry example keys (npm's config docs,
+        # aws-sdk, zod and Next.js tests, cryptography, PyJWT): a real build machine must pass.
+        trees = self.kept_program_trees()
+        self.assertIn(self.home + '/.local/share/pi-agent/node', trees)
+        self.assertIn(self.home + '/.local/share/pi-agent/omnigent/venv', trees)
+        for tree in trees:
+            write(self.root, tree + '/lib/node_modules/npm/docs/config.md', VENDOR_EXAMPLE)
+        report = self.sealer().run()
+        self.assertTrue(report['kept']['native-pi-programs'])
+        self.assertTrue(report['kept']['native-pi-runtimes'])
+        for tree in trees:  # seal keeps them as they are
+            self.assertEqual((self.root / tree / 'lib/node_modules/npm/docs/config.md').read_text(), VENDOR_EXAMPLE)
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        result = verify.static_checks(context())
+        self.assertTrue(result['passed'], result['failed'])
+        detail = next(c['detail'] for c in result['checks'] if c['name'] == 'secret-scan')
+        self.assertIn(f'{len(trees)} kept program trees not searched for key formats', detail)
+        # The same text anywhere else under ~/.local/share is still found: another app, a Pi folder
+        # that is not a kept program tree, a sibling whose name only starts like a kept tree.
+        for rel in ('/.local/share/someapp/notes.md', '/.local/share/pi-agent/share/notes.md',
+                    '/.local/share/pi-agent/node-extra/notes.md', '/.local/share/pi-agent/omnigent/notes.md'):
+            path = write(self.root, self.home + rel, VENDOR_EXAMPLE)
+            result = verify.static_checks(context())
+            self.assertIn('secret-scan', result['failed'], rel)
+            detail = next(c['detail'] for c in result['checks'] if c['name'] == 'secret-scan')
+            self.assertIn('~' + rel + ' [private-key]', detail)
+            self.assertNotIn('XXXX', detail)  # names only, never the text
+            path.unlink()
+        self.assertTrue(verify.static_checks(context())['passed'])
+        # The canary is still searched for in every kept program tree.
+        for tree in trees:
+            path = write(self.root, tree + '/lib/left-behind.txt', 'build data ' + NEEDLE + '\n')
+            result = verify.static_checks(context())
+            self.assertEqual(result['failed'], ['canary-not-in-kept-files'], tree)
+            path.unlink()
+        self.assertTrue(verify.static_checks(context())['passed'])
+
+    def test_only_program_trees_under_local_share_are_skipped(self):
+        # A guard for the manifest: a skip mark on configuration (Quadlets, env files) would hide secrets.
+        manifest = json.loads((IMAGE / 'seal-manifest.json').read_text())
+        marked = [e for e in manifest['keep'] if 'secret_scan' in e]
+        self.assertTrue(marked)
+        removed = [p for e in manifest['remove'] for p in e.get('paths', [])]
+        for entry in marked:
+            self.assertEqual(entry['secret_scan'], 'skip-program-files', entry['id'])
+            for pattern in entry['paths']:
+                self.assertTrue(pattern.startswith('~/.local/share/pi-agent/'), pattern)
+                self.assertFalse(any(ch in pattern for ch in '*?['), pattern)
+                for other in removed:  # never a folder seal empties, never inside one, never around one
+                    self.assertFalse(other == pattern or other.startswith(pattern + '/') or pattern.startswith(other + '/'),
+                                     (pattern, other))
+        self.assertIn('~/.local/share', manifest['secret_scan']['paths'])
+
+    def test_seal_removes_journal_namespace_folders_and_verify_flags_them(self):
+        namespace = 'var/log/journal/' + BUILD_ID + '.fakens'
+        write(self.root, namespace + '/system.journal', 'binary')
+        write(self.root, 'var/log/journal/remote/keep-folder-name', 'x')
+        self.sealer().run()
+        self.assertFalse(lib.exists(self.root / namespace))
+        self.assertTrue((self.root / 'var/log/journal/remote').is_dir())  # not a machine-id: only its files go
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        self.assertTrue(verify.static_checks(context())['passed'])
+        for name in ('fedcba9876543210' * 2 + '.fakens', 'FEDCBA9876543210' * 2 + '.a.b'):
+            folder = self.root / 'var/log/journal' / name
+            folder.mkdir()
+            result = verify.static_checks(context())
+            self.assertIn('not-booted', result['failed'], name)
+            self.assertIn('journal-empty', result['failed'], name)
+            folder.rmdir()
+        self.assertTrue(verify.static_checks(context())['passed'])
+
+    def test_a_symlinked_machine_id_is_a_trace_of_a_start(self):
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        machine_id = self.root / 'etc/machine-id'
+        machine_id.unlink()
+        write(self.root, 'var/lib/dbus/machine-id', 'fedcba9876543210' * 2 + '\n')
+        for target in ('../var/lib/dbus/machine-id', 'missing-target'):
+            machine_id.symlink_to(target)
+            result = verify.static_checks(context())
+            self.assertIn('not-booted', result['failed'], target)
+            self.assertIn('machine-id-empty', result['failed'], target)
+            detail = next(c['detail'] for c in result['checks'] if c['name'] == 'not-booted')
+            self.assertIn('/etc/machine-id is a symlink', detail)
+            self.assertNotIn('fedcba98', json.dumps(result))
+            machine_id.unlink()
+        machine_id.write_text('')
+        (self.root / 'var/lib/dbus/machine-id').unlink()
+        self.assertTrue(verify.static_checks(context())['passed'])
 
     def test_verify_static_refuses_a_tree_that_started_after_sealing(self):
         self.sealer().run()

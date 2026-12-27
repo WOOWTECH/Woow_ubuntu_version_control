@@ -265,6 +265,30 @@ class CapturePlanTests(unittest.TestCase):
         with self.assertRaises(lib.Refusal):
             plan_of(self.disk)
 
+    def test_refuses_a_second_ext_file_system(self):
+        # A separate /home, /var or /boot: the seal record and the checks for a start since
+        # sealing are read from one file system only, so the other would be copied unchecked.
+        make_gpt_disk(self.disk, self.size, [(cap.ESP_TYPE, 2048, 10239), (LINUX, 10240, 69631), (LINUX, 69632, 129023)])
+        fake_fat(self.disk, 2048 * SECTOR)
+        fake_ext(self.disk, self.ext_start, 59392 * SECTOR)
+        for state in (1, 0):  # the layout is refused first, also when the second file system is not clean
+            fake_ext(self.disk, 69632 * SECTOR, 59392 * SECTOR, state=state)
+            with self.assertRaises(lib.Refusal) as refused:
+                plan_of(self.disk)
+            message = str(refused.exception)
+            self.assertIn('Partitions 2, 3 each hold an ext2/3/4 file system', message)
+            self.assertIn('one EFI system partition and one ext4 root partition', message)
+            self.assertIn('Nothing was written', message)
+        # the same disk with only one ext file system is fine
+        put(self.disk, 69632 * SECTOR + 1024, bytes(1024))
+        with self.assertRaises(lib.Refusal) as refused:
+            plan_of(self.disk)
+        self.assertIn('partition 3 (unknown content', str(refused.exception))  # an empty partition is still refused
+        make_gpt_disk(self.disk, self.size, [(cap.ESP_TYPE, 2048, 10239), (LINUX, 10240, 69631)])
+        fake_fat(self.disk, 2048 * SECTOR)
+        fake_ext(self.disk, self.ext_start, 59392 * SECTOR)
+        self.assertEqual([s['partition'] for s in plan_of(self.disk)['segments'] if s['kind'] == 'ext'], [2])
+
     def test_refuses_damaged_or_missing_tables(self):
         put(self.disk, (self.size // SECTOR - 1) * SECTOR + 30, b'\xff')  # backup header
         with self.assertRaises(lib.Refusal):
@@ -384,6 +408,29 @@ class CaptureStreamTests(unittest.TestCase):
         self.assertFalse(report['passed'])
         self.assertIsNone(report['canary_absent'])
 
+    def test_verify_with_a_missing_or_unusable_work_folder_reports_a_problem(self):
+        plan = plan_of(self.disk)
+        image = self.dir / 'woow-test.img.zst'
+        raw_sha, size = cap.capture(self.disk, plan, image, level=1, needle=NEEDLE, check_seal=False)
+        cap.write_sidecars(image, raw_sha, size, None, {'canary': CANARY}, level=1, plan=plan, canary_checked=True)
+        not_a_folder = self.dir / 'not-a-folder'
+        not_a_folder.write_text('x')
+        for work in (self.dir / 'missing', self.dir / 'missing' / 'deeper', not_a_folder):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cap.main(['verify', '--image', str(image), '--work-dir', str(work)])
+            self.assertEqual(code, 1, work)  # a failed check, not a crash
+            self.assertEqual(err.getvalue(), '')
+            report = json.loads(out.getvalue())
+            self.assertFalse(report['passed'])
+            self.assertFalse(report['disk_checked'])
+            self.assertTrue(report['canary_absent'])  # the stream was still read and searched
+            self.assertTrue(any('work folder' in p and 'does not exist or is not a folder' in p for p in report['problems']),
+                            report['problems'])
+            self.assertFalse(lib.exists(self.dir / 'missing'))
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ['disk.img', 'not-a-folder', 'woow-test.img.zst', 'woow-test.img.zst.sha256', 'woow-test.manifest.json'])
+
 
 SEALED = {'state': 'sealed', 'release': 'r1', 'service_user': 'woow', 'uid': 1000, 'canary': CANARY}
 # A freshly sealed root file system, as far as the capture checks look.
@@ -414,10 +461,15 @@ STARTED_WORDS = ('/var/lib/woow-image/first-boot.done', '/var/lib/woow-image/fir
 
 
 class FakeDebugfs:
-    """Answers 'debugfs -R "cat|ls -p <path>" <target>' from a dict of files (path -> text)."""
+    """Answers 'debugfs -R "cat|ls -p <path>" <target>' from a dict of files (path -> text).
 
-    def __init__(self, files, list_works=True):
+    Paths in links are symlinks: listed with mode 120777, and 'cat' prints nothing,
+    as real debugfs does for a short link (it never follows it).
+    """
+
+    def __init__(self, files, list_works=True, links=()):
         self.files = {'/' + rel.strip('/'): text.encode() for rel, text in files.items()}
+        self.links = {'/' + rel.strip('/') for rel in links}
         self.list_works = list_works
         self.calls = []
 
@@ -426,7 +478,7 @@ class FakeDebugfs:
         assert args[:2] == ['debugfs', '-R'], args
         command, path = args[2].rsplit(' ', 1)
         if command == 'cat':
-            out = self.files.get(path, b'')
+            out = b'' if path in self.links else self.files.get(path, b'')
         else:
             assert command == 'ls -p', command
             prefix = path.rstrip('/') + '/'
@@ -436,8 +488,8 @@ class FakeDebugfs:
                     rest = key[len(prefix):]
                     entries[rest.split('/')[0]] = '/' in rest
             lines = ['/2/040755/0/0/.//', '/2/040755/0/0/..//']
-            lines += [f'/9/{"040755" if folder else "100644"}/0/0/{name}/{"" if folder else "1"}/'
-                      for name, folder in sorted(entries.items())]
+            lines += [f'/9/{"040755" if folder else ("120777" if prefix + name in self.links else "100644")}/0/0/'
+                      f'{name}/{"" if folder else "1"}/' for name, folder in sorted(entries.items())]
             out = ('\n'.join(lines) + '\n\n').encode() if entries and self.list_works else b'\n'
         return subprocess.CompletedProcess(args, 0, out, b'')
 
@@ -476,6 +528,23 @@ class DiskInspectionTests(unittest.TestCase):
         # names only: no file contents in the message
         for secret in ('dummy-not-a-real-pass', 'DUMMY-HOST-KEY', '0123456789abcdef0123456789abcdef'):
             self.assertNotIn(secret, facts['problem'])
+
+    def test_journal_namespace_folders_and_a_symlinked_machine_id_are_traces(self):
+        machine = '0123456789abcdef0123456789abcdef'
+        for name in (machine + '.fakens', machine.upper() + '.a.b'):
+            facts = self.facts({'var/log/journal/' + name + '/system.journal': 'J'})
+            self.assertEqual(facts['traces'], ['1 journal folders named after a machine-id in /var/log/journal'], name)
+            self.assertIn('started since it was sealed', facts['problem'])
+        # names that are not a machine-id (with or without a suffix) are no trace
+        for name in ('remote', machine[:31] + '.ns', machine + 'x', '.' + machine):
+            self.assertEqual(self.facts({'var/log/journal/' + name + '/x': 'J'})['traces'], [], name)
+        # a link points at a machine-id elsewhere; debugfs never follows it, so the link itself is the trace
+        linked = self.facts({'etc/machine-id': '', 'var/lib/dbus/machine-id': machine + '\n'}, links=['etc/machine-id'])
+        self.assertEqual(linked['traces'], ['/etc/machine-id is a symlink'])
+        self.assertIn('started since it was sealed', linked['problem'])
+        self.assertNotIn(machine, linked['problem'])
+        # the dbus machine-id may be a link (Ubuntu links it to /etc/machine-id): no trace
+        self.assertEqual(self.facts({'var/lib/dbus/machine-id': ''}, links=['var/lib/dbus/machine-id'])['traces'], [])
 
     def test_seal_state_must_be_exactly_sealed(self):
         booted = self.facts({'etc/woow-image/seal.json': json.dumps(dict(SEALED, state='booted'))})
@@ -528,25 +597,39 @@ class CaptureExt4RoundTripTests(unittest.TestCase):
     def run_tool(self, *args, **kw):
         return subprocess.run([self.tool(args[0]), *args[1:]], check=True, capture_output=True, **kw)
 
-    def make_disk(self, name, changes=None):
-        """<dir>/<name>/disk.img: GPT, FAT and ext4 holding the sealed tree plus changes (text or bytes)."""
-        base = self.dir / name
-        tree = base / 'tree'
-        for rel, content in dict(SEALED_FILES, **(changes or {})).items():
+    @staticmethod
+    def fill(tree, files):
+        for rel, content in files.items():
             path = tree / rel
             path.parent.mkdir(parents=True, exist_ok=True)
-            if isinstance(content, bytes):
+            if isinstance(content, tuple):
+                path.symlink_to(content[1])  # ('symlink', target)
+            elif isinstance(content, bytes):
                 path.write_bytes(content)
             else:
                 path.write_text(content)
+
+    def make_disk(self, name, changes=None, home=None):
+        """<dir>/<name>/disk.img: GPT, FAT and ext4 holding the sealed tree plus changes (text, bytes or
+        ('symlink', target)); with home, a second ext4 partition holds those files (a separate /home)."""
+        base = self.dir / name
+        tree = base / 'tree'
+        self.fill(tree, dict(SEALED_FILES, **(changes or {})))
         disk = base / 'disk.img'
         with open(disk, 'wb') as out:
             out.truncate(64 * MIB)
-        self.run_tool('sfdisk', '--quiet', str(disk),
-                      input=b'label: gpt\nstart=2048, size=8192, type=uefi\nstart=10240, size=118784, type=linux\n')
+        table = 'label: gpt\nstart=2048, size=8192, type=uefi\n'
+        parts = [(self.ext_offset, '59392k' if home is None else '29696k', tree)]
+        if home is None:
+            table += 'start=10240, size=118784, type=linux\n'
+        else:
+            table += 'start=10240, size=59392, type=linux\nstart=69632, size=59392, type=linux\n'
+            self.fill(base / 'home-tree', home)
+            parts.append((69632 * SECTOR, '29696k', base / 'home-tree'))
+        self.run_tool('sfdisk', '--quiet', str(disk), input=table.encode())
         self.run_tool('mkfs.vfat', '--offset=2048', str(disk), '4096')
-        self.run_tool('mkfs.ext4', '-q', '-F', '-b', '4096', '-d', str(tree), '-E', f'offset={self.ext_offset}',
-                      str(disk), '59392k')
+        for offset, size, source in parts:
+            self.run_tool('mkfs.ext4', '-q', '-F', '-b', '4096', '-d', str(source), '-E', f'offset={offset}', str(disk), size)
         return disk
 
     def setUp(self):
@@ -681,6 +764,77 @@ class CaptureExt4RoundTripTests(unittest.TestCase):
         self.assertTrue(report['canary_absent'])
         self.assertIn('not enough free space', ' '.join(report['problems']))
         self.assertFalse([p for p in self.dir.iterdir() if p.name.startswith('.woow-verify-')])
+
+    def test_real_debugfs_sees_journal_namespace_folders_and_a_symlinked_machine_id(self):
+        machine = '0123456789abcdef0123456789abcdef'
+        cases = {
+            'namespace': ({'var/log/journal/' + machine + '.fakens/system.journal': 'J'},
+                          '1 journal folders named after a machine-id in /var/log/journal'),
+            'linked-machine-id': ({'etc/machine-id': ('symlink', '../var/lib/dbus/machine-id'),
+                                   'var/lib/dbus/machine-id': machine + '\n'}, '/etc/machine-id is a symlink'),
+        }
+        for name, (changes, trace) in cases.items():
+            disk = self.make_disk(name, changes)
+            plan = plan_of(disk)
+            facts = cap.inspect_disk(str(disk), plan)
+            self.assertEqual((facts['state'], facts['traces']), ('sealed', [trace]), name)
+            image = disk.parent / 'woow-test.img.zst'
+            with self.assertRaises(lib.Refusal, msg=name) as refused:
+                cap.capture(str(disk), plan, image, level=1, needle=NEEDLE, e2image=self.tool('e2image'))
+            self.assertIn('started since it was sealed', str(refused.exception))
+            self.assertNotIn(machine, str(refused.exception))
+            self.assertEqual(sorted(p.name for p in disk.parent.iterdir()), ['disk.img', 'tree'])
+
+    def test_a_disk_with_a_separate_home_partition_is_never_captured_or_verified(self):
+        # The user-phase marker on a separate ext4 /home: the checks read the root file system only.
+        disk = self.make_disk('home', home={'woow/.local/state/woow-image/first-boot-user.done': '{}'})
+        with self.assertRaises(lib.Refusal) as refused:
+            plan_of(disk)
+        self.assertIn('Partitions 2, 3 each hold an ext2/3/4 file system', str(refused.exception))
+        # The command line refuses before it writes anything (block-device facts patched: a file, not root).
+        facts = {'device': str(disk), 'name': disk.name, 'exists': True, 'is_block': True, 'is_partition': False,
+                 'family': {}, 'size_bytes': disk.stat().st_size, 'logical_block_size': None, 'mounts': [], 'swaps': []}
+        output = disk.parent / 'must-not-exist.img.zst'
+        for extra in (['--dry-run'], []):
+            err = io.StringIO()
+            with mock.patch.object(cap, 'gather', return_value=facts), \
+                    mock.patch.object(cap, 'refuse_disk', lambda found, euid: None), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = cap.main(['capture', '--device', str(disk), '--output', str(output), '--level', '1',
+                                 '--min-output-free-gib', '0', *extra])
+            self.assertEqual(code, 2, extra)
+            self.assertIn('REFUSED: Partitions 2, 3 each hold an ext2/3/4 file system', err.getvalue())
+            self.assertEqual(sorted(p.name for p in disk.parent.iterdir()), ['disk.img', 'home-tree', 'tree'])
+        # An image made without the check (a raw copy by hand) never passes verify either.
+        image = disk.parent / 'by-hand.img.zst'
+        subprocess.run([self.tool('zstd'), '-q', '-1', '-o', str(image), str(disk)], check=True)
+        data = disk.read_bytes()
+        cap.write_sidecars(image, lib.sha256_bytes(data), len(data), None, SEALED, level=1, canary_checked=True)
+        work = self.dir / 'verify-work'
+        work.mkdir()
+        report = cap.verify_image(image, work_dir=work)
+        self.assertFalse(report['passed'])
+        self.assertFalse(report['disk_checked'])
+        self.assertTrue(any('could not be checked' in p and 'each hold an ext2/3/4 file system' in p
+                            for p in report['problems']), report['problems'])
+        self.assertEqual(list(work.iterdir()), [])
+
+    def test_canary_in_a_kept_program_tree_stops_the_capture(self):
+        # verify.py static skips the kept program trees for key formats only: every byte of
+        # them still goes through the capture stream search.
+        manifest = json.loads((IMAGE / 'seal-manifest.json').read_text())
+        # one tree of each marked keep entry (the stream search does not look at paths at all)
+        trees = [e['paths'][-1] for e in manifest['keep'] if e.get('secret_scan') == 'skip-program-files']
+        self.assertTrue(trees)
+        for number, pattern in enumerate(trees):
+            rel = 'home/woow/' + pattern.removeprefix('~/') + '/lib/node_modules/npm/docs/config.md'
+            disk = self.make_disk(f'kept-{number}', {rel: 'example text, then the canary: ' + NEEDLE.decode() + '\n'})
+            image = disk.parent / 'woow-test.img.zst'
+            with self.assertRaises(lib.Refusal, msg=pattern) as refused:
+                cap.capture(str(disk), plan_of(disk), image, level=1, needle=NEEDLE, e2image=self.tool('e2image'))
+            self.assertIn('build canary is still on the disk', str(refused.exception))
+            self.assertIn('ext4', str(refused.exception))
+            self.assertEqual(sorted(p.name for p in disk.parent.iterdir()), ['disk.img', 'tree'])
 
 
 if __name__ == '__main__':

@@ -191,7 +191,10 @@ def start_traces(ctx):
     found += ['/' + path for path in lib.BOOT_TRACES if lib.exists(lib.under(ctx.root, path))]
     found += ['~/' + path for path in lib.USER_BOOT_TRACES if lib.exists(ctx.home / path)]
     machine_id = lib.under(ctx.root, 'etc/machine-id')
-    if machine_id.is_file() and not machine_id.is_symlink() and machine_id.read_text(errors='replace').strip():
+    if machine_id.is_symlink():
+        # seal.py leaves an empty regular file; a link may point at a machine-id elsewhere
+        found.append('/etc/machine-id is a symlink')
+    elif machine_id.is_file() and machine_id.read_text(errors='replace').strip():
         found.append('a machine-id')
     etc_ssh = lib.under(ctx.root, 'etc/ssh')
     if etc_ssh.is_dir() and any(etc_ssh.glob('ssh_host_*')):
@@ -202,10 +205,24 @@ def start_traces(ctx):
 
 
 def journal_machine_folders(ctx):
+    """Entries of /var/log/journal named after a machine-id, also '<machine-id>.<namespace>'."""
     journal = lib.under(ctx.root, 'var/log/journal')
     if journal.is_symlink() or not journal.is_dir():
         return []
-    return sorted(p.name for p in journal.iterdir() if lib.MACHINE_ID_NAME.match(p.name))
+    return sorted(p.name for p in journal.iterdir() if lib.JOURNAL_MACHINE_FOLDER.match(p.name))
+
+
+def kept_program_trees(manifest):
+    """Patterns of the keep entries marked "secret_scan": "skip-program-files".
+
+    Vendor program trees (Node, Python and their packages) whose upstream
+    documentation and tests carry example keys. The key-format scan skips them;
+    the canary searches (here and in capture.py) still read every file in them.
+    The list comes from the keep entries, so what is kept and what is skipped
+    cannot drift apart.
+    """
+    return [pattern for entry in manifest.get('keep', []) if entry.get('secret_scan') == 'skip-program-files'
+            for pattern in entry['paths']]
 
 
 def contains(path, needle):
@@ -242,7 +259,9 @@ def static_checks(ctx):
         return report.result()
 
     machine_id = lib.under(ctx.root, 'etc/machine-id')
-    if not machine_id.is_file():
+    if machine_id.is_symlink():
+        report.add('machine-id-empty', 'fail', 'a symlink; must be an empty regular file so every device creates its own')
+    elif not machine_id.is_file():
         report.add('machine-id-empty', 'warn', 'missing; an empty file is preferred')
     else:
         report.ok('machine-id-empty', machine_id.stat().st_size == 0, 'must be an empty file so every device creates its own')
@@ -349,14 +368,21 @@ def static_checks(ctx):
     excluded = {ctx.rel(p) for pattern in scan.get('exclude', []) for p in ctx.paths(pattern)}
     # Folders skipped only while walking 'paths' (never for canary_extra_paths).
     walk_excluded = excluded | {ctx.rel(p) for pattern in scan.get('exclude_under_paths', []) for p in ctx.paths(pattern)}
-    hits = []
+    # Kept program trees are skipped by the key-format scan only; the canary search below still reads them.
+    programs = sorted({ctx.rel(p) for pattern in kept_program_trees(ctx.manifest) for p in ctx.paths(pattern)
+                       if p.is_dir() and not p.is_symlink()})
+    hits, searched = [], 0
     for pattern in scan['paths']:
         for base in ctx.paths(pattern):
-            for path in walk_files(ctx, base, walk_excluded):
+            for path in walk_files(ctx, base, walk_excluded | set(programs)):
+                searched += 1
                 names = lib.scan_secret_patterns(path, scan.get('max_bytes', 1024 * 1024))
                 if names:
                     hits.append(f'{ctx.rel(path)} [{",".join(names)}]')
-    report.ok('secret-scan', not hits, '; '.join(hits[:10]) + (f' (+{len(hits) - 10})' if len(hits) > 10 else ''))
+    skipped_note = (f'; {len(programs)} kept program {"tree" if len(programs) == 1 else "trees"} not searched for '
+                    'key formats (keep entries marked skip-program-files; the canary search covers them)') if programs else ''
+    report.ok('secret-scan', not hits, ('; '.join(hits[:10]) + (f' (+{len(hits) - 10})' if len(hits) > 10 else ''))
+              if hits else f'{searched} files searched' + skipped_note)
 
     # The canary planted by build.py must be gone from every kept file we can read
     # here; capture.py then proves it is not in free space either.

@@ -546,7 +546,18 @@
         "~/.local/share/pi-agent/clis",
         "~/.local/share/pi-agent/plugins"
       ],
-      "reason": "Pi Agent programs (no user data)."
+      "secret_scan": "skip-program-files",
+      "reason": "Pi Agent programs (no user data). Vendor files whose upstream docs and tests carry example keys: see secret_scan.kept_program_files_reason."
+    },
+    {
+      "id": "native-pi-runtimes",
+      "paths": [
+        "~/.local/share/pi-agent/omnigent/python",
+        "~/.local/share/pi-agent/omnigent/venv",
+        "~/.local/share/pi-agent/paseo-runtime"
+      ],
+      "secret_scan": "skip-program-files",
+      "reason": "Runtimes the native Pi installer sets up and seal never removed: the Python and virtual environment of the native Omnigent host and the Paseo runtime releases (program files, no user data). Vendor files: see secret_scan.kept_program_files_reason."
     },
     {
       "id": "image-tools",
@@ -618,6 +629,7 @@
       "~/.local/share/containers"
     ],
     "exclude_under_paths_reason": "Skipped only while walking 'paths': Podman's image storage is large and holds image layers. The Podman files that can hold build data are still searched for the canary through canary_extra_paths.",
+    "kept_program_files_reason": "Keep entries marked \"secret_scan\": \"skip-program-files\" are vendor program trees (Node, Python and their packages): upstream docs and tests (for example npm's config docs, the dotenv README, aws-sdk, zod, jose and Next.js files, cryptography and PyJWT) carry example keys and tokens. verify.py static does not search them for key formats; it still searches every file in them for the canary, and capture.py searches the whole image stream. The skipped folders are read from the keep entries, so what is kept and what is skipped cannot drift apart. Everything else under 'paths' stays searched.",
     "max_bytes": 1048576,
     "canary_extra_paths": [
       "/var/log",

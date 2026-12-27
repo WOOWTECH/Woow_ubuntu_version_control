@@ -46,16 +46,17 @@ USER_RUNNING = USER_STATE + '/first-boot-running'
 USER_DONE = USER_STATE + '/first-boot-user.done'
 USER_STEPS = USER_STATE + '/steps'
 ACCOUNT_MARKERS = '.config/woow-image/accounts'
-# What a start of the disk leaves behind (besides a machine-id, SSH host keys and a
-# journal folder named after the machine). seal.py removes all of it, so a sealed
+# What a start of the disk leaves behind (besides a machine-id, SSH host keys and
+# journal folders named after the machine). seal.py removes all of it, so a sealed
 # disk carries none; capture.py refuses a disk that does: its first boot made its
 # own identity and secrets, which an image would hand to every device.
 BOOT_TRACES = (FIRST_BOOT_DONE, FIRST_BOOT_RUNNING, FIRST_BOOT_STEPS, HANDOVER)
 USER_BOOT_TRACES = (USER_DONE, USER_RUNNING, USER_STEPS)
 # Build-time files that must never be inside a finished image.
 NOT_IN_IMAGE = (BUILD_MARKER, SEAL_IN_PROGRESS, CANARY_RECORD, ALLOW_NEW_IMAGES)
-# journald keeps one folder per machine, named after its machine-id.
-MACHINE_ID_NAME = re.compile(r'^[0-9a-fA-F]{32}$')
+# journald keeps one folder per machine, named after its machine-id, and one per
+# journal namespace, named '<machine-id>.<namespace>'.
+JOURNAL_MACHINE_FOLDER = re.compile(r'^[0-9a-fA-F]{32}(\.[^/]+)?$')
 # A fake tree used by tests must carry this file at its top.
 TEST_ROOT_MARKER = '.woow-image-test-root'
 FORBIDDEN_TEST_ROOTS = {'/', '/home', '/etc', '/var', '/usr', '/root', '/boot', '/opt', '/srv', '/tmp'}

@@ -25,11 +25,22 @@ build = load('golden_build_test', 'build.py')
 FRESH = {'os': {'ID': 'ubuntu', 'VERSION_ID': '24.04'}, 'machine': 'x86_64', 'uid': 1000, 'free_bytes': 200 * 1024 ** 3,
          'desktop_packages': ['ubuntu-desktop-minimal'], 'markers': [], 'containers': 0, 'images': 0,
          'occupied_ports': [], 'build_marker_matches': False, 'in_sudo_group': True, 'uefi': True,
-         'root_fs': {'fstype': 'ext4', 'plain_partition': True}, 'swap_partitions': []}
+         'root_fs': {'fstype': 'ext4', 'plain_partition': True}, 'swap_partitions': [],
+         'root_disk_ext_partitions': ['/dev/nvme0n1p2']}
 USED = dict(FRESH, free_bytes=16 * 1024 ** 3, markers=['existing Quadlet directory with units'], containers=55, images=60,
             occupied_ports=[9090, 8123])
 MOUNTINFO = '22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n25 22 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n'
 SWAPS = 'Filename Type Size Used Priority\n/swap.img file 4194300 0 -2\n'
+
+
+def lsblk(*parts, disk='/dev/nvme0n1'):
+    """'lsblk --json --list --paths --output NAME,TYPE,FSTYPE,PKNAME' output: (name, type, fstype, pkname)."""
+    devices = [{'name': disk, 'type': 'disk', 'fstype': None, 'pkname': None}]
+    devices += [{'name': name, 'type': kind, 'fstype': fstype, 'pkname': parent} for name, kind, fstype, parent in parts]
+    return json.dumps({'blockdevices': devices})
+
+
+UBUNTU_DEFAULT = (('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1'), ('/dev/nvme0n1p2', 'part', 'ext4', '/dev/nvme0n1'))
 
 
 class PreflightTests(unittest.TestCase):
@@ -53,10 +64,42 @@ class PreflightTests(unittest.TestCase):
         for change, name in (({'uefi': False}, 'uefi'),
                              ({'root_fs': {'fstype': 'btrfs', 'plain_partition': True}}, 'root-ext4-partition'),
                              ({'root_fs': {'fstype': 'ext4', 'plain_partition': False}}, 'root-ext4-partition'),
-                             ({'swap_partitions': ['/dev/nvme0n1p3']}, 'no-swap-partition')):
+                             ({'swap_partitions': ['/dev/nvme0n1p3']}, 'no-swap-partition'),
+                             ({'root_disk_ext_partitions': ['/dev/nvme0n1p2', '/dev/nvme0n1p3']}, 'one-ext-partition'),
+                             ({'root_disk_ext_partitions': []}, 'one-ext-partition'),
+                             ({'root_disk_ext_partitions': None}, 'one-ext-partition')):
             report = preflight.evaluate(dict(FRESH, **change))
             self.assertFalse(report['passed'], change)
             self.assertEqual({c['name'] for c in report['checks'] if not c['ok']}, {name})
+
+    def test_a_second_ext_file_system_on_the_root_disk_is_refused(self):
+        # A separate /home (or /var, /boot) would be copied by capture without the checks
+        # that read the root file system only; capture.py refuses such a disk, so does preflight.
+        home = ('/dev/nvme0n1p3', 'part', 'ext4', '/dev/nvme0n1')
+        found = preflight.root_disk_ext_partitions(lsblk(*UBUNTU_DEFAULT, home), '/dev/nvme0n1p2')
+        self.assertEqual(found, ['/dev/nvme0n1p2', '/dev/nvme0n1p3'])
+        report = preflight.evaluate(dict(FRESH, root_disk_ext_partitions=found))
+        self.assertFalse(report['passed'])
+        detail = next(c['detail'] for c in report['checks'] if c['name'] == 'one-ext-partition')
+        self.assertIn('exactly one ext2/3/4 partition', detail)
+        self.assertIn('found 2 (/dev/nvme0n1p2, /dev/nvme0n1p3)', detail)
+        self.assertIn('no separate /home', detail)
+        # ext2 and ext3 count too; partitions on other disks (the USB stick) do not
+        for fstype in ('ext2', 'ext3'):
+            other = ('/dev/nvme0n1p3', 'part', fstype, '/dev/nvme0n1')
+            self.assertEqual(len(preflight.root_disk_ext_partitions(lsblk(*UBUNTU_DEFAULT, other), '/dev/nvme0n1p2')), 2)
+        usb = (('/dev/sda', 'disk', None, None), ('/dev/sda1', 'part', 'ext4', '/dev/sda'))
+        self.assertEqual(preflight.root_disk_ext_partitions(lsblk(*UBUNTU_DEFAULT, *usb), '/dev/nvme0n1p2'),
+                         ['/dev/nvme0n1p2'])
+        # unknown layouts are refused, never guessed: LVM root, no root in the list, broken output
+        lvm = (('/dev/nvme0n1p3', 'part', 'LVM2_member', '/dev/nvme0n1'),
+               ('/dev/mapper/vg-root', 'lvm', 'ext4', '/dev/nvme0n1p3'))
+        for text, source in ((lsblk(*lvm), '/dev/mapper/vg-root'), (lsblk(*UBUNTU_DEFAULT), '/dev/sdz9'),
+                             ('not json', '/dev/nvme0n1p2'), ('', '/dev/nvme0n1p2'), ('[]', '/dev/nvme0n1p2')):
+            self.assertIsNone(preflight.root_disk_ext_partitions(text, source), (text, source))
+        detail = next(c['detail'] for c in preflight.evaluate(dict(FRESH, root_disk_ext_partitions=None))['checks']
+                      if c['name'] == 'one-ext-partition')
+        self.assertIn('lsblk could not list the root disk', detail)
 
     def test_marked_build_machine_may_resume(self):
         report = preflight.evaluate(dict(FRESH, containers=52, images=39, markers=['x'], build_marker_matches=True))
@@ -71,14 +114,20 @@ class PreflightTests(unittest.TestCase):
                 path.write_text('{}')
             (Path(root) / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
 
+            calls = []
+
             def runner(args):
-                return subprocess.CompletedProcess(args, 0, 'woow sudo\n' if args[0] == 'id' else '', '')
+                calls.append(args)
+                out = {'id': 'woow sudo\n', 'lsblk': lsblk(*UBUNTU_DEFAULT)}.get(args[0], '')
+                return subprocess.CompletedProcess(args, 0, out, '')
 
             (Path(root) / 'sys/class/block/nvme0n1p2').mkdir(parents=True)
             (Path(root) / 'sys/class/block/nvme0n1p2/partition').write_text('2\n')
             (Path(root) / 'sys/firmware/efi').mkdir(parents=True)
             facts = preflight.gather(root=root, home='/srv/woow', runner=runner, port_probe=lambda port: port == 9090,
                                      mountinfo=MOUNTINFO, swaps=SWAPS + '/dev/nvme0n1p3 partition 1000 0 -3\n')
+            self.assertIn(preflight.LSBLK, calls)  # read-only listing of the block devices
+            self.assertEqual(facts['root_disk_ext_partitions'], ['/dev/nvme0n1p2'])
             self.assertEqual(facts['root_fs'], {'fstype': 'ext4', 'plain_partition': True})
             self.assertTrue(facts['uefi'])
             self.assertEqual(facts['swap_partitions'], ['/dev/nvme0n1p3'])

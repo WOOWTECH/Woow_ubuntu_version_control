@@ -387,6 +387,35 @@ class FirstBootTests(unittest.TestCase):
         self.assertFalse(lib.exists(home))  # nothing written for the service account
         self.assertFalse(lib.exists(release.STATE))
 
+    def test_refusals_name_the_actual_seal_state(self):
+        release = self.release()
+        sealed = (self.root / lib.SEAL_RECORD).read_text()
+
+        def refusal(phase, state):
+            (self.root / lib.SEAL_RECORD).write_text(sealed)
+            if state is None:
+                (self.root / lib.SEAL_RECORD).unlink()
+            else:
+                self.set_seal_state(state)
+            with self.assertRaises(lib.Refusal) as refused:
+                getattr(self.boot(release_loader=lambda repo: release), phase)()
+            return str(refused.exception)
+
+        for phase in ('user_phase', 'identity', 'run'):
+            message = refusal(phase, 'in-progress')
+            self.assertIn("says 'in-progress'", message, phase)
+            self.assertIn('seal.py did not finish', message, phase)
+            self.assertNotIn('no sealed golden-image record', message, phase)
+            self.assertNotIn('no golden-image seal record', message, phase)
+            self.assertIn("says 'Sealed'", refusal(phase, 'Sealed'), phase)
+            self.assertIn('(/etc/woow-image/seal.json)', message, phase)  # the path on the device
+            self.assertIn('no golden-image seal record', refusal(phase, None), phase)
+        self.assertIn("not 'booted'", refusal('user_phase', 'in-progress'))
+        self.assertIn("not 'sealed' or 'booted'", refusal('identity', 'in-progress'))
+        self.assertIn("still says 'sealed'", refusal('user_phase', 'sealed'))
+        self.assertEqual(self.runner.calls, [])
+        self.assertFalse(lib.exists(self.root / 'srv/woow'))
+
     def test_pulled_image_stops_before_any_service_starts_and_can_be_accepted(self):
         self.runner.images = ['a' * 64, 'b' * 64]
         release = self.release()

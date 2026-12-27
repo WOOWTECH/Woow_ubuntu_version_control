@@ -12,16 +12,19 @@ capture  copy the sealed disk into <name>.img.zst + .sha256 + .manifest.json.
          - the EFI system partition (small FAT) and a BIOS boot partition are
            copied as they are (seal never deletes anything there);
          - any other partition (swap, LVM, LUKS, btrfs, unknown) is refused.
-         Every ext4 file system must be cleanly unmounted and pass e2fsck -fn.
+         The disk must hold exactly one ext2/3/4 file system (the root; no
+         separate /home, /var or /boot), which must be cleanly unmounted and
+         pass e2fsck -fn.
          The output stream is searched for the canary that build.py planted and
          seal.py deleted; if the canary is found the output is deleted.
          Refuses a partition, a mounted, swapped or busy disk, an output on the
          same disk, an existing output, a disk without a seal record, and a disk
          that has started since it was sealed: seal record not exactly 'sealed'
-         (first boot writes 'booted' first), first-boot markers, a machine-id,
-         SSH host keys or a journal folder named after a machine (read with
-         debugfs, never mounted). Such a disk made its own identity and secrets;
-         an image of it would give them to every device.
+         (first boot writes 'booted' first), first-boot markers, a machine-id or
+         a symlinked /etc/machine-id, SSH host keys or a journal folder named
+         after a machine, also '<machine-id>.<namespace>' (read with debugfs,
+         never mounted). Such a disk made its own identity and secrets; an image
+         of it would give them to every device.
 verify   recompute both checksums of an image file against its manifest, search
          the decompressed image for the canary again, and check the disk inside
          the same way as capture (a sparse temporary copy in --work-dir, default
@@ -341,12 +344,21 @@ def capture_plan(stream, size, sector=None):
 
     primary, backup = gpt['primary'], gpt['backup']
     table_bytes = -(-primary['count'] * primary['entry_size'] // ss) * ss
+    supers = {part['number']: ext_superblock(stream, part['start'], part['length']) for part in gpt['partitions']}
+    ext_numbers = [number for number, info in supers.items() if info is not None]
+    if len(ext_numbers) > 1:
+        # The seal record, the checks for a start since sealing and verify.py static all look at the
+        # root file system only; a separate /home, /var or /boot would be copied unchecked.
+        raise lib.Refusal('Partitions ' + ', '.join(map(str, ext_numbers)) + ' each hold an ext2/3/4 file system. '
+                          'The golden image supports the Ubuntu default layout only: one EFI system partition and '
+                          'one ext4 root partition, no separate /home, /var or /boot. Reinstall the build machine '
+                          'with that layout. Nothing was written.')
     add('raw', 0, 2 * ss, what='protective MBR and primary GPT header')
     add('raw', primary['entries_lba'] * ss, primary['entries_lba'] * ss + table_bytes, what='primary GPT entries')
     for part in gpt['partitions']:
         start, end = part['start'], part['start'] + part['length']
         head = read_at(stream, start, min(part['length'], 4096))
-        info = ext_superblock(stream, start, part['length'])
+        info = supers[part['number']]
         label = f'partition {part["number"]}'
         if info is not None:
             if info['fs_bytes'] > part['length'] or info['fs_bytes'] == 0:
@@ -413,20 +425,34 @@ class FileSystem:
         return result.stdout if result.returncode == 0 else b''
 
     def names(self, directory):
-        """Entry names of a folder, parsed from 'ls -p' lines: /inode/mode/uid/gid/name/size/."""
+        """Entry names of a folder mapped to their mode (None if unreadable), parsed from 'ls -p'
+        lines: /inode/mode/uid/gid/name/size/."""
         if directory not in self.listed:
             result = self.request('ls -p', directory)
-            found = set()
+            found = {}
             for line in result.stdout.splitlines() if result.returncode == 0 else []:
                 fields = line.split(b'/')
                 if line.startswith(b'/') and len(fields) >= 7 and fields[5] not in (b'.', b'..'):
-                    found.add(fields[5].decode(errors='replace'))
+                    try:
+                        mode = int(fields[2], 8)
+                    except ValueError:
+                        mode = None
+                    found[fields[5].decode(errors='replace')] = mode
             self.listed[directory] = found
         return self.listed[directory]
 
-    def exists(self, path):
+    def split(self, path):
         parent, _sep, name = ('/' + path.strip('/')).rpartition('/')
-        return name in self.names(parent or '/')
+        return parent or '/', name
+
+    def exists(self, path):
+        parent, name = self.split(path)
+        return name in self.names(parent)
+
+    def is_symlink(self, path):
+        parent, name = self.split(path)
+        mode = self.names(parent).get(name)
+        return mode is not None and stat.S_ISLNK(mode)
 
 
 def find_root(device, plan, runner=None):
@@ -467,12 +493,15 @@ def service_home(fs, user, seal):
 def boot_traces(fs, user, seal):
     """What shows that this disk has started since it was sealed (names only, never contents)."""
     found = ['/' + path for path in lib.BOOT_TRACES if fs.exists('/' + path)]
-    if fs.read('/etc/machine-id').strip():
+    if fs.is_symlink('/etc/machine-id'):
+        # debugfs never follows a link; seal.py leaves an empty regular file
+        found.append('/etc/machine-id is a symlink')
+    elif fs.read('/etc/machine-id').strip():
         found.append('a machine-id in /etc/machine-id')
     keys = [name for name in fs.names('/etc/ssh') if name.startswith('ssh_host_')]
     if keys:
         found.append(f'{len(keys)} SSH host key files in /etc/ssh')
-    journals = [name for name in fs.names('/var/log/journal') if lib.MACHINE_ID_NAME.match(name)]
+    journals = [name for name in fs.names('/var/log/journal') if lib.JOURNAL_MACHINE_FOLDER.match(name)]
     if journals:
         found.append(f'{len(journals)} journal folders named after a machine-id in /var/log/journal')
     home = service_home(fs, user, seal)
@@ -760,7 +789,12 @@ def verify_image(image, manifest=None, work_dir=None, runner=None, reserve=VERIF
     work = Path(work_dir) if work_dir else image.parent
     canary_absent, disk = None, {'state': None, 'traces': None, 'checked': False}
     fd = copy_path = None
-    if shutil.disk_usage(work).free < reserve:
+    if not work.is_dir():
+        problems.append(f'the work folder {work} does not exist or is not a folder, so the disk inside the image '
+                        'was not checked; give --work-dir an existing folder')
+    elif not os.access(work, os.W_OK | os.X_OK):
+        problems.append(f'the work folder {work} is not writable, so the disk inside the image was not checked')
+    elif shutil.disk_usage(work).free < reserve:
         problems.append(f'not enough free space in {work} for the temporary copy that the disk check needs')
     else:
         fd, name = tempfile.mkstemp(prefix='.woow-verify-', suffix='.raw', dir=work)

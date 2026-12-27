@@ -22,7 +22,7 @@
 | A5 | 體檢 | `python3 distribution/image/preflight.py` | 顯示 `Preflight passed` |
 | A6 | 映像檔材料 | 材料硬碟已接上；大小和校驗碼跟該版本的 `materials.json` 一致 | 全部一致 |
 | A7 | 程式版本 | `git rev-parse HEAD`、`git status` | 跟發佈說明寫的版本一樣，而且沒有未存的修改 |
-| A8 | 硬碟配置 | `findmnt -n -o SOURCE,FSTYPE /`、`ls /sys/firmware/efi`、`swapon --show` | 系統分割區是 ext4、直接在分割區上（沒有 `/dev/mapper`）；UEFI 開機；交換空間是檔案（TYPE `file`）；體檢的 `uefi`、`root-ext4-partition`、`no-swap-partition` 都通過 |
+| A8 | 硬碟配置 | `findmnt -n -o SOURCE,FSTYPE /`、`ls /sys/firmware/efi`、`swapon --show`、`lsblk -f /dev/<硬碟>` | 系統分割區是 ext4、直接在分割區上（沒有 `/dev/mapper`）；UEFI 開機；交換空間是檔案（TYPE `file`）；硬碟上只有一個 EFI 分割區（vfat）和唯一一個 ext2/3/4 分割區，也就是系統分割區（沒有另外切 `/home`、`/var` 或 `/boot`）；體檢的 `uefi`、`root-ext4-partition`、`one-ext-partition`、`no-swap-partition` 都通過 |
 | A9 | 體檢不能被跳過（反向測試，在任何體檢不過的機器上） | `python3 distribution/image/build.py --allow-pending --only mark-build-machine --temporary-sudo` | 顯示 `REFUSED: Preflight refused ...`；沒有產生 `/etc/woow-image/build-machine.json`，也沒有 `/etc/sudoers.d/woow-image-build` |
 
 ## B. 安裝
@@ -51,9 +51,9 @@
 
 | 編號 | 檢查什麼 | 怎麼檢查 | 怎樣算通過 |
 | --- | --- | --- | --- |
-| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明（出貨前必須解決的項目見 D6）；其中包含 `netplan-reset`、`cloud-init-off`、`swap-cleared`、`no-password-hashes`、`removed:podman-database`、`canary-recorded`、`canary-not-in-kept-files`、`not-booted`、`journal-empty`、`no-allow-new-images`、`removed:installer-system-backups` |
+| D1 | 清場檢查 | 用唯讀方式把系統分割區掛到 `/mnt`；`sudo python3 /tmp/woow-image/verify.py static --root /mnt` | `passed: true`；每個 `warn` 都有說明（出貨前必須解決的項目見 D6）；其中包含 `netplan-reset`、`cloud-init-off`、`swap-cleared`、`no-password-hashes`、`removed:podman-database`、`canary-recorded`、`canary-not-in-kept-files`、`not-booted`、`journal-empty`、`no-allow-new-images`、`removed:installer-system-backups`、`secret-scan`（它的說明會寫有幾個保留的程式資料夾，也就是標成 `skip-program-files` 的保留項目，沒有做金鑰格式掃描；暗號檢查仍然涵蓋它們） |
 | D2 | 硬碟使用中時會拒絕（反向測試） | `/mnt` 還掛著時執行 `capture.py capture --dry-run` | 顯示 `REFUSED ... in use` |
-| D3 | 翻模計畫 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst --dry-run` | 列出的配置：分割表和 EFI 分割區是 `raw`（原樣複製）、系統分割區是 `ext`（只複製用到的資料），其餘是 `zero`；`canary_check: true` |
+| D3 | 翻模計畫 | 卸載後執行 `sudo python3 /tmp/woow-image/capture.py capture --device /dev/<硬碟> --output <隨身硬碟>/woow-golden-<版本>.img.zst --dry-run` | 列出的配置：分割表和 EFI 分割區是 `raw`（原樣複製）、系統分割區是唯一的 `ext`（只複製用到的資料），其餘是 `zero`；`canary_check: true` |
 | D3b | 翻模 | 同一個指令拿掉 `--dry-run` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json`；說明檔寫著 `canary_checked: true`、`canary_found: false`、`seal_state: "sealed"`、`started_since_seal_checked: true` |
 | D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>`（如果母片所在的硬碟放不下「硬碟用到的部分再加 1 GiB」的暫存副本，加上 `--work-dir <有空間的資料夾>`） | `passed: true`、`canary_absent: true`、`disk_checked: true`、`seal_state: "sealed"`、`started_since_seal: false`、`boot_traces: []`；母片資料夾和暫存資料夾裡沒有留下 `.woow-verify-*` 檔 |
 | D4b | 另外再找一次暗號 | 把說明檔裡 `canary.needle_reversed` 倒過來就是 `<暗號>`；`zstd -dc <母片檔> \| grep -c -a -F '<暗號>'` | 顯示 `0` |

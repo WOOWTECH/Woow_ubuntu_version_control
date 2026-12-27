@@ -68,6 +68,27 @@ def swap_partitions(swaps):
     return [fields[0] for fields in (line.split() for line in swaps.splitlines()[1:]) if len(fields) > 1 and fields[1] == 'partition']
 
 
+EXT_TYPES = ('ext2', 'ext3', 'ext4')
+LSBLK = ['lsblk', '--json', '--list', '--paths', '--output', 'NAME,TYPE,FSTYPE,PKNAME']
+
+
+def root_disk_ext_partitions(lsblk_json, source):
+    """The ext2/3/4 partitions on the disk that holds the root partition, from LSBLK output; None if unknown.
+
+    capture.py copies only a disk with one ext file system (the root): the seal
+    record and the checks for a start since sealing are read from it alone.
+    """
+    try:
+        devices = json.loads(lsblk_json or '{}').get('blockdevices') or []
+    except (ValueError, AttributeError):
+        return None
+    root = next((d for d in devices if isinstance(d, dict) and d.get('name') == source), None)
+    if not root or root.get('type') != 'part' or not root.get('pkname'):
+        return None
+    return sorted(d['name'] for d in devices if isinstance(d, dict) and d.get('type') == 'part'
+                  and d.get('pkname') == root['pkname'] and d.get('fstype') in EXT_TYPES)
+
+
 def read_text(path):
     try:
         return Path(path).read_text()
@@ -88,7 +109,11 @@ def gather(root='/', home=None, runner=default_runner, port_probe=listening, mou
              'build_marker_matches': False, 'in_sudo_group': False,
              'uefi': lib.under(root, 'sys/firmware/efi').is_dir(),
              'root_fs': {'fstype': fstype, 'plain_partition': plain},
-             'swap_partitions': swap_partitions(read_text('/proc/swaps') if swaps is None else swaps)}
+             'swap_partitions': swap_partitions(read_text('/proc/swaps') if swaps is None else swaps),
+             'root_disk_ext_partitions': None}
+    listed = runner(LSBLK) if source else None
+    if listed is not None and listed.returncode == 0:
+        facts['root_disk_ext_partitions'] = root_disk_ext_partitions(listed.stdout, source)
     for pattern, reason in WOOW_MARKERS:
         path = lib.under(root, home_rel + pattern[1:]) if pattern.startswith('~') else lib.under(root, pattern)
         if path.is_dir() and pattern.endswith('systemd'):
@@ -137,6 +162,12 @@ def evaluate(facts, min_free_gib=MIN_FREE_GIB):
           + str(root_fs.get('fstype')) + (' on a plain partition' if root_fs.get('plain_partition') else ' not on a plain partition'))
     check('no-swap-partition', not facts.get('swap_partitions'),
           'swap must be a file, not a partition; found ' + (', '.join(facts.get('swap_partitions') or []) or 'none'))
+    ext_parts = facts.get('root_disk_ext_partitions')
+    check('one-ext-partition', ext_parts is not None and len(ext_parts) == 1,
+          'the root disk must hold exactly one ext2/3/4 partition, the root (EFI system partition plus one ext4 root; '
+          'no separate /home, /var or /boot); found ' +
+          ('an unknown layout (lsblk could not list the root disk)' if ext_parts is None else
+           f'{len(ext_parts)}' + (f' ({", ".join(ext_parts)})' if ext_parts else '')))
     resuming = facts['build_marker_matches']
     if resuming:
         check('fresh', True, 'resuming a build on this marked build machine')
