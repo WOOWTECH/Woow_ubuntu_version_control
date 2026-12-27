@@ -32,6 +32,12 @@ def locks():
             for d in sorted(RELEASES.iterdir()) if (d / 'lock.json').is_file()}
 
 
+def new_release_paths():
+    paths = [p for d in sorted(RELEASES.iterdir()) if d.is_dir() and d.name not in SCAN_EXEMPT
+             for p in sorted(d.rglob('*')) if p.is_file()]
+    return paths + sorted(MATERIALS.glob('*'))
+
+
 class ReleaseLocks(unittest.TestCase):
     def test_there_is_more_than_the_first_lock(self):
         self.assertIn('2026.12.27-rc1', locks())
@@ -110,10 +116,45 @@ class ReleaseLocks(unittest.TestCase):
         lock = locks()['2026.12.27-rc1']
         self.assertEqual(material['cockpit']['commit'], lock['sources']['Woow_cockpit'])
 
+    def test_pending_swaps_name_full_commits(self):
+        for name in locks():
+            path = RELEASES / name / 'provenance.json'
+            if not path.exists():
+                continue
+            provenance = json.loads(path.read_text())
+            pending = [p for entry in provenance['sources'].values() for p in entry.get('pending', [])]
+            for change in pending + provenance.get('pending_changes', []):
+                with self.subTest(release=name, change=change['change']):
+                    if change['swap_to'] is not None:
+                        self.assertRegex(change['swap_to'], r'^[a-f0-9]{40}$')
+                    self.assertTrue(change['status'])
+
+    def test_remote_access_packages_are_pinned(self):
+        # Delivered devices are maintained through RustDesk or Tailscale (no SSH), so the
+        # first image must install exactly the reference versions, from their vendors.
+        lock = locks()['2026.12.27-rc1']
+        provenance = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())
+        packages = provenance['remote_access']['packages']
+        self.assertEqual(set(packages), {'tailscale', 'rustdesk'})
+        for name, entry in packages.items():
+            with self.subTest(package=name):
+                self.assertRegex(entry['version'], r'^\d+(\.\d+)+$')
+                self.assertEqual(entry['architecture'], 'amd64')
+                self.assertRegex(entry['sha256'], r'^[a-f0-9]{64}$')
+                self.assertRegex(entry['url'], r'^https://[^\s]+\.deb$')
+                self.assertGreater(entry['size'], 0)
+                self.assertTrue(entry['proof'] and set(entry['proof']) <= set(provenance['proof_methods']))
+                # platform_install would apt-get install them without their vendor sources.
+                self.assertNotIn(name, lock['platform_packages'])
+
+    def test_new_release_files_record_no_environment_values(self):
+        # Host env and config files are recorded by variable NAME only.
+        for path in new_release_paths():
+            with self.subTest(path=str(path.relative_to(DIST))):
+                self.assertIsNone(re.search(r'Environment="?[A-Za-z_][A-Za-z0-9_]*=', path.read_text()))
+
     def test_new_release_files_have_no_host_details(self):
-        paths = [p for d in sorted(RELEASES.iterdir()) if d.is_dir() and d.name not in SCAN_EXEMPT
-                 for p in sorted(d.rglob('*')) if p.is_file()]
-        paths += sorted(MATERIALS.glob('*'))
+        paths = new_release_paths()
         self.assertTrue(paths)
         for path in paths:
             with self.subTest(path=str(path.relative_to(DIST))):
