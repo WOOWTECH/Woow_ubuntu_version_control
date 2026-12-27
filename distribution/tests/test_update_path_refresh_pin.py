@@ -353,17 +353,47 @@ class Check(Base):
         self.assertEqual(code, 3, out)
         self.assertIn(f'NEWER: 2026.12.28.1 ({new})', out)
 
-    def test_an_unmerged_release_branch_is_only_a_note(self):
+    def test_an_unmerged_newer_release_branch_means_wait(self):
         release(self.repo, '2026.12.28.1', {'apps-catalog/omnigent-settings.js': 'omnigent 3\n'}, pr=60, merge=False)
         code, out = self.run_tool('--check')
-        self.assertEqual(code, 0, out)
+        self.assertEqual(code, 4, out)
         self.assertIn('note: release/2026.12.28.1 exists but is not merged into main yet', out)
+        self.assertIn('WAIT: release/2026.12.28.1 is newer than the pinned 2026.12.27.2 but not merged', out)
+        self.assertNotIn('OK:', out)
+
+    def test_an_older_unmerged_release_branch_does_not_matter(self):
+        release(self.repo, '2026.12.20.1', {'docs/notes.md': 'abandoned\n'}, pr=50, merge=False)
+        code, out = self.run_tool('--check')
+        self.assertEqual(code, 0, out)
+        self.assertIn('OK: the pinned release 2026.12.27.2 is the newest release', out)
+
+    def test_a_newer_merged_release_comes_before_a_waiting_branch(self):
+        release(self.repo, '2026.12.28.1', {'apps-catalog/omnigent-settings.js': 'omnigent 3\n'}, pr=60)
+        release(self.repo, '2026.12.29.1', {'apps-catalog/omnigent-settings.js': 'omnigent 4\n'}, pr=61, merge=False)
+        code, out = self.run_tool('--check')
+        self.assertEqual(code, 3, out)
+        self.assertIn('NEWER: 2026.12.28.1', out)
 
     def test_main_naming_a_newer_version_without_a_release(self):
         commit(self.repo, 'bump the version without a release pull request', {'VERSION': '2026.12.28.1\n'})
         code, out = self.run_tool('--check')
         self.assertEqual(code, 3, out)
         self.assertIn('main has VERSION 2026.12.28.1 but no merged release of it was found', out)
+
+    def test_no_release_at_all_is_a_clear_answer(self):
+        # A repository without any merged release and with a VERSION that is not a release version: exit 3 with a
+        # message, not a traceback.
+        empty = Path(self.tmp) / 'no-releases'
+        empty.mkdir()
+        git(empty, 'init', '--quiet')
+        commit(empty, 'start', {'VERSION': 'development\n'})
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pin.main(['--repo', str(empty), '--harness', str(self.harness), '--check'])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, 3, text)
+        self.assertIn('NO RELEASE FOUND', text)
+        self.assertIn('main has VERSION development', text)
 
 
 class Parts(unittest.TestCase):

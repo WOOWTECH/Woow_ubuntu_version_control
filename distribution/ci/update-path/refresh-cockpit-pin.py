@@ -4,8 +4,9 @@
     refresh-cockpit-pin.py [--release newest|<commit>] [--repo DIR] [--reviewed AREA]... [--dry-run | --check]
 
 The owner block (owner-sudo-step.sh) installs one Woow_cockpit release, pinned by its full commit, tree and VERSION.
-This tool compares that pinned release with a newer one (by default the newest release: the release/<version>
-branches and the release pull requests merged into main, merge or squash) in a Woow_cockpit git repository and prints
+This tool compares that pinned release with a newer one (by default the newest release: the newest release branch
+merged into main or release pull request merged into main, by merge or squash; a release branch that is not merged
+yet is not a release) in a Woow_cockpit git repository and prints
 what changed in the installed files. When only installed file content changed -- the same installer flags, no change
 to the parallel entrance installer or to the service helper, and the same plan files on the reference machine -- it
 rewrites the pins in owner-sudo-step.sh (and owner-sudo-step.sha256), in run.sh and in expected-cockpit-after.sha256.
@@ -17,13 +18,17 @@ person has read that change and found that the owner block needs nothing else: r
 longer binds settings engine 2.0.8 always need hand edits of the owner block (and its review); the tool then only
 checks and rewrites the pins.
 
---check answers one question for the instructions' check 0: is the pinned release still the newest one? Exit 0 when
-it is, 3 when a newer release exists (or main names a newer VERSION than any release found).
+--check answers one question for the instructions' check 0: may the owner block be handed out, or is a newer release
+there or on its way? Exit 0 (OK) when the pinned release is the newest merged release and no newer release branch
+waits; 3 (NEWER, or look first) when a newer release is merged, main names a newer VERSION than any release found, no
+merged release is found at all, or the pinned release is not the one main has; 4 (WAIT) when the pinned release is
+the newest merged one but a newer release/<version> branch exists that is not merged into main yet: wait until it is
+merged (then refresh) or gone, and run --check again.
 
 --repo DIR uses an existing clone as it is (fetch it first); without it the tool makes a temporary bare clone of the
 REPO_URL the owner block names. Nothing from the repository is executed: the tool reads files with git and parses the
 installers' argument definitions with ast. Exit codes: 0 done (or nothing to do), 1 usage or environment error,
-3 refused (nothing written).
+3 refused (nothing written); --check also uses 4 (above).
 
 The source-to-installed map below mirrors scripts/manage.py desired_files() of Woow_cockpit (brand woowtech, the
 reference machine's options: preview, services and backup on, no demo catalog). Any change to the installer itself
@@ -271,6 +276,37 @@ def newest(found):
     return max(found['merged'], key=version_key) if found['merged'] else None
 
 
+def check_newest(repo, found, pins):
+    """--check: (exit code, message). 0 OK, 3 a newer release or something to look at first, 4 wait."""
+    pinned = pins['version']
+    top = newest(found)
+    main_version = found['main_version']
+    newer_main = bool(main_version and VERSION_RE.fullmatch(main_version)
+                      and (top is None or version_key(main_version) > version_key(top)))
+    if newer_main:
+        return 3, (f'NEWER: main has VERSION {main_version} but no merged release of it was found: look first '
+                   '(a release is a release branch merged into main or a merged release pull request)')
+    if top is None:
+        return 3, ('NO RELEASE FOUND: no release branch merged into main and no merged release pull request in this '
+                   f'repository (main has VERSION {main_version or "<none>"}): look first (fetch the repository?)')
+    if version_key(top) > version_key(pinned):
+        return 3, (f'NEWER: {top} ({found["merged"][top]["commit"]}) is newer than the pinned {pinned}: refresh the '
+                   'pin, the plan check and the expected hashes and run the update-path workflow before handing out '
+                   'the owner block')
+    if top != pinned:
+        return 3, (f'NOT FOUND: the pinned release {pinned} is not among the releases merged into main (newest found: '
+                   f'{top}): look first')
+    tree = repo.tree(found['merged'][top]['commit'])
+    if tree != pins['tree']:
+        return 3, (f'DIFFERENT: the release {top} on main has tree {tree}, not the pinned tree {pins["tree"]}: look '
+                   'first')
+    waiting = [v for v in found['unmerged'] if version_key(v) > version_key(pinned)]
+    if waiting:
+        return 4, (f'WAIT: release/{waiting[-1]} is newer than the pinned {pinned} but not merged into main yet: do not '
+                   'hand out the owner block now; run --check again once it is merged (then refresh the pin) or gone')
+    return 0, f'OK: the pinned release {pinned} is the newest release'
+
+
 def describe_releases(found, pinned_version):
     lines = []
     top = newest(found)
@@ -280,7 +316,8 @@ def describe_releases(found, pinned_version):
     lines.append(f'release branches: {len(found["branches"])}; main {found["main"][:12]} has VERSION {found["main_version"] or "<none>"}')
     for version in found['unmerged']:
         if version_key(version) > version_key(pinned_version):
-            lines.append(f'note: release/{version} exists but is not merged into main yet (not a release until merged)')
+            lines.append(f'note: release/{version} exists but is not merged into main yet (not a release until merged; '
+                         '--check answers WAIT, exit 4)')
     lines.extend('note: ' + n for n in found['notes'])
     return lines
 
@@ -535,7 +572,8 @@ def main(argv=None):
                         help='a person read this change and the owner block needs nothing else')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='report and show the rewrites, write nothing')
-    mode.add_argument('--check', action='store_true', help='only: is the pinned release the newest one? (exit 0/3)')
+    mode.add_argument('--check', action='store_true',
+                      help='only: is the pinned release the newest one? (exit 0 OK, 3 newer or look first, 4 wait)')
     args = parser.parse_args(argv)
     clone_dir = None
     try:
@@ -555,19 +593,9 @@ def main(argv=None):
         for line in describe_releases(found, pins['version']):
             print(line)
         if args.check:
-            top = newest(found)
-            newer_main = found['main_version'] and VERSION_RE.fullmatch(found['main_version']) and (
-                not top or version_key(found['main_version']) > version_key(top))
-            if top == pins['version'] and repo.tree(found['merged'][top]['commit']) == pins['tree'] and not newer_main:
-                print(f'OK: the pinned release {pins["version"]} is the newest release')
-                return 0
-            if newer_main:
-                print(f'NEWER: main has VERSION {found["main_version"]} but no merged release of it was found: look first')
-            else:
-                print(f'NEWER: {top} ({found["merged"][top]["commit"]}) is newer than the pinned {pins["version"]}: '
-                      'refresh the pin, the plan check and the expected hashes and run the update-path workflow '
-                      'before handing out the owner block')
-            return 3
+            code, message = check_newest(repo, found, pins)
+            print(message)
+            return code
         new, new_version, how = resolve_release(repo, found, args.release, pins)
         new_tree = repo.tree(new)
         print(f'release: {new_version}  commit {new}  tree {new_tree}  ({how})')

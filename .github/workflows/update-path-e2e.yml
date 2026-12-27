@@ -6,7 +6,8 @@ name: Update path run (Cockpit, EMQX, Nextcloud)
 # sudo account (the Cockpit release it pins, the Apporo entrance installed again, the 9 package holds), EMQX at main HEAD,
 # Nextcloud maint/image-v1 284266aa. Downtime probes run the whole time. Public sources only (repos at pinned
 # commits, images by digest, Node.js by checksum); generated throwaway credentials are masked; the artifact holds
-# logs and JSON results only. See distribution/ci/update-path/README.md.
+# logs and JSON results only. Two more jobs reproduce or measure findings of earlier runs (EMQX password in the log;
+# the Nextcloud app stall after the Office and gateway restart). See distribution/ci/update-path/README.md.
 on:
   push:
     branches: [feat/update-path-e2e-20261227]
@@ -118,6 +119,47 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: repro-emqx-password-log
+          path: ${{ runner.temp }}/update-path/results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  # Measurement of a finding of runs 52161599630 and 52164090132: right after install.sh restarted nextcloud-office
+  # and nextcloud-gateway, the Nextcloud app did not answer for 38 s and 20 s, and in the first run install.sh exited 1
+  # without a message (an occ call in that window failed). Same Nextcloud before state as above (19a76095), then
+  # install.sh 12 times, alternately at 284266aa (= step 3) and back at 19a76095 (the scripts are the same; each run
+  # restarts the same two units), with probes through the gateway and from inside the app container (database and
+  # Redis by name, by address, name lookups). An install.sh that stops is run once more, as the owner would.
+  measure-nextcloud-stall:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch directory of the run
+        run: echo "UPDATE_PATH_WORK=$RUNNER_TEMP/update-path" >> "$GITHUB_ENV"
+      - name: Prepare the runner (LAN-like address)
+        run: bash distribution/ci/update-path/run.sh prep
+      - name: Platform packages at the lock versions
+        run: bash distribution/ci/update-path/run.sh platform
+      - name: Rootless Podman + systemd --user with linger
+        run: bash distribution/ci/update-path/run.sh userenv
+      - name: Before state - Nextcloud 19a76095
+        timeout-minutes: 60
+        run: bash distribution/ci/update-path/run.sh nextcloud-before
+      - name: install.sh 12 times, each restarting nextcloud-office and nextcloud-gateway
+        timeout-minutes: 60
+        run: bash distribution/ci/update-path/run.sh measure-nextcloud
+      - name: Collect, scrub and summarize
+        if: always()
+        run: bash distribution/ci/update-path/run.sh final
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measure-nextcloud-stall
           path: ${{ runner.temp }}/update-path/results/
           retention-days: 7
           if-no-files-found: warn

@@ -9,6 +9,8 @@
 # Phases, in the order of .github/workflows/update-path-e2e.yml:
 #   prep platform userenv cockpit-before apporo-before emqx-before nextcloud-before office-before testdata
 #   probes-start step1 check1 step2 check2 settings-save step3 check3 final
+# Jobs of their own: repro-emqx (the EMQX password-in-log finding), measure-nextcloud (the Nextcloud app stall after
+# install.sh restarts nextcloud-office and nextcloud-gateway: install.sh run many times, probes inside the app).
 #
 # The before state is what the release lock 2026.12.27-rc1 (and its provenance) records for the reference machine.
 # The steps are the commands of the written procedure (rehearse apply-plan.md and owner-sudo-step.md), with the
@@ -331,6 +333,42 @@ steady_connected() {
   out=$(podman exec woow-emqx emqx ctl clients show woow-ci-steady 2>&1 || true)
   printf '%s\n' "$out" | head -n 3
   [[ $out == *'woow-ci-steady'* && $out != *'Not Found'* ]]
+}
+
+# ---- the Nextcloud app around install.sh's restart of nextcloud-office and nextcloud-gateway (diagnosis only) ----
+NC_PROBE_STOP=/tmp/ncprobe.stop # inside the app container: the probes stop when it exists
+ncprobe_start() { # ncprobe_start <seconds>: ncprobe.php inside the app container, one process per mode
+  local mode
+  podman exec nextcloud-app rm -f "$NC_PROBE_STOP" || true
+  for mode in name ip lookup; do
+    setsid nohup podman exec -i -u www-data nextcloud-app php -- "$mode" "$1" 1.0 "$NC_PROBE_STOP" \
+      <"$HERE/ncprobe.php" >>"$RES/ncprobe-$mode.jsonl" 2>>"$WORK/ncprobe-$mode.err" &
+  done
+}
+ncprobe_stop() { podman exec nextcloud-app touch "$NC_PROBE_STOP" >/dev/null 2>&1 || true; }
+ncprobe_lines() { # how many samples each probe mode wrote so far (and the first error lines, if any)
+  local mode n
+  for mode in name ip lookup; do
+    n=$(grep -c . "$RES/ncprobe-$mode.jsonl" 2>/dev/null || true)
+    printf '%s: %s line(s)\n' "$mode" "${n:-0}"
+  done
+  cat "$WORK"/ncprobe-*.err 2>/dev/null | head -n 5 || true
+}
+nc_logfile() { # Nextcloud's log file inside the app container: the configured one, else the default
+  local f
+  f=$(podman exec -u www-data nextcloud-app php /var/www/html/occ config:system:get logfile 2>/dev/null | tail -n 1 || true)
+  [[ $f == /* ]] || f=/var/www/html/data/nextcloud.log
+  printf '%s\n' "$f"
+}
+nclog_since() { # nclog_since <epoch> <out>: Nextcloud's own log entries since then (a result file, scrubbed in final)
+  local f
+  f=$(nc_logfile)
+  podman exec nextcloud-app tail -n 5000 "$f" 2>/dev/null | python3 "$HERE/ncstall.py" log-since --since "$1" >"$2" || true
+}
+aardvark_pids() { # the process ids of rootless podman's network name server (it serves container names)
+  local p
+  p=$(pgrep -u "$(id -u)" -x aardvark-dns | paste -sd, - || true)
+  printf '%s\n' "${p:-none}"
 }
 
 # ---- phases --------------------------------------------------------------------------------------------------
@@ -1167,11 +1205,17 @@ phase_settings_save() {
 }
 
 phase_step3() {
-  local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} rc
+  local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} rc again='' t0
   check step3-pre 'gateway answers before step 3 (200 200 302 401 401 403)' gateway_codes 200 200 302 401 401 403
   check step3-pre "the app image $NC_APP_IMAGE is in local storage (install.sh calls build-app.sh: a no-op only then)" \
     podman image exists "$NC_APP_IMAGE"
   python3 "$HERE/snapshot.py" take "$WORK/snap-step3-before.json"
+  # Diagnosis of the app stall after the restart (runs 52161599630, 52164090132): probes inside the app container
+  # (database and Redis by name, by address, name lookups only) and the process ids of the network name server.
+  fact step3_aardvark_dns_before "$(aardvark_pids)"
+  ncprobe_start 900
+  t0=$(date +%s.%N)
+  printf '%s\n' "$t0" >"$WORK/step3.t0"
   rec marker --step step3 --event start
   say "step 3: Nextcloud maint/image-v1 $NC_AFTER"
   git clone --quiet --branch maint/image-v1 "$NC_REPO" "$dir"
@@ -1186,26 +1230,46 @@ phase_step3() {
     return 1
   fi
   if (cd "$dir" && scripts/install.sh) >"$RES/nextcloud-install.log" 2>&1; then rc=0; else rc=$?; fi
-  rec marker --step step3 --event end
   if [[ $rc != 0 ]]; then
-    # Diagnosis only (nothing is repaired here): install.sh stops without a message when an occ call after its status
-    # check fails, and that call's output goes to /dev/null. Nextcloud's own log says why. Kept as a result file,
-    # scrubbed like every other one (secrets, access tokens), never printed into the job log.
-    podman exec nextcloud-app tail -n 200 /var/www/html/data/nextcloud.log >"$RES/nextcloud-app-log-after-step3.jsonl" 2>&1 || true
+    # install.sh stops without a message when an occ call after its status check fails (that call's output goes to
+    # /dev/null). Run the same install.sh once more, as the owner would: it restarts nothing that already restarted
+    # and repeats the idempotent configuration and the smoke test. The first exit code still decides the check
+    # 'install.sh exited 0'; the second run is recorded.
+    if (cd "$dir" && scripts/install.sh) >"$RES/nextcloud-install-again.log" 2>&1; then again=0; else again=$?; fi
+    printf '%s\n' "$again" >"$WORK/step3-again.rc"
   fi
+  rec marker --step step3 --event end
+  # Diagnosis only (nothing is repaired here): Nextcloud's own log entries of the step, kept as a result file and
+  # scrubbed like every other one (secrets, access tokens); check3 prints a shortened summary.
+  nclog_since "$t0" "$RES/nextcloud-log-step3.jsonl"
+  fact step3_aardvark_dns_after "$(aardvark_pids)"
   python3 "$HERE/snapshot.py" take "$WORK/snap-step3-after.json"
   mask
   cat "$RES/nextcloud-install.log"
+  if [[ -n $again ]]; then
+    printf '\n--- the same install.sh run again: exit %s ---\n' "$again"
+    cat "$RES/nextcloud-install-again.log"
+  fi
   printf '%s\n' "$rc" >"$WORK/step3.rc"
 }
 
 phase_check3() {
-  local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} app_before app_after
+  local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} app_before app_after last_log=$RES/nextcloud-install.log
   sleep "$SETTLE"
   rec downtime --step step3 --settle "$SETTLE"
+  info check3 'the Nextcloud app around the restart: status.php through the gateway, database and Redis from inside the app container, Nextcloud log' \
+    "$(python3 "$HERE/ncstall.py" window --res "$RES" --step step3 --settle "$SETTLE" \
+      --log "$RES/nextcloud-log-step3.jsonl" --json "$RES/nextcloud-step3-stall.json" 2>&1 || true)"
+  info check3 'aardvark-dns (rootless podman name server) process ids before and after step 3' \
+    "$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print("before", d.get("step3_aardvark_dns_before"), "after", d.get("step3_aardvark_dns_after"))' "$RES/facts.json" 2>&1 || true)"
   check check3 'install.sh exited 0' same_value 0 "$(cat "$WORK/step3.rc")"
-  check check3 'install.sh ends healthy (smoke passed)' log_has "$RES/nextcloud-install.log" 'is installed and healthy'
-  check check3 'smoke test: no FAIL line' no_fail_lines "$RES/nextcloud-install.log"
+  if [[ -f $WORK/step3-again.rc ]]; then
+    last_log=$RES/nextcloud-install-again.log
+    info check3 "install.sh stopped (exit $(cat "$WORK/step3.rc")); the same install.sh run again: exit $(cat "$WORK/step3-again.rc")" \
+      "$(tail -n 6 "$last_log")"
+  fi
+  check check3 'the last install.sh run ends healthy (smoke passed)' log_has "$last_log" 'is installed and healthy'
+  check check3 'smoke test: no FAIL line' no_fail_lines "$last_log"
   check check3 'install.sh ran build-app.sh, which built nothing because the app image was cached' bash -c \
     "grep -F '$NC_APP_IMAGE is cached' '$RES/nextcloud-install.log' && ! grep -F 'building $NC_APP_IMAGE' '$RES/nextcloud-install.log'"
   check check3 'nextcloud-office.container pins hexify_embedded_urls=false' bash -c \
@@ -1251,6 +1315,7 @@ phase_check3() {
   rec expect --phase check3 --step step3 --probe collabora-discovery --at-most 120
   rec expect --phase check3 --step step3 --probe cockpit-main --none
   rec expect --phase check3 --step step3 --probe apporo-entrance --none
+  ncprobe_stop
   gate check3
 }
 
@@ -1315,9 +1380,83 @@ phase_repro_emqx() {
   gate repro
 }
 
+# ---- measurement of the Nextcloud app stall of runs 52161599630 and 52164090132 (a job of its own) ------------
+# Right after install.sh restarted nextcloud-office and nextcloud-gateway, the app stopped answering for 38 s and
+# 20 s, and in the first run install.sh exited 1 without a message (an occ call in that window failed). Here the
+# same before state (Nextcloud 19a76095), then install.sh NC_MEASURE_RUNS times, alternately at 284266aa (= step 3)
+# and back at 19a76095: the scripts are the same in both commits and each run restarts the same two units, so each
+# run is a sample of step 3's window. An install.sh that stops is run once more, as the owner would.
+NC_MEASURE_RUNS=12
+NC_MEASURE_PAUSE=37 # seconds between runs (not a multiple of the app's 30 s health check interval)
+phase_measure_nextcloud() {
+  local old=$HOME/woow-nextcloud-${NC_BEFORE:0:12} new=$HOME/woow-nextcloud-${NC_AFTER:0:12} stop=$WORK/measure.stop
+  local n dir commit label rc arc='' t0 before app_before summary again=()
+  say "measurement: $NC_MEASURE_RUNS install.sh runs, each restarting nextcloud-office and nextcloud-gateway"
+  mask # the package's generated secrets (registered after nextcloud-before already; install.sh makes no new ones)
+  git clone --quiet --branch maint/image-v1 "$NC_REPO" "$new"
+  git -C "$new" -c advice.detachedHead=false checkout --quiet --detach "$NC_AFTER"
+  check measure "checkout at $NC_AFTER (step 3)" head_is "$new" "$NC_AFTER"
+  check measure "checkout at $NC_BEFORE (the installed one)" head_is "$old" "$NC_BEFORE"
+  check measure "the app image $NC_APP_IMAGE is in local storage (install.sh builds nothing)" podman image exists "$NC_APP_IMAGE"
+  gate measure
+  rm -f "$stop"
+  setsid nohup python3 "$HERE/httpprobe.py" --url "$NC_BASE/status.php" --expect-json installed=true \
+    --expect-json maintenance=false --out "$RES/probe-nextcloud-status.jsonl" --stop-file "$stop" --interval 0.25 \
+    >"$WORK/probe-status.log" 2>&1 &
+  ncprobe_start 5400
+  sleep 15
+  check measure 'status.php probe succeeds before the runs' probe_baseline_ok "$RES/probe-nextcloud-status.jsonl"
+  info measure 'the probes inside the app container write samples (ncprobe.php)' "$(ncprobe_lines 2>&1)"
+  app_before=$(unit_started_at nextcloud-app.service)
+  for n in $(seq 1 "$NC_MEASURE_RUNS"); do
+    if ((n % 2)); then dir=$new commit=$NC_AFTER label=forward; else dir=$old commit=$NC_BEFORE label=back; fi
+    say "run $n of $NC_MEASURE_RUNS ($label): install.sh at ${commit:0:12}"
+    before=$(aardvark_pids)
+    t0=$(date +%s.%N)
+    rec marker --step "ncrun$n" --event start
+    if (cd "$dir" && scripts/install.sh) >"$RES/measure-run$n.log" 2>&1; then rc=0; else rc=$?; fi
+    again=()
+    if ((rc != 0)); then
+      if (cd "$dir" && scripts/install.sh) >"$RES/measure-run$n-again.log" 2>&1; then arc=0; else arc=$?; fi
+      again=(--again "$arc" --again-log "$RES/measure-run$n-again.log")
+    fi
+    rec marker --step "ncrun$n" --event end
+    nclog_since "$t0" "$RES/measure-run$n-nextcloud-log.jsonl"
+    python3 "$HERE/ncstall.py" record --res "$RES" --run "$n" --direction "$label" --commit "$commit" --rc "$rc" \
+      "${again[@]}" --log "$RES/measure-run$n.log" --start "$t0" --aardvark-before "$before" \
+      --aardvark-after "$(aardvark_pids)" >/dev/null
+    grep -E 'restarting|status.php|installed and healthy|ERROR' "$RES/measure-run$n.log" | tail -n 4 || true
+    printf 'run %s: exit %s%s\n' "$n" "$rc" "${arc:+ (run again: exit $arc)}"
+    arc=''
+    sleep "$NC_MEASURE_PAUSE"
+  done
+  touch "$stop"
+  ncprobe_stop
+  sleep 3
+  summary=$(python3 "$HERE/ncstall.py" runs --res "$RES" --count "$NC_MEASURE_RUNS" --settle 20 \
+    --json "$RES/measure-summary.json" 2>&1 || true)
+  printf '%s\n' "$summary"
+  info measure "measured over $NC_MEASURE_RUNS install.sh runs" "$summary"
+  check measure "every run restarted nextcloud-office and nextcloud-gateway (each run is a sample of step 3's window)" \
+    json_ok "$(cat "$RES/measure-summary.json" 2>/dev/null || echo '{}')" \
+    "d.get('runs') == $NC_MEASURE_RUNS and d.get('samples') == $NC_MEASURE_RUNS"
+  if json_ok "$(cat "$RES/measure-summary.json" 2>/dev/null || echo '{}')" "d.get('stopped') == 0" >/dev/null; then
+    info measure 'no install.sh run stopped, so none had to be run again' "$(head -n 1 <<<"$summary")"
+  else
+    check measure 'each install.sh that stopped ended healthy when run once more (smoke passed)' \
+      json_ok "$(cat "$RES/measure-summary.json" 2>/dev/null || echo '{}')" "d.get('recovered') == d.get('stopped')"
+  fi
+  check measure 'nextcloud-app was not restarted during the runs (ActiveEnterTimestamp unchanged)' \
+    same_value "$app_before" "$(unit_started_at nextcloud-app.service)"
+  check measure 'Nextcloud answers at the end (status.php through the gateway, not in maintenance)' bash -c \
+    "curl -fsS -m 10 '$NC_BASE/status.php' | grep -F '\"maintenance\":false'"
+  gate measure
+}
+
 phase_final() {
   mkdir -p "$RES" "$PRIV"
-  touch "$WORK/probes.stop"
+  touch "$WORK/probes.stop" "$WORK/measure.stop"
+  ncprobe_stop
   sleep 2
   say 'collect (results are scrubbed of every generated credential before upload)'
   {
@@ -1331,6 +1470,11 @@ phase_final() {
     -u 'cockpit-apporo-pi-*' >"$RES/journal-system.log" 2>&1 || true
   sudo journalctl --no-pager -o short-iso -t cockpit-session -t cockpit-ws -t cockpit-tls -t cockpit-bridge \
     -t systemd-logind >"$RES/journal-cockpit-auth.log" 2>&1 || true
+  # rootless podman's network name server and network tool (container name lookups; see the Nextcloud app stall)
+  {
+    journalctl --user --no-pager -o short-iso -t aardvark-dns -t netavark 2>&1
+    sudo journalctl --no-pager -o short-iso -t aardvark-dns -t netavark 2>&1
+  } >"$RES/journal-netavark.log" || true
   cp "$WORK"/snap-*.json "$RES/" 2>/dev/null || true
   python3 "$HERE/scrub.py" files "$RES" --secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/nc-ci-user-password" \
     --secret-file "$PRIV/cockpit-login-password"
@@ -1350,6 +1494,7 @@ main() {
     probes-start) phase_probes_start ;;
     settings-save) phase_settings_save ;;
     repro-emqx) phase_repro_emqx ;;
+    measure-nextcloud) phase_measure_nextcloud ;;
     *) printf 'unknown phase %s\n' "$phase" >&2; exit 2 ;;
   esac
 }

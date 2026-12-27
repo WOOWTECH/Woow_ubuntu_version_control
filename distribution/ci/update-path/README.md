@@ -36,11 +36,22 @@ so `upgrade.sh` rolls the EMQX update back, again on every later attempt. The jo
 state, restarts the broker while 8 clients connect, runs the installed smoke test and then `upgrade.sh` at main
 twice.
 
+A third job, `measure-nextcloud-stall`, measures a finding of runs 52161599630 and 52164090132: right after
+`install.sh` restarted `nextcloud-office` and `nextcloud-gateway`, the Nextcloud app did not answer for 38 s and 20 s,
+and in the first run `install.sh` exited 1 without a message (its next `occ` call failed in that window and its
+output goes to `/dev/null`). The job builds the same Nextcloud before state (19a76095) and runs `install.sh` 12 times,
+alternately at 284266aa (step 3) and back at 19a76095: the scripts are identical in both commits, and every run
+restarts the same two units, so every run is a sample of step 3's window. Probes: `status.php` through the gateway
+every 0.25 s, and `ncprobe.php` inside the app container (PostgreSQL and Redis by name, by address, and the name
+lookups alone, every second). After each run it keeps Nextcloud's own log entries of the run; an `install.sh` that
+stops is run once more, as the owner would. The main job's step 3 records the same probes and log entries, and runs
+`install.sh` once more if the first run stops (the first exit code still decides the step).
+
 Files:
 
 | File | What it does |
 |---|---|
-| `run.sh <phase>` | the phases of the workflow, one per step (`repro-emqx`: the reproduction job) |
+| `run.sh <phase>` | the phases of the workflow, one per step (`repro-emqx`: the reproduction job; `measure-nextcloud`: the measurement job) |
 | `owner-sudo-step.sh`, `.sha256` | the owner block (byte-identical to the one in the owner's instructions) |
 | `refresh-cockpit-pin.py` | moves the pins to a newer Woow_cockpit release in one command, or refuses and says what a person must read first (below) |
 | `ptypaste.py` | the terminal: pastes the block into an interactive shell of the second account like xterm.js does |
@@ -54,17 +65,26 @@ Files:
 | `expected-cockpit-after.sha256` | the installed files of the pinned release that its plan changes on the reference machine (public file hashes) |
 | `requirements-playwright.txt` | hash-pinned test tooling for the Nextcloud package's own Office browser test |
 | `office_edit.py` | the harness's own Office test: a new ODT opens in Collabora, typed text is saved back (waits for Collabora instead of reading the word count at once) |
+| `ncprobe.php` | runs inside the Nextcloud app container (`podman exec -u www-data ... php`): connects to PostgreSQL and Redis by name or by address, or only looks the names up; one JSON line per attempt |
+| `ncstall.py` | what the Nextcloud app did around the restart: the `status.php` outage, the `ncprobe.php` samples, Nextcloud's own log entries (shortened, tokens replaced); the measurement job's run list and totals |
 
 Moving to a newer Woow_cockpit release: `python3 refresh-cockpit-pin.py` (from this directory; `--dry-run` to only
-look, `--check` to only ask whether the pinned release is still the newest). It finds the newest release (the
-`release/<version>` branches and the release pull requests merged into main), prints what changed in the installed
+look, `--check` to only ask whether the pinned release is still the newest). It finds the newest release (release
+branches merged into main and merged release pull requests, by merge or squash; a release branch that is not merged
+yet is not a release), prints what changed in the installed
 files since the pinned one, and rewrites the pins in `owner-sudo-step.sh` (and its `.sha256`), `run.sh` and
 `expected-cockpit-after.sha256` when only installed file content changed: the same installer flags, no change to the
 parallel entrance installer or the service helper, the same plan files. Otherwise it refuses and writes nothing. A
 helper, parallel entrance or installer change that a person has read and found harmless for the owner block is
 passed with `--reviewed helper` (or `parallel-ingress`, `installer`); new installer flags or other plan files need
 hand edits of the owner block first. Then push: this workflow runs again, and only a passed run makes the new block
-the one the owner gets. Unit tests: `distribution/tests/test_update_path_refresh_pin.py`.
+the one the owner gets. The tool rewrites only the copies in this directory: a copy of the owner block outside this
+repository (the owner's instructions, with the block's sha256, the expected file hashes and the expected version,
+commit and tree in the lead's checks) is refreshed from this branch after the run passed. `--check` exits 0 when the
+pinned release is the newest one, 3 when a newer release is merged (or something else needs a look first: main names a
+newer VERSION than any release, no release found, a different tree), and 4 when a newer `release/<version>` branch is
+not merged into main yet: wait, and ask again once it is merged (then refresh) or gone. Unit tests:
+`distribution/tests/test_update_path_refresh_pin.py`.
 
 Vendor packages (Node.js 20 from NodeSource) are not part of this update path: they reach devices through
 `woow-release.py apply` (draft PR #15, `provenance.json`, `vendor_packages.update_path`). The runner installs the
