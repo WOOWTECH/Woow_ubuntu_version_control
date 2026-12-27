@@ -130,6 +130,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/node"
           tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$RUNNER_TEMP/node" --strip-components=1
           echo "NATIVE_NODE=$RUNNER_TEMP/node/bin" >> "$GITHUB_ENV"
+          # npm reads no configuration: two empty files (npm refuses one file as both user and global config)
+          : > "$RUNNER_TEMP/user.npmrc"
+          : > "$RUNNER_TEMP/global.npmrc"
+          echo "npm_config_userconfig=$RUNNER_TEMP/user.npmrc" >> "$GITHUB_ENV"
+          echo "npm_config_globalconfig=$RUNNER_TEMP/global.npmrc" >> "$GITHUB_ENV"
       - name: Regenerate each lockfile from its committed package.json (public registry, no npm config)
         run: |
           set -euo pipefail
@@ -140,7 +145,6 @@ jobs:
             mkdir -p "$work" "$RUNNER_TEMP/home-$cli"
             cp "distribution/releases/2026.12.27-rc1/native-clis/$cli/package.json" "$work/"
             (cd "$work" && env HOME="$RUNNER_TEMP/home-$cli" npm_config_cache="$RUNNER_TEMP/cache-$cli" \
-              npm_config_userconfig=/dev/null npm_config_globalconfig=/dev/null \
               npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
             for file in package.json package-lock.json; do
               if cmp "distribution/releases/2026.12.27-rc1/native-clis/$cli/$file" "$work/$file"; then
@@ -160,7 +164,7 @@ jobs:
           temp = pathlib.Path(sys.argv[1])
           release = pathlib.Path('distribution/releases/2026.12.27-rc1')
           pins = json.loads((release / 'provenance.json').read_text())['native']['cli_pins']['packages']
-          env = {'PATH': os.environ['PATH'], 'npm_config_userconfig': '/dev/null', 'npm_config_globalconfig': '/dev/null'}
+          env = {key: os.environ[key] for key in ('PATH', 'npm_config_userconfig', 'npm_config_globalconfig')}
           for name, pin in sorted(pins.items()):
               prefix = temp / 'ci' / name
               prefix.mkdir(parents=True)
