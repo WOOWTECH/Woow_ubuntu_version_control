@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""CI only: check a vendor package pin of provenance.json against the vendor's signed apt index.
+"""CI only: check a package pin of provenance.json against the vendor's signed apt index.
 
-The workflow build-lock-vendor-pins.yml downloads the vendor's signing key, InRelease and
-Packages index, checks the key fingerprint and verifies InRelease with gpgv, which writes
-the signed content (the Release text) to a file. This script then requires:
+The pins: vendor_packages (Node.js 20 from NodeSource) and platform_packages (netavark and
+aardvark-dns from the Ubuntu archive; their apt_index is recorded once for the section).
+The workflow build-lock-vendor-pins.yml downloads the vendor's InRelease and Packages index
+(an .xz index is read decompressed), checks the signing key fingerprint and verifies InRelease
+with gpgv, which writes the signed content (the Release text) to a file. This script then requires:
 
 - the Release text lists the Packages index with the size and SHA256 of the downloaded file;
 - the Packages index has exactly one entry for the pinned package, version and architecture,
@@ -15,6 +17,7 @@ required: the vendor may re-sign or extend its index while the pinned entry stay
 import argparse
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import sys
 
@@ -51,6 +54,21 @@ def stanzas(packages_text):
             yield entry
 
 
+def index_text(packages_path):
+    """The Packages index as text; an .xz index (the Ubuntu archive serves only compressed ones) is decompressed."""
+    data = Path(packages_path).read_bytes()
+    return (lzma.decompress(data) if str(packages_path).endswith('.xz') else data).decode()
+
+
+def pin_of(provenance, section, package):
+    """The pin of a package in a provenance.json section, with the section's apt_index when it has none of its own."""
+    entries = provenance[section]
+    pin = dict(entries['packages'][package], package=package)
+    if 'apt_index' not in pin:
+        pin['apt_index'] = entries['apt_index']
+    return pin
+
+
 def find_entry(packages_text, package, version, architecture):
     matches = [e for e in stanzas(packages_text)
                if (e.get('Package'), e.get('Version'), e.get('Architecture')) == (package, version, architecture)]
@@ -70,7 +88,7 @@ def check(pin, release_text, packages_path, in_release_path=None):
     elif listed != actual:
         problems.append(f'the downloaded Packages index is not the one the signed Release text lists ({listed} != {actual})')
     try:
-        entry = find_entry(Path(packages_path).read_text(), pin.get('package', 'nodejs'), pin['version'],
+        entry = find_entry(index_text(packages_path), pin.get('package', 'nodejs'), pin['version'],
                            pin['architecture'])
     except ValueError as error:
         problems.append(str(error))
@@ -94,12 +112,13 @@ def check(pin, release_text, packages_path, in_release_path=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--provenance', type=Path, required=True)
+    parser.add_argument('--section', default='vendor_packages', choices=('vendor_packages', 'platform_packages'))
     parser.add_argument('--package', required=True)
     parser.add_argument('--release-text', type=Path, required=True, help='the content gpgv verified (gpgv --output)')
     parser.add_argument('--packages', type=Path, required=True)
     parser.add_argument('--in-release', type=Path)
     args = parser.parse_args(argv)
-    pin = dict(json.loads(args.provenance.read_text())['vendor_packages']['packages'][args.package], package=args.package)
+    pin = pin_of(json.loads(args.provenance.read_text()), args.section, args.package)
     problems, notes = check(pin, args.release_text.read_text(), args.packages, args.in_release)
     for note in notes:
         print('note: ' + note)

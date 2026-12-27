@@ -48,7 +48,8 @@
 ## 每個來源怎麼證明
 
 映像、容器、系統套件、MCP 標籤和 Pi Web 下載檔，都直接用
-`distribution/image/lock-from-host.py --online`（只讀）的結果，沒有改。
+`distribution/image/lock-from-host.py --online`（只讀）的結果，沒有改；
+只有兩個系統套件是人工加的（見[系統套件：netavark 和 aardvark-dns](#系統套件netavark-和-aardvark-dns)）。
 產生器自己證明了 10 個來源；另外 8 個來源和分成兩次建置的 MCP，是人工比對的，結果如下。
 每個 commit 都確認在 GitHub 上。
 
@@ -178,13 +179,38 @@ Xvfb 畫面上；交出去的機器要不要也這樣，還沒決定（等負責
 
 建置步驟 `vendor-nodejs` 在 `release-platform` 之前下載套件、核對大小和 sha256，再用 `apt-get` 安裝。
 之後系統套件步驟就不裝 Ubuntu 的 `nodejs` 和 `npm`（這個套件自己提供 `npm` 10.8.2，而且和 Ubuntu 的 npm 互斥）。
-`woow-release.py verify` 會在報告裡列出裝的版本（`vendor_packages`），但不把它當成必要條件。沒有這個套件時
-（不是照 `build-plan.json` 建的機器），系統套件步驟照舊裝 Ubuntu 的 nodejs 18，並提示這台裝不了 `cloudflare`
-模式的 Pi 入口；`cockpit` 也會在改任何東西之前就拒絕裝這種入口。
+`woow-release.py verify` 在母片建置上（建置機有建置標記，從母片做出來的設備有 `/etc/woow-image/image.json`）
+一定要有這個版本（`vendor_packages`），沒裝或版本不同就判定失敗；直接用 `apply` 裝的機器只在報告裡列出來。
+沒有這個套件時（不是照 `build-plan.json` 建的機器），系統套件步驟照舊裝 Ubuntu 的 nodejs 18，並提示這台裝不了
+`cloudflare` 模式的 Pi 入口；`cockpit` 也會在改任何東西之前就拒絕裝這種入口。
 
 母片只裝套件本身，設備上不加 NodeSource 的 apt 來源或金鑰。Node.js 20 已在 2026-04-30 停止支援，
 20.20.2 是最後一版，那個套件庫不會再有更新；第二片母片應該換成仍在支援的 Node.js 版本。
 原生 Pi Agent 繼續用它自己的 Node.js v22.23.4（見下一節）。
+
+## 系統套件：netavark 和 aardvark-dns
+
+2026-12-28 加進 `platform_packages`，版本是參考機在跑的。Podman 的容器網路靠這兩個套件：podman 需要一套容器網路
+（經由 `golang-github-containers-common`，它推薦 netavark），netavark 再推薦 aardvark-dns，由它回答每個網路上的
+容器名稱。全新安裝紀錄裡的平台發現（PR #13：netavark 1.4.0 在橋接介面的 MAC 改變時，已在網路上的容器有 15 到
+32 秒查不到名稱；netavark 1.9.0 已修好）就是這兩個版本的行為。
+
+| 套件 | 版本 | Ubuntu 套件庫 | sha256 |
+| --- | --- | --- | --- |
+| netavark | 1.4.0-4（amd64） | noble universe，`pool/universe/n/netavark/netavark_1.4.0-4_amd64.deb` | `108681d08b9e81122adc95bc102a797bbd2d622c5071f4b51b6cfe67fa258be1` |
+| aardvark-dns | 1.4.0-5（amd64） | noble universe，`pool/universe/a/aardvark-dns/aardvark-dns_1.4.0-5_amd64.deb` | `658b07957bd126eab07c0227b30fb833d9e1c9f70cdb2ca5dc5c53801324d3ed` |
+
+證明方式（`provenance.json` 的 `platform_packages`）：參考機的套件資料庫寫著這兩個版本；沒有讀參考機的 apt 設定。
+大小和 sha256 是套件庫 `universe/binary-amd64/Packages.xz` 索引裡寫的；這個索引的 sha256 列在
+`dists/noble/InRelease` 裡，而 InRelease 用 gpgv 對 Ubuntu 套件庫金鑰
+`F6ECB3762474EDA9D21B7022871920D1991BC93C` 驗證通過。下載下來的套件就是這個 sha256；套件裡的 md5sums 清單和
+參考機上裝好的清單一樣，`dpkg --verify` 也沒有任何檔被改過。Launchpad 上這兩個套件在 noble-updates 和
+noble-security 都沒有別的版本。`build-lock-vendor-pins.yml` 會在 GitHub 的機器上重新檢查簽章和兩筆索引資料，
+再把系統套件步驟的 apt 指令真的跑一次。
+
+系統套件步驟（`woow-release.py platform`）用一次 `apt-get install` 把每個系統套件裝成版本鎖的版本（和其他
+Ubuntu 套件一起），再用 `apt-mark hold` 固定。在同一次安裝裡指定版本，apt 就不會先裝 netavark 或 aardvark-dns
+的其他版本（之後再指定版本也換不回來：`apt-get -y` 不肯降版）。`woow-release.py verify` 會檢查每個系統套件和固定狀態。
 
 ## 這個版本不包含的東西
 
@@ -250,7 +276,8 @@ Pi 入口改用上游 `deploy.py` 的模式，兩種模式都裝得起來。還�
 1. 在參考機上，用只讀方式把產生器的結果寫到暫存資料夾：
    `python3 distribution/image/lock-from-host.py --release 2026.12.27-candidate --output <暫存>/lock.json --report <暫存>/gaps.json --facts-out <暫存>/facts.json --online`。
    `images`、`containers`、`platform_packages`、`mcp_provenance`、`os`、`native_pi_version`
-   要和這份版本鎖一樣。讀不到 Pi Web 下載檔雜湊時，用 `--piweb-sha256` 帶進去。
+   要和這份版本鎖一樣；只有 `netavark` 和 `aardvark-dns` 例外，它們是人工加的（產生器讀的是上一份版本鎖
+   2026.11.15-rc1 的套件名稱）。讀不到 Pi Web 下載檔雜湊時，用 `--piweb-sha256` 帶進去。
    facts 檔有主機資料，不要外流。
 2. 照 `provenance.json` 每個來源，拿參考機上的檔和固定的 commit 比對
    （檔案的 `git hash-object` 對 commit 的 `git ls-tree`，或範本填好變數後比對）。
@@ -258,7 +285,8 @@ Pi 入口改用上游 `deploy.py` 的模式，兩種模式都裝得起來。還�
    檢查 sha256，拿套件裡的 md5sums 清單（`dpkg-deb --ctrl-tarfile`）和
    `/var/lib/dpkg/info/<套件>.md5sums` 比對，再跑 `dpkg --verify <套件>`。
    Node.js 20：`dpkg-query -W nodejs`，再跑 `build-lock-vendor-pins.yml` 工作流程，它會拿
-   `provenance.json` 核對 NodeSource 的簽章、索引和套件。
+   `provenance.json` 核對 NodeSource 的簽章、索引和套件。netavark 和 aardvark-dns：`dpkg-query -W netavark aardvark-dns`，
+   md5sums 清單和 `dpkg --verify` 的做法同 RustDesk 和 Tailscale；同一個工作流程會核對 Ubuntu 套件庫的簽章和兩筆索引資料。
 4. 執行 `python3 -m unittest discover -s distribution/tests`。
    `test_release_locks.py` 會檢查每份版本鎖的格式、provenance 的綁定（每個 MCP 容器都列在它 revision 的那次建置底下）、
    品牌素材的綁定、遠端維護套件的版本、待換版本和手動修改的狀態，以及新檔案裡沒有主機資料、也沒有 Environment 的值。

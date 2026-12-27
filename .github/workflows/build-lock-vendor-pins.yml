@@ -5,6 +5,9 @@ name: Build lock vendor pins
 # - cli-lockfiles: the committed Claude Code and Codex npm lockfiles are regenerated from their
 #   package.json with the native installer's Node.js and must be byte-identical; npm ci from them
 #   installs the release versions and refuses a changed integrity;
+# - platform-packages: the netavark and aardvark-dns pins of provenance.json against the Ubuntu
+#   archive's signed index, then the apt commands of woow-release.py's platform step for real (every
+#   locked platform package installed at its version in one run, and held);
 # - mutation-check: each follow-up change of this branch, undone in a scratch copy, fails its tests.
 # Logs only: no artifacts, no secrets, nothing from any other machine. Downloads retry transient
 # server errors (a 503 from raw.githubusercontent.com stopped one run).
@@ -193,6 +196,47 @@ jobs:
               assert result.returncode != 0 and 'EINTEGRITY' in result.stdout + result.stderr
               assert not (changed / 'node_modules' / pin['package']).exists()
           PY
+
+  platform-packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PROVENANCE: distribution/releases/2026.12.27-rc1/provenance.json
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ubuntu archive InRelease signature and the netavark and aardvark-dns entries against provenance.json
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ubuntu-archive"
+          mkdir -p "$dir"
+          pin() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))["platform_packages"]["apt_index"]
+          for key in sys.argv[2].split("."): d = d[key]
+          print(d)' "$PROVENANCE" "$1"; }
+          repository="$(pin repository)"
+          fingerprint="$(pin signing_key.fingerprint)"
+          curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/InRelease" "$(pin in_release.url)"
+          curl -fsSL --proto '=https' --retry 5 --retry-all-errors --retry-delay 5 -o "$dir/Packages.xz" "$repository/dists/$(pin suite)/$(pin packages_index.path)"
+          # the runner's own Ubuntu archive keyring (package ubuntu-keyring); the signer must be the recorded key
+          gpgv --keyring /usr/share/keyrings/ubuntu-archive-keyring.gpg --status-fd 3 --output "$dir/Release" "$dir/InRelease" 3> "$dir/status"
+          signer="$(awk '$2 == "VALIDSIG" {print $NF}' "$dir/status")"
+          echo "InRelease: good signature, primary key $signer"
+          test "$signer" = "$fingerprint"
+          for package in aardvark-dns netavark; do
+            python3 -I distribution/ci/build-lock/check-vendor-index.py --provenance "$PROVENANCE" --section platform_packages \
+              --package "$package" --release-text "$dir/Release" --packages "$dir/Packages.xz" --in-release "$dir/InRelease"
+          done
+      - name: What the runner has before the step, then remove its podman, netavark and aardvark-dns
+        run: |
+          set -euo pipefail
+          dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n' podman netavark aardvark-dns cockpit-ws 2>/dev/null || echo 'not all of them are installed'
+          sudo apt-get purge -y podman netavark aardvark-dns
+          for package in podman netavark aardvark-dns; do
+            status="$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null)" || status=unknown
+            echo "$package: $status"
+            test "$status" != installed
+          done
+      - name: The platform step's apt commands from woow-release.py, for real, then its own platform check
+        run: python3 -I distribution/ci/build-lock/run-platform-apt.py --i-am-a-throwaway-ci-runner
 
   mutation-check:
     runs-on: ubuntu-24.04

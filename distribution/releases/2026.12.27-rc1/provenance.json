@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "release": "2026.12.27-rc1",
-  "lock_sha256": "035e9653dfea9443a2823ee3a6ef2270010819fe7cb910f25173cd04099259c3",
+  "lock_sha256": "9232c9435f4c669786177ea7c6eb7a81e5ab923d5ae11174ad79e770eb32561e",
   "decided": "2026-12-27",
   "rule": "First image = exactly what the reference machine runs now; newer upstream versions go into the second image.",
   "decisions": {
@@ -39,7 +39,7 @@
       "sources_resolved": 10,
       "gaps": 9
     },
-    "note": "images, containers, platform packages, MCP labels and native assets are the generator output unchanged; the eight unresolved sources and the two MCP builds were resolved by hand as recorded here; the generator does not read RustDesk or Tailscale, so they are recorded by hand under remote_access; the Node.js 20 package is recorded by hand under vendor_packages"
+    "note": "images, containers, MCP labels and native assets are the generator output unchanged, and so are the platform packages except netavark and aardvark-dns, added by hand on 2026-12-28 (platform_packages); the eight unresolved sources and the two MCP builds were resolved by hand as recorded here; the generator does not read RustDesk or Tailscale, so they are recorded by hand under remote_access; the Node.js 20 package is recorded by hand under vendor_packages"
   },
   "proof_methods": {
     "pinned-checkout": "the installed package runs from a clean checkout whose directory name carries the commit",
@@ -386,7 +386,7 @@
   },
   "vendor_packages": {
     "decided": "2026-12-27: the first image follows the reference machine, which runs Node.js 20 from the NodeSource apt repository; Ubuntu 24.04 ships nodejs 18 and the pinned Cockpit deploy.py needs Node.js 20 or later for a cloudflare Pi entrance",
-    "note": "Recorded here and not in lock.json platform_packages (generator output, unchanged): the release platform step installs platform packages from the Ubuntu archive with apt-get, and this one comes from a vendor. The build-plan step vendor-nodejs installs it before release-platform, which then leaves Ubuntu's nodejs and npm out (woow-release.py platform_apt_packages); woow-release.py verify reports its version without requiring it (a device installed without the build keeps Ubuntu's nodejs 18, and cockpit refuses a cloudflare Pi entrance there before any change). The image gets the package only: no NodeSource apt source or key is installed on devices (Node.js 20 is past its end of life, so that repository brings no updates).",
+    "note": "Recorded here and not in lock.json platform_packages (generator output, unchanged): the release platform step installs platform packages from the Ubuntu archive with apt-get, and this one comes from a vendor. The build-plan step vendor-nodejs installs it before release-platform, which then leaves Ubuntu's nodejs and npm out (woow-release.py platform_apt_packages); woow-release.py verify requires it on an image build (the build marker of the build machine, or the image record /etc/woow-image/image.json that a device made from the image keeps) and fails when it is missing or another version; after a direct apply it only reports it (such a device keeps Ubuntu's nodejs 18, and cockpit refuses a cloudflare Pi entrance there before any change). The image gets the package only: no NodeSource apt source or key is installed on devices (Node.js 20 is past its end of life, so that repository brings no updates).",
     "packages": {
       "nodejs": {
         "version": "20.20.2-1nodesource1",
@@ -425,6 +425,64 @@
         ],
         "evidence": "dpkg reports nodejs 20.20.2-1nodesource1 amd64 installed on the reference machine, and no Ubuntu npm package (this package provides npm); the apt origin was not read, nothing comes from the reference machine's apt configuration. On 2026-12-27 the InRelease file above verified with gpgv against the key with this fingerprint, the Packages index had the sha256 that InRelease lists, and its nodejs 20.20.2-1nodesource1 amd64 entry names this pool file, size and sha256. The workflow build-lock-vendor-pins.yml checks the signature and the entry again on a GitHub runner, then runs the build's vendor-nodejs commands there (download checked by size and sha256, apt-get install).",
         "end_of_life": "Node.js 20 reached its end of life on 2026-04-30 (nodejs/Release schedule.json); 20.20.2 (2026-03-24) is its last release. The second image should move to a supported Node.js line."
+      }
+    }
+  },
+  "platform_packages": {
+    "added": "2026-12-28",
+    "note": "lock.json platform_packages is the generator output (lock-from-host.py reads the package names of the previous lock, 2026.11.15-rc1) plus netavark and aardvark-dns, added by hand on 2026-12-28 with the proof below. Every Podman package depends on them: podman needs a container network stack through golang-github-containers-common, which recommends netavark (apt installs recommended packages by default); netavark recommends aardvark-dns, which answers the container names on each network. The platform finding of the fresh-install record (PR #13: with netavark 1.4.0 a change of the bridge MAC leaves containers without name answers for 15 to 32 s; fixed upstream in netavark 1.9.0) holds for exactly these versions. The release platform step installs every platform package at its locked version in one apt-get run and holds it (woow-release.py platform_apt_install).",
+    "apt_index": {
+      "repository": "https://archive.ubuntu.com/ubuntu",
+      "suite": "noble",
+      "component": "universe",
+      "signing_key": {
+        "fingerprint": "F6ECB3762474EDA9D21B7022871920D1991BC93C",
+        "uid": "Ubuntu Archive Automatic Signing Key (2018)",
+        "url": "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0xF6ECB3762474EDA9D21B7022871920D1991BC93C"
+      },
+      "in_release": {
+        "url": "https://archive.ubuntu.com/ubuntu/dists/noble/InRelease",
+        "date": "Thu, 25 Apr 2024 15:10:33 UTC",
+        "sha256": "cdb2f31d809f589719a53c6ad15f255b27569c4059542ada282aaa21b8e164b0"
+      },
+      "packages_index": {
+        "path": "universe/binary-amd64/Packages.xz",
+        "size": 15037908,
+        "sha256": "ba9057fa1b91438cc8a1d26808d00c85389fe101d0c1496254df97236405599a"
+      }
+    },
+    "packages": {
+      "aardvark-dns": {
+        "version": "1.4.0-5",
+        "architecture": "amd64",
+        "source": "Ubuntu archive noble universe (release pocket), signed by the Ubuntu archive key F6ECB3762474EDA9D21B7022871920D1991BC93C",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/universe/a/aardvark-dns/aardvark-dns_1.4.0-5_amd64.deb",
+        "size": 880932,
+        "sha256": "658b07957bd126eab07c0227b30fb833d9e1c9f70cdb2ca5dc5c53801324d3ed",
+        "depends": "libc6 (>= 2.34), libgcc-s1 (>= 4.2), netavark (>> 1.4)",
+        "proof": [
+          "dpkg-status",
+          "vendor-signed-index",
+          "package-md5sums"
+        ],
+        "evidence": "dpkg reports aardvark-dns 1.4.0-5 amd64 installed on the reference machine (read-only dpkg-query, 2026-12-28); nothing was read from its apt configuration. On 2026-12-28 the noble InRelease verified with gpgv against the Ubuntu archive key with this fingerprint (key file from keyserver.ubuntu.com), the universe/binary-amd64/Packages.xz index had the size and sha256 that InRelease lists, and its aardvark-dns 1.4.0-5 amd64 entry names this pool file, size and sha256. The downloaded package has this sha256; the md5sums list inside it (3 files) equals the installed list, and dpkg --verify reports no changed file. Launchpad lists no noble-updates or noble-security publication of aardvark-dns, so this release-pocket build is the only noble one. The workflow build-lock-vendor-pins.yml checks the signature and the entry again on a GitHub runner and runs the platform step's apt-get commands there."
+      },
+      "netavark": {
+        "version": "1.4.0-4",
+        "architecture": "amd64",
+        "source": "Ubuntu archive noble universe (release pocket), signed by the Ubuntu archive key F6ECB3762474EDA9D21B7022871920D1991BC93C",
+        "url": "https://archive.ubuntu.com/ubuntu/pool/universe/n/netavark/netavark_1.4.0-4_amd64.deb",
+        "size": 1666338,
+        "sha256": "108681d08b9e81122adc95bc102a797bbd2d622c5071f4b51b6cfe67fa258be1",
+        "depends": "libc6 (>= 2.34), libgcc-s1 (>= 4.2)",
+        "recommends": "aardvark-dns",
+        "provides": "container-network-stack (= 2)",
+        "proof": [
+          "dpkg-status",
+          "vendor-signed-index",
+          "package-md5sums"
+        ],
+        "evidence": "dpkg reports netavark 1.4.0-4 amd64 installed on the reference machine (read-only dpkg-query, 2026-12-28); nothing was read from its apt configuration. On 2026-12-28 the noble InRelease verified with gpgv against the Ubuntu archive key with this fingerprint (key file from keyserver.ubuntu.com), the universe/binary-amd64/Packages.xz index had the size and sha256 that InRelease lists, and its netavark 1.4.0-4 amd64 entry names this pool file, size and sha256. The downloaded package has this sha256; the md5sums list inside it (3 files) equals the installed list, and dpkg --verify reports no changed file. Launchpad lists no noble-updates or noble-security publication of netavark, so this release-pocket build is the only noble one. The workflow build-lock-vendor-pins.yml checks the signature and the entry again on a GitHub runner and runs the platform step's apt-get commands there."
       }
     }
   },

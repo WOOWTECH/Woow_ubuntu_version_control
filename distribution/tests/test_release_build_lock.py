@@ -432,12 +432,14 @@ class NodeJs20(unittest.TestCase):
                 r.platform_install()
                 installs = [[str(a) for a in c.args[0]] for c in command.call_args_list
                             if [str(a) for a in c.args[0][:4]] == ['sudo', 'apt-get', 'install', '-y']]
-                ubuntu = installs[0][4:]
+                [install] = installs  # one apt-get run
+                pins = [k + '=' + v for k, v in r.LOCK['platform_packages'].items()]
+                ubuntu = install[4:len(install) - len(pins)]
                 self.assertEqual('nodejs' in ubuntu, ubuntu_node)
                 self.assertEqual('npm' in ubuntu, ubuntu_node)
-                self.assertEqual(set(ubuntu) | {'nodejs', 'npm'}, set(r.PLATFORM_APT_PACKAGES))
-                # the locked platform packages are installed and held as before
-                self.assertEqual(installs[1][4:], [k + '=' + v for k, v in r.LOCK['platform_packages'].items()])
+                self.assertEqual(set(ubuntu) | {'nodejs', 'npm'}, set(r.PLATFORM_APT_PACKAGES) - set(r.LOCK['platform_packages']))
+                # the locked platform packages are installed at their versions in the same run, and held
+                self.assertEqual(install[len(install) - len(pins):], pins)
                 self.assertEqual('cannot get a cloudflare Pi entrance' in out.getvalue(), bool(pin) and ubuntu_node)
 
     def test_the_cloudflare_refusal_names_the_release_package(self):
@@ -448,6 +450,59 @@ class NodeJs20(unittest.TestCase):
         with patch.object(r, 'VENDOR_NODEJS', None), \
                 patch.object(r.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'v18.19.1\n', '')):
             self.assertIn('a newer nodejs package', r.public_node_problem())
+
+
+class PlatformPackages(unittest.TestCase):
+    """The lock's platform packages, with netavark and aardvark-dns (container networking) since 2026-12-28."""
+
+    def platform_commands(self, vendor_node):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(r, 'STATE', Path(tmp)), \
+                patch.object(r, 'vendor_nodejs_installed', return_value=vendor_node), \
+                patch.object(r, 'output', return_value='service'), patch.object(r, 'run') as command, \
+                contextlib.redirect_stdout(io.StringIO()):
+            r.platform_install()
+        return [[str(a) for a in c.args[0]] for c in command.call_args_list]
+
+    def test_the_platform_step_installs_every_lock_pin_in_one_apt_run_and_holds_it(self):
+        self.assertEqual({k: r.LOCK['platform_packages'][k] for k in ('netavark', 'aardvark-dns', 'podman')},
+                         {'netavark': '1.4.0-4', 'aardvark-dns': '1.4.0-5', 'podman': '4.9.3+ds1-1ubuntu0.2'})
+        for vendor_node in (True, False):
+            with self.subTest(vendor_node=vendor_node):
+                commands = self.platform_commands(vendor_node)
+                [install] = [c for c in commands if c[:4] == ['sudo', 'apt-get', 'install', '-y']]
+                for package, version in r.LOCK['platform_packages'].items():
+                    self.assertIn(package + '=' + version, install)
+                    self.assertNotIn(package, install)  # never also unpinned, which would let apt pick its candidate
+                # podman, which pulls netavark and aardvark-dns, is in the same run as their pins
+                self.assertIn('podman=4.9.3+ds1-1ubuntu0.2', install)
+                [hold] = [c for c in commands if c[:3] == ['sudo', 'apt-mark', 'hold']]
+                self.assertEqual(hold[3:], list(r.LOCK['platform_packages']))
+                self.assertLess(commands.index(['sudo', 'apt-get', 'update']), commands.index(install))
+                self.assertLess(commands.index(install), commands.index(hold))
+
+    def test_a_locked_package_is_never_also_listed_unpinned(self):
+        lock = {'platform_packages': {'git': '1:2.43.0-1ubuntu7', 'podman': '1', 'netavark': '2'}}
+        args = r.platform_apt_install(True, lock)
+        self.assertEqual(args[-3:], ['git=1:2.43.0-1ubuntu7', 'podman=1', 'netavark=2'])
+        self.assertFalse({'git', 'podman', 'netavark'} & set(args))
+        self.assertEqual(args[:-3], [p for p in r.platform_apt_packages(True) if p not in ('git', 'podman')])
+
+    def test_verify_reads_every_locked_package_and_the_holds(self):
+        lock = {'platform_packages': {'netavark': '1.4.0-4', 'aardvark-dns': '1.4.0-5'}}
+        for installed, holds, matches, held in (({'netavark': '1.4.0-4', 'aardvark-dns': '1.4.0-5'}, 'netavark\naardvark-dns\n', True, True),
+                                                ({'netavark': '1.9.0-1', 'aardvark-dns': '1.4.0-5'}, 'netavark\naardvark-dns\n', False, True),
+                                                ({'aardvark-dns': '1.4.0-5'}, 'aardvark-dns\n', False, False)):
+            def command(args, **kwargs):
+                if args[0] == 'dpkg-query':
+                    version = installed.get(args[-1])
+                    return subprocess.CompletedProcess(args, 0 if version else 1, version or '', '')
+                self.assertEqual(args, ['apt-mark', 'showhold'])
+                return subprocess.CompletedProcess(args, 0, holds, '')
+            with self.subTest(installed=installed), patch.object(r.subprocess, 'run', side_effect=command):
+                packages, all_held = r.platform_status(lock)
+            self.assertEqual(all(p['matches'] for p in packages.values()), matches)
+            self.assertEqual(set(packages), set(lock['platform_packages']))
+            self.assertIs(all_held, held)
 
 
 class Materials(unittest.TestCase):

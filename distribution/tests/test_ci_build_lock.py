@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import lzma
 from pathlib import Path
 import re
 import tempfile
@@ -24,6 +25,7 @@ def load(name, path):
 
 index = load('check_vendor_index', HELPERS / 'check-vendor-index.py')
 mutations = load('mutation_check', HELPERS / 'mutation-check.py')
+platform_apt = load('run_platform_apt', HELPERS / 'run-platform-apt.py')
 lib = load('imagelib_for_ci', DIST / 'image/imagelib.py')
 DEB = b'not really a package'
 PIN = {'package': 'nodejs', 'version': '20.20.2-1nodesource1', 'architecture': 'amd64',
@@ -114,6 +116,73 @@ class VendorIndex(unittest.TestCase):
         self.assertEqual(pin['url'].rsplit('/', 1)[-1], 'nodejs_20.20.2-1nodesource1_amd64.deb')
 
 
+class PlatformIndex(unittest.TestCase):
+    """netavark and aardvark-dns: provenance.json platform_packages against the Ubuntu archive's signed index."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.provenance = json.loads((DIST / 'releases/2026.12.27-rc1/provenance.json').read_text())
+
+    def test_the_section_index_is_used_for_each_package_and_an_xz_index_is_read_decompressed(self):
+        pin = index.pin_of(self.provenance, 'platform_packages', 'netavark')
+        self.assertEqual(pin['apt_index'], self.provenance['platform_packages']['apt_index'])
+        self.assertEqual(pin['package'], 'netavark')
+        entry = {'Package': 'netavark', 'Version': pin['version'], 'Architecture': 'amd64',
+                 'Filename': pin['url'].removeprefix(pin['apt_index']['repository'] + '/'),
+                 'Size': str(pin['size']), 'SHA256': pin['sha256']}
+        other = dict(entry, Package='aardvark-dns', Version='1.4.0-5')
+        data = lzma.compress(packages_text([other, entry]).encode())
+        packages = Path(self.tmp.name) / 'Packages.xz'
+        packages.write_bytes(data)
+        path = pin['apt_index']['packages_index']['path']
+        release = 'SHA256:\n %s %d %s\n' % (hashlib.sha256(data).hexdigest(), len(data), path)
+        problems, _ = index.check(pin, release, packages)
+        self.assertEqual(problems, [])
+        packages.write_bytes(lzma.compress(packages_text([other, dict(entry, SHA256='e' * 64)]).encode()))
+        release = 'SHA256:\n %s %d %s\n' % (hashlib.sha256(packages.read_bytes()).hexdigest(),
+                                             packages.stat().st_size, path)
+        self.assertNotEqual(index.check(pin, release, packages)[0], [])
+
+    def test_main_takes_the_platform_section(self):
+        provenance = Path(self.tmp.name) / 'provenance.json'
+        provenance.write_text(json.dumps(self.provenance))
+        pin = index.pin_of(self.provenance, 'platform_packages', 'aardvark-dns')
+        entry = {'Package': 'aardvark-dns', 'Version': pin['version'], 'Architecture': 'amd64',
+                 'Filename': pin['url'].removeprefix(pin['apt_index']['repository'] + '/'),
+                 'Size': str(pin['size']), 'SHA256': pin['sha256']}
+        packages = Path(self.tmp.name) / 'Packages.xz'
+        packages.write_bytes(lzma.compress(packages_text([entry]).encode()))
+        release = Path(self.tmp.name) / 'Release'
+        release.write_text('SHA256:\n %s %d %s\n' % (hashlib.sha256(packages.read_bytes()).hexdigest(),
+                                                      packages.stat().st_size, pin['apt_index']['packages_index']['path']))
+        argv = ['--provenance', str(provenance), '--section', 'platform_packages', '--package', 'aardvark-dns',
+                '--release-text', str(release), '--packages', str(packages)]
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(index.main(argv), 0)
+        self.assertIn('aardvark-dns 1.4.0-5 amd64: the signed index lists size 880932', out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(KeyError):
+            index.main([*argv[:4], '--package', 'nodejs', *argv[6:]])  # not a platform package
+
+    def test_the_platform_step_runner_refuses_outside_ci_and_records_one_install_run(self):
+        with mock.patch.dict(platform_apt.os.environ, {'GITHUB_ACTIONS': ''}), \
+                mock.patch.object(platform_apt.subprocess, 'run', side_effect=AssertionError('nothing runs')), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(platform_apt.main(['--i-am-a-throwaway-ci-runner']), 2)
+        with mock.patch.object(platform_apt.release, 'vendor_nodejs_installed', return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            commands = platform_apt.recorded_commands()
+        lock = platform_apt.release.LOCK['platform_packages']
+        [install] = [c for c in commands if c[:3] == ['sudo', 'apt-get', 'install']]
+        self.assertTrue({k + '=' + v for k, v in lock.items()} <= set(install))
+        self.assertIn(['sudo', 'apt-mark', 'hold', *lock], commands)
+        self.assertIn(['sudo', 'apt-get', 'update'], commands)
+        # what it skips changes this machine beyond apt: drop-ins, linger, the user socket, swap
+        skipped = [c for c in commands if not any(c[:len(p)] == p for p in platform_apt.APT)]
+        self.assertTrue(skipped)
+        self.assertFalse([c for c in skipped if 'apt-get' in c or 'apt-mark' in c])
+
+
 class Mutations(unittest.TestCase):
     def test_every_mutation_names_a_file_and_tests_that_exist(self):
         for finding, what, path, old, new, tests in mutations.MUTATIONS:
@@ -162,6 +231,14 @@ class Workflows(unittest.TestCase):
         self.assertEqual(trigger, '  push:\n    branches: [feat/build-from-release-lock-20261227]\n  workflow_dispatch:')
         for word in ('secrets.', 'upload-artifact', 'pull_request', 'printenv', 'set -x'):
             self.assertNotIn(word, text)
+
+    def test_the_platform_job_checks_the_signed_index_then_runs_the_platform_step(self):
+        jobs = dict(self.jobs(self.text('build-lock-vendor-pins.yml')))
+        body = jobs['platform-packages']
+        self.assertIn('--section platform_packages', body)
+        self.assertIn('test "$signer" = "$fingerprint"', body)
+        self.assertIn('run-platform-apt.py --i-am-a-throwaway-ci-runner', body)
+        self.assertLess(body.index('check-vendor-index.py'), body.index('run-platform-apt.py'))
 
     def test_the_new_ci_files_carry_no_host_details(self):
         # the logs of this public repository's workflows are public

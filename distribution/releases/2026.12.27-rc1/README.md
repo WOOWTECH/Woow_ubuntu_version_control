@@ -67,7 +67,9 @@ Still open (owner):
 ## How each source was proven
 
 Images, containers, platform packages, MCP labels and the Pi Web asset come
-unchanged from `distribution/image/lock-from-host.py --online` (read-only).
+unchanged from `distribution/image/lock-from-host.py --online` (read-only),
+except two platform packages added by hand (see
+[Platform packages: netavark and aardvark-dns](#platform-packages-netavark-and-aardvark-dns)).
 The generator proved 10 sources itself. The other 8 sources, and the split
 MCP build, were proven by hand as listed here. Every commit exists on GitHub.
 
@@ -229,17 +231,56 @@ with the build's own commands.
 The build step `vendor-nodejs` downloads the package, checks size and sha256,
 and installs it with `apt-get` before `release-platform`. The platform step
 then leaves Ubuntu's `nodejs` and `npm` out (the package provides `npm` 10.8.2
-and conflicts with Ubuntu's). `woow-release.py verify` reports the installed
-version (`vendor_packages`) without requiring it. Without it (a machine not
-built from `build-plan.json`) the platform step installs Ubuntu's nodejs 18 as
-before and says that a `cloudflare` Pi entrance cannot be installed; `cockpit`
-refuses that entrance before changing anything.
+and conflicts with Ubuntu's). `woow-release.py verify` requires this version
+(`vendor_packages`) on an image build, the build machine (build marker) or a
+device made from the image (`/etc/woow-image/image.json`), and fails when it
+is missing or another version. After a direct `apply` it only reports it.
+Without it (a machine not built from `build-plan.json`) the platform step
+installs Ubuntu's nodejs 18 as before and says that a `cloudflare` Pi entrance
+cannot be installed; `cockpit` refuses that entrance before changing
+anything.
 
 The image gets the package only: no NodeSource apt source or key is installed
 on devices. Node.js 20 reached its end of life on 2026-04-30 and 20.20.2 is its
 last release, so that repository brings no updates; the second image should
 move to a supported Node.js line. The native Pi Agent keeps its own Node.js
 v22.23.4 (next section).
+
+## Platform packages: netavark and aardvark-dns
+
+Added to `platform_packages` on 2026-12-28, at the versions the reference
+machine runs. Podman's container networking uses them: podman needs a
+container network stack (through `golang-github-containers-common`, which
+recommends netavark), and netavark recommends aardvark-dns, which answers the
+container names on each network. The platform finding of the fresh-install
+record (PR #13: with netavark 1.4.0 a change of the bridge MAC leaves
+containers without name answers for 15 to 32 s; fixed in netavark 1.9.0)
+holds for exactly these versions.
+
+| Package | Version | Ubuntu archive | sha256 |
+| --- | --- | --- | --- |
+| netavark | 1.4.0-4 (amd64) | noble universe, `pool/universe/n/netavark/netavark_1.4.0-4_amd64.deb` | `108681d08b9e81122adc95bc102a797bbd2d622c5071f4b51b6cfe67fa258be1` |
+| aardvark-dns | 1.4.0-5 (amd64) | noble universe, `pool/universe/a/aardvark-dns/aardvark-dns_1.4.0-5_amd64.deb` | `658b07957bd126eab07c0227b30fb833d9e1c9f70cdb2ca5dc5c53801324d3ed` |
+
+Proof (`provenance.json`, `platform_packages`): the package database of the
+reference machine names both versions; nothing was read from its apt
+configuration. The size and sha256 are the ones in the archive's
+`universe/binary-amd64/Packages.xz` index, whose sha256 is listed in
+`dists/noble/InRelease`, which verifies with gpgv against the Ubuntu archive
+key `F6ECB3762474EDA9D21B7022871920D1991BC93C`. The downloaded packages have
+these sha256; the md5sums list inside each equals the installed list, and
+`dpkg --verify` reports no changed file. Launchpad lists no noble-updates or
+noble-security build of either package. The workflow
+`build-lock-vendor-pins.yml` checks the signature and both index entries again
+on a GitHub runner, then runs the platform step's apt commands there.
+
+The release platform step (`woow-release.py platform`) installs every platform
+package at its locked version in one `apt-get install` run, together with the
+other Ubuntu packages, and holds them with `apt-mark hold`. Pinned in the same
+run, apt never installs another candidate of netavark or aardvark-dns first
+(a later pinned run could not replace a newer one: `apt-get -y` refuses a
+downgrade). `woow-release.py verify` checks every platform package and the
+holds.
 
 ## Not in this release
 
@@ -323,7 +364,9 @@ installed. Still open:
 1. On the reference machine, run the generator read-only into a scratch folder:
    `python3 distribution/image/lock-from-host.py --release 2026.12.27-candidate --output <scratch>/lock.json --report <scratch>/gaps.json --facts-out <scratch>/facts.json --online`.
    `images`, `containers`, `platform_packages`, `mcp_provenance`, `os` and
-   `native_pi_version` must equal this lock. Pass the Pi Web digest with
+   `native_pi_version` must equal this lock, except `netavark` and
+   `aardvark-dns`, which were added by hand (the generator reads the package
+   names of the previous lock, 2026.11.15-rc1). Pass the Pi Web digest with
    `--piweb-sha256` if the release asset digest cannot be read. Keep the
    facts file private: it contains host details.
 2. For each source in `provenance.json`, compare the deployed files with the
@@ -335,7 +378,10 @@ installed. Still open:
    `/var/lib/dpkg/info/<package>.md5sums`, and run `dpkg --verify <package>`.
    Node.js 20: `dpkg-query -W nodejs`; then run the workflow
    `build-lock-vendor-pins.yml`, which checks the NodeSource signature, the
-   index entry and the package against `provenance.json`.
+   index entry and the package against `provenance.json`. netavark and
+   aardvark-dns: `dpkg-query -W netavark aardvark-dns`, the md5sums lists and
+   `dpkg --verify` as for RustDesk and Tailscale; the same workflow checks the
+   Ubuntu archive signature and both index entries.
 4. Run `python3 -m unittest discover -s distribution/tests`.
    `test_release_locks.py` checks the shape of every lock, the provenance
    binding (each MCP container under the build of its revision), the brand

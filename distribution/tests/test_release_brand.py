@@ -105,12 +105,18 @@ class BrandIntegration(unittest.TestCase):
         return repo, pwa_unit
 
     def run_cockpit(self, repo, selection, entrance=None, deployed=None, presentation_only=False, node_problem=None):
+        hashed_after = []  # how many commands had run when the VPN proxy files were hashed
+
+        def proxy_files():
+            hashed_after.append(len(command.call_args_list))
+            return ('unit-sha256', 'nginx-sha256')
         with patch.object(r.brands, 'prepare_source', return_value=repo), \
                 patch.object(r.brands, 'receipt_for', side_effect=lambda s, p, status: {'status': status}), \
                 patch.object(r, 'pi_entrance', return_value=entrance), \
                 patch.object(r, 'deployed_pi_mode', return_value=deployed), \
                 patch.object(r, 'public_node_problem', return_value=node_problem), \
                 patch.object(r, 'install_pi_vpn_proxy') as proxy, \
+                patch.object(r, 'pi_vpn_proxy_files', side_effect=proxy_files), \
                 patch.object(r, 'verify_presentation') as presentation, patch.object(r, 'save_json') as save, \
                 patch.object(r, 'run') as command, \
                 patch.object(r, 'output', side_effect=lambda a: '--brand' if '--help' in a else 'operator'), \
@@ -118,7 +124,7 @@ class BrandIntegration(unittest.TestCase):
             r.cockpit('192.0.2.20', selection, presentation_only=presentation_only)
         calls = [[str(a) for a in c.args[0]] for c in command.call_args_list]
         return {'calls': calls, 'kwargs': [c.kwargs for c in command.call_args_list], 'proxy': proxy,
-                'presentation': presentation, 'save': save, 'out': out.getvalue()}
+                'presentation': presentation, 'save': save, 'out': out.getvalue(), 'hashed_after': hashed_after}
 
     @staticmethod
     def find(result, suffix):
@@ -170,9 +176,12 @@ class BrandIntegration(unittest.TestCase):
                 if mode == 'vpn':
                     self.assertEqual(pi[pi.index('--vpn-origin') + 1], 'https://device.example.ts.net')
                     self.assertEqual(pi[pi.index('--tailnet-label') + 1], 'Example tailnet')
-                    result['proxy'].assert_called_once_with()
+                    # the proxy files are hashed right before deploy.py, and the proxy compares them afterwards
+                    self.assertEqual(result['hashed_after'], [result['calls'].index(pi)])
+                    result['proxy'].assert_called_once_with(before=('unit-sha256', 'nginx-sha256'))
                 else:
                     self.assertNotIn('--vpn-origin', pi)
+                    self.assertEqual(result['hashed_after'], [])
                     result['proxy'].assert_not_called()
                 # the PWA is installed in the same mode before deploy.py checks its receipt
                 self.assertLess(result['calls'].index(pwa), result['calls'].index(pi))
@@ -324,6 +333,43 @@ class BrandIntegration(unittest.TestCase):
                     r.install_pi_vpn_proxy(source)
                 command.assert_not_called()
                 self.assertFalse((qdir / 'woow-pi-vpn-proxy.container').exists())
+
+    def test_vpn_proxy_is_restarted_only_when_its_unit_or_nginx_file_changed(self):
+        pwa = r.LOCK['containers']['woow-cockpit-pwa']
+        tag = next(t for t in r.LOCK['images'][pwa['image_id']]['tags'] if '@' not in t)
+        unit = ('[Unit]\nDescription={}\n\n[Container]\nImage=' + tag + '\nContainerName=woow-pi-vpn-proxy\nNetwork=host\n'
+                'Volume=/etc/woowtech-cockpit/pi-web/vpn-nginx.conf:/etc/nginx/nginx.conf:ro\n\n[Service]\nRestart=on-failure\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            source, qdir, nginx = Path(tmp) / 'source.container', Path(tmp) / 'quadlet', Path(tmp) / 'vpn-nginx.conf'
+            source.write_text(unit.format('proxy'))
+            nginx.write_text('server { listen 127.0.0.1:19095; }\n')
+
+            def install(deploy):
+                """Hash, let 'deploy.py' change what it changes, install; the systemctl action used."""
+                with patch.object(r, 'QDIR', qdir), patch.object(r, 'PI_VPN_NGINX', nginx), \
+                        patch.object(r, 'run') as command:
+                    before = r.pi_vpn_proxy_files()
+                    deploy()
+                    r.install_pi_vpn_proxy(source, before=before)
+                calls = [[str(a) for a in c.args[0]] for c in command.call_args_list]
+                self.assertEqual(calls[0], ['systemctl', '--user', 'daemon-reload'])
+                self.assertEqual([c[:2] for c in calls[1:]], [['systemctl', '--user']])
+                self.assertEqual(calls[1][3], 'woow-pi-vpn-proxy.service')
+                return calls[1][2]
+
+            nothing = lambda: None
+            self.assertEqual(install(nothing), 'restart')  # first install: no unit before
+            self.assertEqual(install(nothing), 'start')  # rerun, same unit and nginx file: a running proxy stays
+            self.assertEqual(install(lambda: nginx.write_text('server { listen 127.0.0.1:19096; }\n')), 'restart')
+            self.assertEqual(install(nothing), 'start')
+            self.assertEqual(install(lambda: source.write_text(unit.format('proxy, new unit'))), 'restart')
+            self.assertEqual(install(nothing), 'start')
+            self.assertEqual(install(nginx.unlink), 'restart')  # a missing file counts as a change too
+            # without a hash from before deploy.py (an older caller) the proxy is restarted, as before
+            with patch.object(r, 'QDIR', qdir), patch.object(r, 'PI_VPN_NGINX', nginx), patch.object(r, 'run') as command:
+                r.install_pi_vpn_proxy(source)
+            self.assertEqual([str(a) for a in command.call_args_list[-1].args[0]],
+                             ['systemctl', '--user', 'restart', 'woow-pi-vpn-proxy.service'])
 
     def test_public_gateway_node_must_be_20_or_later(self):
         for version, ok in (('v20.20.2', True), ('v22.23.4', True), ('v18.19.1', False), ('', False)):
@@ -545,6 +591,7 @@ class BrandIntegration(unittest.TestCase):
                 with self.subTest(mode=mode, image=correct_image, allow=allow_dev), \
                         patch.object(r, 'LOCK', lock), patch.object(r, 'STATE', state), patch.object(r, 'SOURCES', sources), \
                         patch.object(r, 'NATIVE_CLIS', {}), patch.object(r, 'pi_entrance_status', return_value={'passed': True}), \
+                        patch.object(r, 'IMAGE_BUILD_FILES', (home / 'no-build-marker', home / 'no-image-record')), \
                         patch.object(r.Path, 'home', return_value=home), patch.object(r.Path, 'is_file', return_value=True), \
                         patch.object(r, 'digest', return_value='digest'), patch.object(r.subprocess, 'run', side_effect=command), \
                         patch.object(r.urllib.request, 'urlopen', return_value=response), patch.object(r, 'save_json') as save, \
@@ -554,9 +601,93 @@ class BrandIntegration(unittest.TestCase):
                     report = save.call_args.args[1]
                     self.assertEqual(report['runtime_passed'], correct_image)
                     self.assertEqual(report['passed'], correct_image and mode == 'production')
-                    # the release's Node.js is reported, never required (this fixture has none installed)
+                    # a direct apply: the release's Node.js is reported, not required (this fixture has none installed)
+                    self.assertIsNone(report['image_build'])
                     self.assertEqual(report['vendor_packages'],
-                                     {'nodejs': {'version': None, 'release': r.VENDOR_NODEJS['version'], 'matches': False}})
+                                     {'nodejs': {'version': None, 'release': r.VENDOR_NODEJS['version'], 'matches': False,
+                                                 'required': False}})
+
+    def test_verify_requires_the_release_node_on_an_image_build_only(self):
+        release = r.VENDOR_NODEJS['version']
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            state = home / 'state'
+            pins = state / 'sources/Woow_native_os_pi_agent/lib/pins.sh'
+            pins.parent.mkdir(parents=True)
+            pins.write_text('PIN_NODE_VERSION=1.2.3\nPIN_CLAUDE_VERSION=1.2.3\nPIN_CODEX_VERSION=1.2.3\n')
+            (state / 'native-startup-overlay.json').write_text(json.dumps({'probe_timeout_ms': 30000, 'installed_sha256': 'digest'}))
+            lock = {'sources': {'Woow_native_os_pi_agent': 'a' * 40}, 'native_pi_version': '1.2.3',
+                    'platform_packages': {'podman': '1'}, 'containers': {'app': {'image_id': 'b' * 64}},
+                    'external_authorizations': []}
+            response = Mock()
+            response.__enter__ = Mock(return_value=Mock(status=200))
+            response.__exit__ = Mock(return_value=False)
+            marker, record = home / 'build-machine.json', home / 'image.json'
+            # (build marker, image record, nodejs dpkg answer, verify passes)
+            cases = [(False, False, '', True), (False, False, 'installed 18.19.1+dfsg-6ubuntu5', True),
+                     (False, False, 'installed ' + release, True),
+                     (True, False, 'installed ' + release, True), (True, False, '', False),
+                     (True, False, 'installed 18.19.1+dfsg-6ubuntu5', False), (True, False, 'installed 20.20.1-1nodesource1', False),
+                     (True, False, 'config-files ' + release, False),
+                     (False, True, 'installed ' + release, True), (False, True, '', False)]
+            for has_marker, has_record, answer, expected in cases:
+                for path, present in ((marker, has_marker), (record, has_record)):
+                    path.unlink(missing_ok=True)
+                    if present:
+                        path.write_text('{}')
+
+                def command(args, **kw):
+                    if str(args[0]) == 'git':
+                        stdout = 'a' * 40 if 'rev-parse' in args else ''
+                    elif '--version' in args:
+                        stdout = '1.2.3'
+                    elif args[:3] == ['dpkg-query', '-W', '-f=${db:Status-Status} ${Version}']:
+                        self.assertEqual(args[3], 'nodejs')
+                        return subprocess.CompletedProcess(args, 0 if answer else 1, answer, '')
+                    elif args[0] == 'dpkg-query':
+                        stdout = '1'
+                    elif args[0] == 'apt-mark':
+                        stdout = 'podman'
+                    elif args[0] == 'systemctl':
+                        stdout = '180s' if 'show' in args else 'active'
+                    elif args[0] == 'podman':
+                        stdout = json.dumps([{'Name': 'app', 'Image': 'b' * 64,
+                                              'State': {'Running': True, 'Health': {'Status': 'healthy'}}}])
+                    else:
+                        raise AssertionError(args)
+                    return subprocess.CompletedProcess(args, 0, stdout, '')
+                with self.subTest(marker=has_marker, record=has_record, answer=answer), \
+                        patch.object(r, 'LOCK', lock), patch.object(r, 'STATE', state), patch.object(r, 'SOURCES', state / 'sources'), \
+                        patch.object(r, 'NATIVE_CLIS', {}), patch.object(r, 'pi_entrance_status', return_value={'passed': True}), \
+                        patch.object(r, 'IMAGE_BUILD_FILES', (marker, record)), \
+                        patch.object(r.Path, 'home', return_value=home), patch.object(r.Path, 'is_file', return_value=True), \
+                        patch.object(r, 'digest', return_value='digest'), patch.object(r.subprocess, 'run', side_effect=command), \
+                        patch.object(r.urllib.request, 'urlopen', return_value=response), patch.object(r, 'save_json') as save, \
+                        patch.object(r, 'verify_brand', return_value={'passed': True, 'mode': 'production', 'release_eligible': True}), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.assertIs(r.verify(), expected)
+                    report = save.call_args.args[1]
+                    image_build = marker if has_marker else record if has_record else None
+                    self.assertEqual(report['image_build'], str(image_build) if image_build else None)
+                    node = report['vendor_packages']['nodejs']
+                    self.assertIs(node['required'], image_build is not None)
+                    self.assertIs(node['matches'], answer == 'installed ' + release)
+                    self.assertEqual(report['passed'], expected)
+
+    def test_the_image_build_files_are_the_marker_and_the_record_of_the_build(self):
+        spec = importlib.util.spec_from_file_location('imagelib_for_release', ROOT / 'image/imagelib.py')
+        lib = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lib)
+        marker, record = r.IMAGE_BUILD_FILES
+        self.assertEqual(marker, Path('/') / lib.BUILD_MARKER)
+        self.assertIn("self.sudo_write('" + str(record) + "'", (ROOT / 'image/build.py').read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            files = (Path(tmp) / 'marker', Path(tmp) / 'record')
+            self.assertIsNone(r.image_build_file(files))
+            files[1].symlink_to(Path(tmp) / 'nowhere')  # even a dangling link counts: verify only gets stricter
+            self.assertEqual(r.image_build_file(files), files[1])
+            files[0].write_text('{}')
+            self.assertEqual(r.image_build_file(files), files[0])
 
 
 if __name__ == '__main__':
