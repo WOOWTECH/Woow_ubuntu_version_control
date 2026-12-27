@@ -75,7 +75,9 @@ SRC=$WORK/Woow_cockpit
 
 say() { printf '\n=== %s  [%s]\n' "$*" "$(date '+%F %T')"; }
 run_manage() { (cd "$SRC" && env PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/manage.py "$@"); }
-run_parallel() { (cd "$SRC" && env PYTHONDONTWRITEBYTECODE=1 python3 -B parallel-ingress/manage.py "$@"); }
+# The parallel installer runs podman as the service owner, and rootless podman must be able to enter the current
+# directory; the 0700 checkout is root's, so this one runs from / with the absolute path.
+run_parallel() { (cd / && env PYTHONDONTWRITEBYTECODE=1 python3 -B "$SRC/parallel-ingress/manage.py" "$@"); }
 
 # json_field KEY: one field of the JSON object that a manage.py printed (stdin); a list prints sorted, one per line.
 json_field() {
