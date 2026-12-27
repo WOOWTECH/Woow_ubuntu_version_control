@@ -159,6 +159,10 @@ def main():
                     entry['image_source'] = 'lock digest'
                     if st['image_id'] != lock_id:
                         result['problems'].append(f'{name}: runs {st["image_id"][:12]}, the lock records {lock_id[:12]}')
+                elif st['image_id'] == lock_id:
+                    # Not seeded under its own name, but it runs a locked image pulled by digest for
+                    # another container of the package (n8n's worker and webhook containers).
+                    entry['image_source'] = 'lock digest'
                 elif name == standin:
                     entry['image_source'] = 'public stand-in for a private image'
                 else:

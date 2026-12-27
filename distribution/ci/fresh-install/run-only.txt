@@ -1,8 +1,12 @@
 # What to run (one id per line): a package id from packages.json, or "experiment:<name>" for
 # <name>-experiment.sh. A file without any id runs every package and no experiment.
-# Run 52105140803 (head 29afd835c142) passed 16 entries; runs 52113194663 and 52116532646
-# passed hc-watchdog; omnigent's first install failed on 3 of 8 fresh runners (runs 1, 2 and
-# 52118360315). Experiments: dns-join in 52116532646 (no stall), bridge-mac in 52120121946
-# (4 of 4 MAC changes cut lookups). This run: bridge-mac once more on a fresh runner, as a
-# second sample and as the end-to-end check of the stricter prepare-runner.sh.
-experiment:bridge-mac
+# Runs 52105140803 to 52122509044 (iterations 1 to 6) hold the earlier results; packages that
+# passed are not re-run. This run (fix round after the non-author acceptance):
+#   - experiment:mask, the harness self-test of the fixed credential masking (multi-line podman
+#     secrets of the EMQX, code-server and Odoo shapes, values generated in the job);
+#   - emqx-backport, not run before: EMQX 937ab4b with the recorded backport of the a0f1eac cleanup
+#     line, the combination the first image ships; its bootstrap CSV is also a real multi-line
+#     secret for the masking fix.
+# The public-logs job checks the public logs of both jobs.
+experiment:mask
+emqx-backport

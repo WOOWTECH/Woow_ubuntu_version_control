@@ -6,24 +6,36 @@ the commits merged on 2026-12-27) on its own clean GitHub-hosted Ubuntu 24.04 ru
 
 1. `prepare-runner.sh`: rootless Podman 4.9 (the lock's package version), netavark and
    aardvark-dns, Quadlet under `systemd --user`, linger on (`loginctl enable-linger`). It fails
-   unless the Podman package is exactly the lock's version, the user manager runs, container
-   storage is at the default path, cgroups are v2 with the systemd manager, Quadlet is present,
-   the network backend is netavark and the runner has no container and no Quadlet unit yet.
+   unless the Podman package is exactly the lock's version, netavark and aardvark-dns are exactly
+   the versions in `packages.json` `runner_packages` (the reference machine's; the lock's
+   `platform_packages` take over once it records them), the user manager runs, container storage
+   is at the default path, cgroups are v2 with the systemd manager, Quadlet is present, the network
+   backend is netavark and the runner has no container and no Quadlet unit yet.
 2. `run-package.sh <id>`: fetch the repository at the pinned commit, pull the public images the
    lock records **by digest** (`seed-images.py` checks each image ID against the lock and tags it
    the way the package's Quadlet pins it), then run the package's documented install path
    (`scripts/install.sh`, which ends with the package's own `tests/smoke.sh`; the MCP admins use
    `products/deploy/manage.sh <product> install`, which ends with `manage.sh <product> smoke`).
+   An entry with a `backport` (`emqx-backport`) gets the recorded line added to the pinned
+   template first (`apply-backport.py apply`: the file must be the recorded blob), the way the
+   image build applies it; after the install `apply-backport.py verify` finds the line in the
+   installed Quadlet file and in the generated unit, and `emqx-leftover-joiner.sh` tests what the
+   line is for, both ways on the same runner (see "How a job passes").
    Each step's output is kept with UTC timestamps; the step list records every exit status.
 3. `checks.py`: minimal real checks of what was installed: every Quadlet unit active, its
    container running and healthy, containers seeded from the lock running exactly the locked image
    ID, every published port accepting TCP, the package's health URLs answering one of the listed
    status codes, timers and paths active, no failed user unit.
-4. `collect.sh`: masks every generated credential (`::add-mask::`), collects diagnostics (user
-   unit journals, container logs, container-network journal lines), scrubs the log files, prints
-   them and keeps logs and JSON results as a 7-day artifact.
+4. `collect.sh`: masks every generated credential (`credentials.py`: one `::add-mask::` per
+   line of every value, see "Rules" below), collects diagnostics (user unit journals, container
+   logs, container-network journal lines), scrubs the log files, prints them and keeps logs and
+   JSON results as a 7-day artifact.
 5. The summary job merges the package results into one table and fails when a job did not pass
    or left no result.
+6. The public-logs job (`public-logs.sh`, `public-log-check.py`) reads the public log of every job
+   of the run whose collect step ran and fails when anything is shown between the start of the
+   collect step and its "masked N" line. GitHub hides the mask commands, so a line there is output
+   printed before the masks existed. It prints counts only.
 
 The entries, their commits, images and what each one cannot cover are in
 [`packages.json`](packages.json). `run-only.txt` limits a run to what is still to be proven: one
@@ -34,11 +46,21 @@ acceptance record ([English](../../docs/acceptance/fresh-install-2026-12-27.md),
 commit of each result. `"repeat": n` runs an entry on n separate fresh runners (jobs `<id>-1` to
 `<id>-n`), to tell a deterministic failure from an intermittent one.
 
-## Experiments
+## Experiments and the masking self-test
 
 An experiment isolates the platform part of a package finding, with public images only and no
 package code. It produces data, not a pass or fail verdict: its job fails only when the experiment
 could not run as designed (a pull or container start failed, or a phase has no data).
+
+- `mask-experiment.sh` (with `mask-check.py`) is not an experiment but a self-test of the harness,
+  run through the same job (`experiment:mask`); its job fails when a check fails. It creates real
+  podman secrets of the multi-line shapes the packages create (the EMQX bootstrap CSV, the
+  code-server config, an odoo.conf) from values generated and masked in the job, an env file and
+  a container whose log prints the secrets, runs `collect.sh` with its console captured, and checks:
+  only single-line mask commands before the "masked N" line, a mask for every line and every
+  generated value, no secret line or value in any collected file, and that the guard stops the
+  output of the masking code up to `fea0b2c` (negative control). The job's own collect step then
+  runs on the same secrets, and the public-logs job checks that public log.
 
 - `dns-join-experiment.sh` (with `dns-join-analyze.py`): on a Podman network with DNS, a probe
   container resolves a peer container's name every 0.5 s while other containers join the network
@@ -58,6 +80,14 @@ could not run as designed (a pull or container start failed, or a phase has no d
 - A job passes only when every **required** step exited 0 and `checks.py` found no problem.
   `checks.py` also fails a job in which no required install step (`install` or `install-*`) ran,
   and `run-package.sh` stops (exit 2) when `packages.json` names a recipe it does not define.
+- `emqx-backport` adds three required steps: `backport` (the template is the recorded blob and
+  gets the line right after `[Service]`), `backport-in-unit` (the installed Quadlet file has the
+  line once, right after `[Service]`, and the generated `emqx.service` has it once) and
+  `leftover-joiner`: after a clean stop, leftover `woow-emqx` and `woow-emqx-entrance` containers
+  are created by hand and podman must refuse to remove the broker; with a drop-in that empties
+  `ExecStartPre=` (the line is the unit's only one) the start must fail and the leftovers must
+  stay; without the drop-in both units must start, both containers must become healthy within
+  300 s and the package's `tests/smoke.sh` must pass.
 - **Informational** steps (`[informational]` in the log, `"required": false` in the step list)
   never decide a result. They are: a reproduction of a known package defect
   (`empty-host-dry-run`), diagnostics (`diagnose`), the documented re-run after a failed first
@@ -81,11 +111,24 @@ could not run as designed (a pull or container start failed, or a phase has no d
 - Where the lock records an image built locally from a public repository, the package's own
   install path builds it in the job from the pinned commit (the image ID then differs from the
   reference machine: builds are not byte-reproducible; the result says so).
-- Throwaway credentials only, generated by the packages inside the job, masked before any log is
-  printed. The environment is never printed and `podman inspect` is never dumped. IPv4 addresses
-  other than 127.0.0.1 and the runner's host names are replaced in every log; journal and
-  container logs also lose long mixed-case tokens. If a credential source cannot be read, no log
-  is printed or kept.
+- Throwaway credentials only, generated by the packages inside the job. `credentials.py`
+  registers one `::add-mask::` per line of every value (podman secrets, credential keys of the env
+  files and of the MCP admins' `/data/config.json`), plus the value of every `key = value` or
+  `key: value` line with a credential-like key and the fields of a CSV column with a
+  credential-like header; the joined multi-line value is used only to scrub the log files. Until
+  the masks are registered, the guard (`credentials.py guard`) lets nothing but the mask commands
+  and the "masked N" line reach the console; any other line is withheld and fails the step, and
+  then no log is printed or kept. **Up to `fea0b2c` this was not so:** a multi-line secret went to
+  one `::add-mask::` command, GitHub masked only its first line, and the other lines were printed in
+  clear before their own masks existed. Run 52105140803 did that in four public job logs (emqx-lock
+  and emqx-main: the MQTT bootstrap CSV line; odoo: 90 lines of the gateway config and odoo.conf;
+  code-server: its config). The values were generated on runners that no longer exist; the
+  uploaded artifacts were clean (the file scrub worked). Runs 2 to 6 had no multi-line secret
+  (`public-log-check.py` over their 12 job logs and the other 14 of run 1: nothing shown).
+- The environment is never printed and `podman inspect` is never dumped. IPv4 addresses other than
+  127.0.0.1 are replaced in every log, and the runner's host names from `cb20ce9` on (run 2's logs
+  and artifacts still hold GitHub runner machine names); journal and container logs also lose long
+  mixed-case tokens. If a credential source cannot be read, no log is printed or kept.
 - `workload-container.sh` gives the watchdog a container to watch (a delivered device always has
   its applications' containers). `watchdog-heal-test.sh` deliberately replaces the user manager's
   private socket. Both exist for the throwaway runner only; never run them on a real machine.

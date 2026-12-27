@@ -111,6 +111,11 @@ if [[ $(spec recipe) == mcp-admins ]]; then
 else
   step fetch-source yes fetch_shallow || exit 1
 fi
+if [[ -n $(spec backport.line) ]]; then
+  # A recorded backport (packages.json "backport"): added to the pinned template before the
+  # package's installer renders it, the way the image build applies it.
+  step backport yes python3 -I "$HERE/apply-backport.py" apply "$PACKAGES" "$PKG" "$SRC" || exit 1
+fi
 
 # ---- 2. images the lock records (public ones, by digest) -------------------------------------
 step seed-images yes python3 -I "$HERE/seed-images.py" --lock "$LOCK" --packages "$PACKAGES" --package "$PKG" \
@@ -131,7 +136,11 @@ recipe_n8n() {
 recipe_emqx() {
   step install yes bash "$SRC/scripts/install.sh" --accept-defaults --without-ngrok || return
   if [[ -f $SRC/scripts/settings.py ]]; then
-    step settings-engine yes python3 -I "$HERE/settings-probe.py" "$SRC"
+    step settings-engine yes python3 -I "$HERE/settings-probe.py" "$SRC" || return
+  fi
+  if [[ -n $(spec backport.line) ]]; then
+    step backport-in-unit yes python3 -I "$HERE/apply-backport.py" verify "$PACKAGES" "$PKG" || return
+    step leftover-joiner yes bash "$HERE/emqx-leftover-joiner.sh" "$SRC"
   fi
 }
 
@@ -164,13 +173,14 @@ recipe_odoo() {
   step install yes bash "$SRC/scripts/install.sh" --accept-defaults --set WOOW_ODOO_GATEWAY_ENABLED=True
 }
 
+WATCH_STOP=$RUNNER_TEMP/fresh-watch.stop # a marker file, kept out of the artifact
 omnigent_watch() { # omnigent_watch <log name>: probe DNS and new DB connections in the background
-  rm -f "$OUT/watch.stop"
-  python3 -I "$HERE/omnigent-db-watch.py" "$LOGS/$1.log" "$OUT/watch.stop" 1500 &
+  rm -f "$WATCH_STOP"
+  python3 -I "$HERE/omnigent-db-watch.py" "$LOGS/$1.log" "$WATCH_STOP" 1500 &
   WATCH_PID=$!
 }
 omnigent_unwatch() {
-  touch "$OUT/watch.stop"
+  touch "$WATCH_STOP"
   wait "$WATCH_PID"
 }
 

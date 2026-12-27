@@ -28,20 +28,37 @@ fact arch "$(uname -m)"
 # ---- packages: what the rootless Podman packages need on a delivered device ----------------
 sudo apt-get update -qq >"$OUT/logs/prepare-apt.log" 2>&1
 lock_podman=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["platform_packages"]["podman"])' "$LOCK")
-# Exactly the Podman package version the lock records (apt fails when it is not available).
-# netavark + aardvark-dns: containers of one package reach each other by name. Ubuntu 24.04 only
-# recommends aardvark-dns, so it is named explicitly (a delivered device has both).
+# netavark + aardvark-dns: containers of one package reach each other by name (Ubuntu 24.04 only
+# recommends aardvark-dns; a delivered device has both). Their versions decide the platform finding
+# of the acceptance record, so they are pinned too: the lock's platform_packages when it records
+# them, else packages.json "runner_packages" (the versions the reference machine runs).
+read -r want_netavark want_aardvark < <(python3 -I -c '
+import json, sys
+lock = json.load(open(sys.argv[1])).get("platform_packages", {})
+runner = json.load(open(sys.argv[2]))["runner_packages"]
+print(lock.get("netavark", runner["netavark"]), lock.get("aardvark-dns", runner["aardvark-dns"]))' "$LOCK" "$HERE/packages.json")
+[[ -n ${want_netavark:-} && -n ${want_aardvark:-} ]] || { echo 'no expected netavark or aardvark-dns version' >&2; exit 1; }
+# Exactly these package versions (apt fails when one is not available).
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --allow-downgrades \
-  "podman=$lock_podman" netavark aardvark-dns uidmap slirp4netns fuse-overlayfs dbus-user-session git \
-  curl jq openssl python3 iproute2 >>"$OUT/logs/prepare-apt.log" 2>&1
+  "podman=$lock_podman" "netavark=$want_netavark" "aardvark-dns=$want_aardvark" uidmap slirp4netns \
+  fuse-overlayfs dbus-user-session git curl jq openssl python3 iproute2 >>"$OUT/logs/prepare-apt.log" 2>&1
 have_podman=$(dpkg-query -W -f='${Version}' podman)
 fact podman_package "$have_podman"
 fact podman_lock "$lock_podman"
 [[ $have_podman == "$lock_podman" ]] || { echo "podman $have_podman is installed, the lock records $lock_podman" >&2; exit 1; }
 fact podman_matches_lock yes
 fact podman_version "$(podman --version)"
-fact netavark_package "$(dpkg-query -W -f='${Version}' netavark)"
-fact aardvark_dns_package "$(dpkg-query -W -f='${Version}' aardvark-dns)"
+have_netavark=$(dpkg-query -W -f='${Version}' netavark)
+have_aardvark=$(dpkg-query -W -f='${Version}' aardvark-dns)
+fact netavark_package "$have_netavark"
+fact netavark_expected "$want_netavark"
+fact aardvark_dns_package "$have_aardvark"
+fact aardvark_dns_expected "$want_aardvark"
+[[ $have_netavark == "$want_netavark" && $have_aardvark == "$want_aardvark" ]] || {
+  echo "netavark $have_netavark and aardvark-dns $have_aardvark are installed, expected $want_netavark and $want_aardvark" >&2
+  exit 1
+}
+fact network_packages_match yes
 fact systemd_version "$(systemctl --version | head -n1)"
 fact cgroup_fs "$(stat -fc %T /sys/fs/cgroup)"
 
@@ -75,8 +92,10 @@ if [[ $disk_mode == large ]] && ((mnt_free <= 40)); then
   fact root_free_gb_after_cleanup "$(df -BG --output=avail / | tail -n1 | tr -dc 0-9)"
 fi
 
-# Digest pulls of docker.io images may come from Google's public Docker Hub mirror first (the
-# content is identified by its digest either way; tag pulls still go to docker.io).
+# Pulls of docker.io images try Google's public Docker Hub mirror first: digest pulls and, since
+# Podman 4.9 uses a mirror for every pull unless pull-from-mirror says otherwise, tag pulls too
+# (the FROM lines of local builds that name a tag). A digest pull gets exactly the recorded content
+# from either source; a tag pull through the mirror gets what the mirror's copy of the tag names.
 mkdir -p "$HOME/.config/containers/registries.conf.d"
 cat >"$HOME/.config/containers/registries.conf.d/50-fresh-install-mirror.conf" <<'EOF'
 [[registry]]

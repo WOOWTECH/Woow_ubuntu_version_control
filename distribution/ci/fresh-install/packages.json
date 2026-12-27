@@ -2,7 +2,12 @@
   "schema": 1,
   "release": "2026.12.27-rc1",
   "lock": "distribution/releases/2026.12.27-rc1/lock.json",
-  "note": "One GitHub-hosted runner per entry. commit.source: lock = the commit lock.json records for the repo; fixed = the sha given; branch-head = the branch head, resolved when the job starts and recorded in the result. seed = lock containers whose public images are pulled by the digest the lock records (image ID checked against the lock) before the package installs.",
+  "note": "One GitHub-hosted runner per entry. commit.source: lock = the commit lock.json records for the repo; fixed = the sha given; branch-head = the branch head, resolved when the job starts and recorded in the result. seed = lock containers whose public images are pulled by the digest the lock records (image ID checked against the lock) before the package installs. backport = a recorded backport added to the pinned template before the installer renders it (apply-backport.py), as the image build applies it.",
+  "runner_packages": {
+    "netavark": "1.4.0-4",
+    "aardvark-dns": "1.4.0-5",
+    "note": "Installed at exactly these versions by prepare-runner.sh (the job stops on any other). They are the versions the reference machine runs (read-only dpkg-query on 2026-12-27) and the platform finding of the acceptance record depends on them. The lock records only podman under platform_packages; once it records these two, prepare-runner.sh uses the lock's values."
+  },
   "packages": {
     "n8n": {
       "repo": "Woow_podman_n8n",
@@ -22,7 +27,7 @@
       "seed": ["woow-emqx", "woow-emqx-entrance"],
       "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],
       "images": "public images from the lock, by digest",
-      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "the hand-added cleanup line of the reference machine (host-local edit, never re-applied)"],
+      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "937ab4b as the first image ships it: with the upstream cleanup line of a0f1eac added as a recorded backport (that combination is the entry emqx-backport); the reference machine's hand-made variant of the line is never copied"],
       "disk": "normal",
       "timeout": 60
     },
@@ -34,6 +39,25 @@
       "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],
       "images": "public images from the lock, by digest (main pins the same digests)",
       "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "Cockpit settings-page replay of settings engine 2.0.8 (needs Cockpit 2026.12.27.1; this job checks the engine version through scripts/settings.py get only)"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "emqx-backport": {
+      "repo": "Woow_podman_emqx",
+      "commit": {"source": "lock"},
+      "recipe": "emqx",
+      "backport": {
+        "file": "quadlet/emqx.container",
+        "blob": "838248c65091c9ae23a2d25636c11f0fa7bc880b",
+        "after": "[Service]",
+        "line": "ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok",
+        "source_commit": "a0f1eac0f2959f2843a1d26248787f6ca00e76ed",
+        "why": "The decided first image ships EMQX 937ab4b with this upstream cleanup line (Woow_podman_emqx PR #18, a0f1eac) added right after [Service] as a recorded backport (release lock provenance, backports), until the reference machine is updated and the lock is collected again."
+      },
+      "seed": ["woow-emqx", "woow-emqx-entrance"],
+      "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],
+      "images": "public images from the lock, by digest",
+      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "A real unclean shutdown: the leftover containers are made by hand (leftover-joiner), not by killing the user manager at shutdown", "The image build's own patch step (woow-release.py of the build lane): this job adds the same line at the same place with apply-backport.py"],
       "disk": "normal",
       "timeout": 60
     },
@@ -174,7 +198,7 @@
       "seed": [],
       "http": [{"url": "http://127.0.0.1:18501/healthz", "expect": [200]}, {"url": "http://127.0.0.1:18508/healthz", "expect": [200]}],
       "images": "the 8 admin images built in the job by products/deploy/build-release-images.sh from this commit (labels checked by the unsigned release gate)",
-      "not_covered": ["Backend products and their credentials (each admin is installed alone; its own smoke accepts a missing backend)", "k8s cluster credentials (external authorization)", "Image ID equality with the reference machine for the locally built images"],
+      "not_covered": ["Backend products and their credentials (each admin is installed alone; its own smoke accepts a missing backend)", "k8s cluster credentials (external authorization)", "Image ID equality with the reference machine for the locally built images", "The signed release path (manage.sh install with --release-manifest and --source-checkout): installed with --skip-release-signature, whose gate only checks the image labels against the clean checkout"],
       "disk": "large",
       "timeout": 120
     },
@@ -186,7 +210,7 @@
       "seed": [],
       "http": [{"url": "http://127.0.0.1:18504/healthz", "expect": [200]}],
       "images": "the odoo admin image built in the job by products/deploy/build-release-images.sh from this commit",
-      "not_covered": ["The Odoo backend and its credentials (the admin is installed alone)", "Image ID equality with the reference machine for the locally built image"],
+      "not_covered": ["The Odoo backend and its credentials (the admin is installed alone)", "Image ID equality with the reference machine for the locally built image", "The signed release path (manage.sh install with --release-manifest and --source-checkout): installed with --skip-release-signature, whose gate only checks the image labels against the clean checkout"],
       "disk": "normal",
       "timeout": 60
     },
