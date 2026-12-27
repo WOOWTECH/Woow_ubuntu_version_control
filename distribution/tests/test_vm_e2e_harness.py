@@ -31,6 +31,7 @@ def load(name, path):
 evaluate = load('vme2e_evaluate', HARNESS / 'evaluate.py')
 facts = load('vme2e_facts', HARNESS / 'guest/woow-ci-facts.py')
 loader = load('vme2e_loader', HARNESS / 'guest/load-public-images.py')
+needle_counter = load('vme2e_count_needle', HARNESS / 'count-needle.py')
 
 KEY_BLOB = 'AAAAC3NzaC1lZDI1NTE5AAAAIFakeThrowawayKeyBlobForTestsOnly0000000000'
 
@@ -214,6 +215,17 @@ class EvaluateTest(unittest.TestCase):
             _, rows = self.rows(folder)
             self.assertEqual(rows['VM-ACCESS-DEVICE']['result'], 'fail')
 
+    def test_canary_search_that_did_not_finish_fails_d4b(self):
+        for hits, result in ((0, 'pass'), (2, 'fail'), ('error', 'fail'), (True, 'fail')):
+            with tempfile.TemporaryDirectory() as folder:
+                good_results(folder)
+                path = Path(folder) / 'harness.json'
+                data = json.loads(path.read_text())
+                data['independent_canary_hits'] = hits
+                path.write_text(json.dumps(data))
+                _, rows = self.rows(folder)
+                self.assertEqual(rows['D4b']['result'], result, hits)
+
     def test_missing_device_results_are_not_run_and_fail_the_job(self):
         with tempfile.TemporaryDirectory() as folder:
             good_results(folder)
@@ -271,6 +283,39 @@ class EvaluateTest(unittest.TestCase):
             (Path(folder) / 'flash.json').write_text(json.dumps(wrapped(None, 2, 'REFUSED: x')))
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(evaluate.main([folder, '--commit', 'c0ffee']), 1)
+
+
+class CountNeedleTest(unittest.TestCase):
+    NEEDLE = b'WOOW-SEAL-CANARY-0123456789abcdef'
+
+    def test_counts_across_chunk_boundaries_exactly_once(self):
+        data = b'\0' * 1000 + self.NEEDLE + b'\0' * 7 + self.NEEDLE + self.NEEDLE + b'tail'
+        for chunk in (1, 2, 3, 5, len(self.NEEDLE) - 1, len(self.NEEDLE), len(self.NEEDLE) + 1, 64, 4096):
+            self.assertEqual(needle_counter.count(io.BytesIO(data), self.NEEDLE, chunk=chunk), 3, chunk)
+
+    def test_long_zero_run_without_newline_and_no_match(self):
+        class Zeros:
+            """A stream of zero bytes with no newline, read in the counter's chunks only."""
+            def __init__(self, size):
+                self.left, self.largest = size, 0
+
+            def read(self, n):
+                self.largest = max(self.largest, n)
+                n = min(n, self.left)
+                self.left -= n
+                return b'\0' * n
+
+        stream = Zeros(64 * 1024 * 1024 + 17)
+        self.assertEqual(needle_counter.count(stream, self.NEEDLE, chunk=1024 * 1024), 0)
+        self.assertEqual(stream.largest, 1024 * 1024)
+
+    def test_main_reads_the_needle_from_the_environment_only(self):
+        out = io.StringIO()
+        code = needle_counter.main({'NEEDLE': self.NEEDLE.decode()}, io.BytesIO(b'x' + self.NEEDLE), out)
+        self.assertEqual((code, out.getvalue()), (0, '1\n'))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(needle_counter.main({}, io.BytesIO(self.NEEDLE), io.StringIO()), 2)
+            self.assertEqual(needle_counter.main({'NEEDLE': ''}, io.BytesIO(self.NEEDLE), io.StringIO()), 2)
 
 
 class LoaderTest(unittest.TestCase):

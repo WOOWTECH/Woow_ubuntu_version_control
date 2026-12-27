@@ -113,7 +113,13 @@ group 'D4b independent canary search in the decompressed image'
 reversed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["canary"]["needle_reversed"])' "$RESULTS/image-manifest.json")
 canary=$(printf '%s' "$reversed" | rev)
 echo "::add-mask::$canary"
-hits=$(zstd -dc -q "$GOLDEN_IMAGE" | grep -c -a -F -- "$canary" || true)
-record harness.json independent_canary_hits "${hits:-0}"
-echo "lines containing the canary: ${hits:-0}"
+# count-needle.py reads in bounded memory: grep -a holds a whole line, and the image has
+# gigabytes of zero bytes without a newline (that took all the runner's memory once).
+if hits=$(zstd -dc -q "$GOLDEN_IMAGE" | NEEDLE="$canary" python3 -I "$HARNESS_DIR/count-needle.py"); then
+  record harness.json independent_canary_hits "$hits"
+  echo "occurrences of the canary: $hits"
+else
+  record harness.json independent_canary_hits '"error"'
+  echo "::warning::the independent canary search did not finish"
+fi
 endgroup

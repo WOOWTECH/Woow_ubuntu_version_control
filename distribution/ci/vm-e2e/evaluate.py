@@ -304,8 +304,9 @@ def evaluate(folder, commit=None, stage=1):
     c.ok('D4', 'Image verification', None if code is None else code == 0 and bool(ver and ver.get('passed')), 'capture',
          f"exit {code}; problems {(ver or {}).get('problems')}; seal_state {(ver or {}).get('seal_state')}")
     hits = harness.get('independent_canary_hits')
-    c.ok('D4b', 'Independent canary search', None if hits is None else int(hits) == 0, 'capture',
-         f'zstd -dc | grep -c -a -F <canary>: {hits}')
+    counted = isinstance(hits, int) and not isinstance(hits, bool)
+    c.ok('D4b', 'Independent canary search', None if hits is None else counted and hits == 0, 'capture',
+         f'zstd -dc | count-needle.py (bounded memory), occurrences of the canary: {hits}')
     c.ok('D5', 'Internal-only marking', None if not manifest else manifest.get('internal_only') is True, 'capture',
          f"internal_only {manifest.get('internal_only')}; the workflow uploads no disk image")
     snapd = checks_by_name(static).get('snapd-device-identity')
