@@ -254,6 +254,10 @@ The reproduction job of the same run confirmed the EMQX finding again: the passw
 the first restart, the installed smoke test failed on A8, `upgrade.sh` at main failed on A8 and rolled back on both
 attempts, and the broker stayed healthy. The main job's step 2 did not roll back this time.
 
+Masking in this run: after the EMQX install the masking step printed 6 lines and after the Nextcloud install 9, all
+of them mask commands (reproduction job: 5); in both public job logs no line of the EMQX bootstrap secret appears in
+plain text (counted, never printed: 0 in each).
+
 ## Runner and reference machine: differences
 
 - A fresh GitHub VM, not the reference hardware; fresh installs of the start versions instead of a machine that
