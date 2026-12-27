@@ -4,22 +4,26 @@ Traditional Chinese: [update-path-2026-12-27.zh-TW.md](update-path-2026-12-27.zh
 
 The reference machine's next maintenance step was run for real, end to end, on throwaway GitHub-hosted runners.
 Each run started from the versions the reference machine runs (release lock `distribution/releases/2026.12.27-rc1`
-and its provenance) and used the written procedure's own commands, one step at a time.
+and its provenance) and used the written procedure's own commands, one step at a time. On 2026-12-28 the owner block
+moved to the Cockpit add-ons release that was current then, 2026.12.27.2, and the whole path was run again (see
+[Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28)).
 
-**Result: the procedure works, with one product problem in the EMQX step.** Three full runs passed every check, the
-latest after a fix round of the harness (see [Fix round](#fix-round-2026-12-28)). One run found that the EMQX update
-can roll itself back when an MQTT client connects while the old broker stops; a separate job reproduced it on the
-first restart, in two runs (see [EMQX finding](#emqx-finding-a-connecting-clients-password-in-the-log-makes-the-update-roll-back)).
+**Result: the procedure works, with one product problem in the EMQX step.** Four full runs passed every check: three
+with Cockpit 2026.12.27.1, the last of them after a fix round of the harness (see [Fix round](#fix-round-2026-12-28)),
+and the latest with Cockpit 2026.12.27.2 (see [Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28)).
+One run found that the EMQX update can roll itself back when an MQTT client connects while the old broker stops; a
+separate job reproduced it on the first restart, in three runs (see [EMQX finding](#emqx-finding-a-connecting-clients-password-in-the-log-makes-the-update-roll-back)).
 
 | | |
 | --- | --- |
-| Latest full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532>, commit `2de02036bd448b566c81557c4c80fb910ad4b9ba` (the [fix round](#fix-round-2026-12-28)): 211 checks, 201 passed, 0 failed, 10 recorded for information |
-| Earlier full runs | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>, commit `faa83cc`: 209 checks, 199 passed, 0 failed, 10 recorded; <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>, commit `35be033`: 204 checks, 194 passed, 0 failed, 10 recorded |
-| EMQX finding | run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081> (commit `72179e3`) failed in step 2; reproduced by job `repro-emqx-password-log` of runs 52130839828 and 52137807532 |
+| Latest full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489>, commit `f30452a6b621b2da2dafe0c04fd0025a0332d26a` (Cockpit 2026.12.27.2): 213 checks, 203 passed, 0 failed, 10 recorded for information |
+| Earlier full runs (Cockpit 2026.12.27.1) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532>, commit `2de0203` (the [fix round](#fix-round-2026-12-28)): 211 checks, 201 passed, 0 failed, 10 recorded; <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>, commit `faa83cc`: 209 checks, 199 passed, 0 failed, 10 recorded; <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>, commit `35be033`: 204 checks, 194 passed, 0 failed, 10 recorded |
+| EMQX finding | run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081> (commit `72179e3`) failed in step 2; reproduced by job `repro-emqx-password-log` of runs 52130839828, 52137807532 and 52145126489 |
 | Workflow | `.github/workflows/update-path-e2e.yml`, harness `distribution/ci/update-path/` (branch `feat/update-path-e2e-20261227`) |
-| Runner | GitHub-hosted `ubuntu-24.04`: Ubuntu 24.04.5, 4 CPUs, 16 GB, systemd 255, podman 4.9.3; kernel 7.0.0-1020-azure (run 52130839828), 7.0.0-1018-aws (run 52137807532) |
+| Runner | GitHub-hosted `ubuntu-24.04`: Ubuntu 24.04.5, 4 CPUs, 16 GB, systemd 255, podman 4.9.3; kernel 7.0.0-1020-azure (runs 52130839828 and 52145126489), 7.0.0-1018-aws (run 52137807532) |
 | EMQX main at run time | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5` (all runs) |
-| Owner block | `distribution/ci/update-path/owner-sudo-step.sh`, sha256 `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8` (the same bytes as the block in the owner's instructions) |
+| Owner block | `distribution/ci/update-path/owner-sudo-step.sh`, sha256 `d87dcb1764a624d92c11c04e3ac313862d6f77cc383c4a762bf57a3205f9c932` since `f30452a` (Cockpit 2026.12.27.2, the same bytes as the block in the owner's instructions); `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8` in the runs before (Cockpit 2026.12.27.1) |
+| Cockpit release in the owner block | 2026.12.27.2: commit `f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e` (main's merge of Woow_cockpit PR #57), tree `7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a`, since run 52145126489; 2026.12.27.1 (`f6f74cd53efb1f6603b0c501944d1bd17eb8c0df`, tree `74f6515661970aa9872733d83fa00e23c4dc6d97`) in the runs before |
 
 ## Start state (as on the reference machine)
 
@@ -34,9 +38,11 @@ first restart, in two runs (see [EMQX finding](#emqx-finding-a-connecting-client
 
 ## Steps and results
 
-Numbers are from run 52130839828; run 52122615373 in brackets where it differs. The latest run, 52137807532, passed
-the same checks plus two new masking checks, with similar downtimes; its numbers are in the
-[fix round](#fix-round-2026-12-28) section.
+This section describes the runs with Cockpit 2026.12.27.1. Numbers are from run 52130839828; run 52122615373 in
+brackets where it differs. Run 52137807532 passed the same checks plus two new masking checks, with similar
+downtimes; its numbers are in the [fix round](#fix-round-2026-12-28) section. The latest run, 52145126489 with Cockpit
+2026.12.27.2, passed the same checks with that release's commit, tree and VERSION, plus two checks of the one installed
+file that release changed; its numbers are in [Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28).
 
 | # | Step | Result | Measured downtime | Restarted (= prediction) |
 | --- | --- | --- | --- | --- |
@@ -199,6 +205,55 @@ them.
 | 2b | passed (10 checks) | MQTT connect loop 3.5 s, steady MQTT client 3.2 s, EMQX dashboard 4.0 s | `emqx.service`, `emqx-entrance.service` |
 | 3 | passed (31 checks); the app image was cached, nothing built; the Office edit test passed before and after | Nextcloud status.php 0.25 s (one failed request), Collabora discovery 2.0 s | `nextcloud-office`, `nextcloud-gateway` |
 
+## Cockpit release 2026.12.27.2 (2026-12-28)
+
+Lead decision: when the owner approves, the procedure installs the Cockpit add-ons release that is current then,
+after a CI re-run. Woow_cockpit main got release 2026.12.27.2 after the runs above, so the owner block and the
+harness moved to it and the whole path ran again.
+
+- **Which commit.** The newest release at run time (2026-12-27 17:28 UTC) was 2026.12.27.2: main's merge of PR #57,
+  `f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e`, with the tree of the release commit `ebef4e43` (`7ad2f133...`), VERSION
+  `2026.12.27.2`. Main's head `892588394545` (PR #58: the Omnigent settings page writes feature flags the way the
+  package stores them, full-width commas, upper case and repeats included) came after the release, did not change
+  VERSION and is not part of any release, so it is not pinned and was not tested. Woow_cockpit has no tags; releases
+  are the `release/<version>` branches, their merges into main and VERSION.
+- **What changed since 2026.12.27.1 (`f6f74cd5`).** `apps-catalog/omnigent-settings.js` (the Omnigent settings page
+  explains `features-too-many` in Chinese) and VERSION are the only installed files with new content; the parity
+  pins (`app-settings/parity/`, not installed on devices), README, docs and tests changed too. The installer
+  (`scripts/`), the parallel entrance installer (`parallel-ingress/`) and the service helper
+  (`services/service-manager.py`, `BOUND_REPLAY_ENGINES` 2.0.3 to 2.0.8) are byte-identical.
+- **What that means for the owner block.** Only the pin changed: full commit, tree and VERSION. The installer flags
+  are the same. The plan check is the same: the release's own `plan` on a copy of the reference machine's installed
+  files lists the same 6 files (README.md, app-settings.js, omnigent-settings.js, the helper, VERSION,
+  installed.json), no directories, removals or packages, brand woowtech. The Apporo reinstall stays: the release notes
+  skip it only where 2026.12.27.1 is already installed, and the reference machine still runs 2026.12.12.2, whose
+  helper differs (the entrance records the helper it was built against). The settings engine binding is unchanged.
+- **Harness.** New expected hashes for omnigent-settings.js (`f32bb157...`) and VERSION (`273841fd...`); the release
+  version is one variable in `run.sh`; two new checks after step 1: the main Cockpit and the Apporo entrance both
+  serve the new release's `omnigent-settings.js` (the main one from the common layer, the Apporo one from its own
+  release copy).
+
+Run [52145126489](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489) at `f30452a`
+**passed**: 213 checks, 203 passed, 0 failed, 10 recorded for information. EMQX main at run time was still `25a2352d24`. The unit tests of the branch (workflow `Reproducible Ubuntu distribution`,
+223 tests) passed on the same commit.
+
+| # | Result (run 52145126489) | Measured downtime | Restarted (= prediction) |
+| --- | --- | --- | --- |
+| 1 | passed (48 checks, the 2 new ones included); one password prompt, typed once; the block finished after 10.2 s and exited 0; RESULT `cockpit installed 2026.12.27.2; verify=verified; drift=[]`, source `f26173a7...` / `7ad2f133...` / `2026.12.27.2`, `parallel from 2026.12.27.2 (f26173a7...), verify=verified: apporo:reinstalled`, engine 2.0.8 bound, timer `enabled/active`, 9 packages held | Apporo entrance: one refused request (0.25 s probe interval, so under 0.5 s). Main Cockpit, EMQX, Nextcloud, Collabora: none | backup timer (stop, enable --now), `cockpit-apporo-pi-public`, `cockpit-apporo-pi-local`, `apporo-cockpit-pwa` (container replaced). Main Cockpit not restarted |
+| 2 | passed (35 checks); last full smoke summary before `upgrade complete`: `16 passed, 0 failed, 1 warnings`; Cockpit 2026.12.27.2 reads the EMQX settings (engine 2.0.8), the bound replay is accepted, the 2026.12.12.2 helper refuses it | MQTT connect loop 4.75 s, steady MQTT client 4.26 s, EMQX dashboard 5.25 s. Others: none | `emqx.service`, `emqx-entrance.service` |
+| 2b | passed (10 checks) | MQTT connect loop 4.25 s, steady MQTT client 4.4 s, EMQX dashboard 5.5 s. Others: none | `emqx.service`, `emqx-entrance.service` |
+| 3 | passed (31 checks); the app image was cached, nothing built; the Office edit test passed before and after | Nextcloud status.php 2.0 s, Collabora discovery 5.5 s. Others: none | `nextcloud-office`, `nextcloud-gateway` |
+
+The new checks after step 1: `omnigent-settings.js` through the main Cockpit (login as the second account) and
+through the Apporo entrance, both 22858 bytes with sha256 `f32bb157...` (the release's file). The 5 installed files
+match `expected-cockpit-after.sha256`; the installer record says 2026.12.27.2, brand woowtech; the Apporo entrance
+record names `f26173a7`, its recorded backend equals the installed helper, and `verify` from a checkout of the same
+commit says `verified`.
+
+The reproduction job of the same run confirmed the EMQX finding again: the password appeared in 108 journal lines on
+the first restart, the installed smoke test failed on A8, `upgrade.sh` at main failed on A8 and rolled back on both
+attempts, and the broker stayed healthy. The main job's step 2 did not roll back this time.
+
 ## Runner and reference machine: differences
 
 - A fresh GitHub VM, not the reference hardware; fresh installs of the start versions instead of a machine that
@@ -249,6 +304,7 @@ them.
 | [52127384081](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081) | `72179e3` | step 1 (with the password prompt) passed; step 2 rolled back: the EMQX finding |
 | [52130839828](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828) | `faa83cc` | **passed**, all steps, with the password prompt and the Office edit test; the reproduction job confirmed the EMQX finding |
 | [52137807532](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532) | `2de0203` | **passed**, all steps (fix round: secrets masked line by line, step-2 smoke check anchored); the reproduction job confirmed the EMQX finding again |
+| [52145126489](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489) | `f30452a` | **passed**, all steps with Cockpit 2026.12.27.2 (`f26173a7`); the reproduction job confirmed the EMQX finding again |
 
 Each run's artifact (logs and JSON only, kept 7 days) holds every check with its output, the probe logs, the owner
 terminal transcript and the owner block's log; the reproduction job's artifact is `repro-emqx-password-log`.
@@ -259,6 +315,6 @@ terminal transcript and the owner block's log; the reproduction job's artifact i
   as described above).
 - The reference machine's other services, its real public origins, tunnels, Pi upstreams and real MQTT devices.
 - A rollback of any step other than `upgrade.sh`'s own automatic rollback (seen in the EMQX finding).
-- Woow_cockpit release 2026.12.27.2 (PR #57, merged after the decision to pin 2026.12.27.1): the procedure and these
-  runs use 2026.12.27.1 (`f6f74cd5`), as decided. Moving to the newer release would need a new plan check, new
-  expected hashes and a new run; the lead or the owner decides.
+- Woow_cockpit main after release 2026.12.27.2 (`892588394545`, PR #58: the Omnigent settings page writes feature
+  flags the way the package stores them): not a release, not pinned, not tested. If a newer release than 2026.12.27.2 exists when the owner
+  approves, the owner block needs the same refresh (pin, plan check, expected hashes) and a new run first.
