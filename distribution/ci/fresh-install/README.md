@@ -62,16 +62,19 @@ could not run as designed (a pull or container start failed, or a phase has no d
 - `mask-experiment.sh` (with `mask-check.py`) is not an experiment but a self-test of the harness,
   run through the same job (`experiment:mask`); its job fails when a check fails. It creates real
   podman secrets of the multi-line shapes the packages create (the EMQX bootstrap CSV, the
-  code-server config, an odoo.conf) and a connection string under a plain key
-  (`db_uri = postgres://user:password@host/db`) from values generated and masked in the job, an
-  env file (with a database URL under a plain key) and a container whose log prints the secrets
-  and the URL password in another URL and alone, runs `collect.sh` with its console captured, and
-  checks: only single-line mask commands before the "masked N" line, a mask for every line and every
-  generated value (the URL passwords included), no secret line or value in any collected file, and
-  that the guard stops the output of the masking code up to `fea0b2c` (negative control). It then
-  runs `collect.sh` once more with a file scrub that fails and checks that it failed, printed no log
-  and left no log for the upload. The job's own collect step then runs on the same secrets, and
-  `public-logs.sh`, run by hand after the run, checks that public log.
+  code-server config, an odoo.conf), a connection string under a plain key
+  (`db_uri = postgres://user:password@host/db`) and a one-line JSON secret whose URL holds a
+  `token` query parameter, from values generated and masked in the job, an env file (with a
+  database URL under a plain key) and a container whose log prints the secrets, the URL password in
+  another URL and alone, and the token as `token=...`; it runs `collect.sh` with its console
+  captured, and checks: only single-line mask commands before the "masked N" line, a mask for every
+  line and every generated value (the URL passwords and the token included), no secret line or value
+  in any collected file, and that the guard stops the output of the masking code up to `fea0b2c`
+  (negative control). It then runs `collect.sh` once more with a file scrub that fails and checks
+  that it failed for that reason (the guard passed and printed its "masked N" line, then
+  `collect.sh` printed its scrub failure message), printed no log and left no log for the upload.
+  The job's own collect step then runs on the same secrets, and `public-logs.sh`, run by hand after
+  the run, checks that public log.
 
 - `dns-join-experiment.sh` (with `dns-join-analyze.py`): on a Podman network with DNS, a probe
   container resolves a peer container's name every 0.5 s while other containers join the network
@@ -128,7 +131,9 @@ could not run as designed (a pull or container start failed, or a phase has no d
   `key: value` line with a credential-like key, the fields of a CSV column with a
   credential-like header and every password inside a URL under any key or none (the password of
   `scheme://user:password@host` and credential-like query parameters such as `?password=`, as
-  written and percent-decoded: `db_uri = postgres://u:PW@db/x` names no credential key); the
+  written and percent-decoded: `db_uri = postgres://u:PW@db/x` names no credential key; a URL is
+  read up to a quote or an angle bracket, so a URL inside one-line JSON or YAML gives the bare
+  value, and also as far as the URL syntax allows, for a password that holds such a character); the
   joined multi-line value is used only to scrub the log files. Until
   the masks are registered, the guard (`credentials.py guard`) lets nothing but the mask commands
   and the "masked N" line reach the console; any other line is withheld and fails the step, and

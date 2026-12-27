@@ -4,12 +4,12 @@
     mask-check.py <work dir> <exit status of the inner collect.sh> <result json> <config dir>
                   <exit status of the collect.sh run with the failing file scrub>
 
-<work dir>/expected holds the generated values (value-*; value-url and value-urlenv are the
-passwords inside the URLs) and the secret texts (secret-*); <work dir>/console.txt is the captured
-console output of the inner collect.sh run, whose RUNNER_TEMP was <work dir>/inner;
-<work dir>/console-broken.txt that of the run with the failing file scrub (RUNNER_TEMP
-<work dir>/inner-broken); <config dir> is the directory whose */*.env files collect.sh reads
-($HOME/.config on the runner).
+<work dir>/expected holds the generated values (value-*; value-url, value-urlenv and
+value-urlquery are the passwords inside the URLs) and the secret texts (secret-*);
+<work dir>/console.txt is the captured console output of the inner collect.sh run, whose
+RUNNER_TEMP was <work dir>/inner; <work dir>/console-broken.txt that of the run with the failing
+file scrub (RUNNER_TEMP <work dir>/inner-broken); <config dir> is the directory whose */*.env files
+collect.sh reads ($HOME/.config on the runner).
 """
 import importlib.util
 import io
@@ -21,6 +21,32 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('fresh_install_credentials', HERE / 'credentials.py')
 cred = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cred)
+# What collect.sh prints when the file scrub does not exit 0 (and nothing else prints it).
+SCRUB_FAILED = 'collect.sh: the file scrub did not exit 0: logs withheld (not printed, not kept)'
+URL_VALUES = ('url', 'urlenv', 'urlquery')
+
+
+def failing_scrub_checks(console, rc, out_dir, must_mask):
+    """Checks of the collect.sh run whose file scrub fails: it failed for that reason (the guard
+    passed first and printed the "masked N" line, then collect.sh named the failed scrub), printed
+    no log and left none for the upload. A run withheld for another reason (the guard stopped it, a
+    credential source could not be read) fails these checks. Returns the checks, the number of
+    console lines besides the mask commands and the summary, and the files left in out_dir."""
+    other = [line for line in console if not line.startswith(cred.MASK_PREFIX) and not cred.SUMMARY.fullmatch(line)]
+    files = [p for p in out_dir.rglob('*') if p.is_file()]
+    checks = {
+        'failing file scrub: collect.sh failed': rc != 0,
+        'failing file scrub: the guard passed first (a "masked N" line was printed)':
+            any(cred.SUMMARY.fullmatch(line) for line in console),
+        'failing file scrub: collect.sh named the failed file scrub': SCRUB_FAILED in console,
+        'failing file scrub: no log printed': (
+            not any(line.startswith('::group::') for line in console)
+            and not any(v in line for line in other for v in must_mask)),
+        'failing file scrub: no log left for the upload': (
+            not (out_dir / 'logs').exists()
+            and not any(v in p.read_text(errors='replace') for p in files for v in must_mask)),
+    }
+    return checks, len(other), len(files)
 
 
 def main(argv):
@@ -45,8 +71,9 @@ def main(argv):
     masks = {c[len(cred.MASK_PREFIX):].replace('%25', '%') for c in commands}
     missing = sorted(must_mask - masks)
     checks['every secret line and generated value has its own mask'] = not missing
-    url_passwords = {(expected / f'value-{name}').read_text() for name in ('url', 'urlenv')}
-    checks['the passwords inside the URLs (secret, env file) have their own masks'] = url_passwords <= masks
+    url_passwords = {(expected / f'value-{name}').read_text() for name in URL_VALUES}
+    checks['the passwords inside the URLs (secret, env file, one-line JSON secret) have their own masks'] = \
+        url_passwords <= masks
 
     logs = work / 'inner/fresh-out'
     files = [p for p in logs.rglob('*') if p.is_file()]
@@ -68,19 +95,11 @@ def main(argv):
              if not line.startswith(cred.MASK_PREFIX) and line.strip() in must_mask]
     checks['negative control: the guard stops the output of the masking code before this fix'] = old_rc == 1 and not shown
 
-    # The run whose file scrub failed: no log printed, none left in the artifact directory.
+    # The run whose file scrub failed: for that reason, no log printed, none left for the upload.
     broken_console = (work / 'console-broken.txt').read_text(errors='replace').splitlines()
-    broken_other = [line for line in broken_console
-                    if not line.startswith(cred.MASK_PREFIX) and not cred.SUMMARY.fullmatch(line)]
-    broken_out = work / 'inner-broken/fresh-out'
-    broken_files = [p for p in broken_out.rglob('*') if p.is_file()]
-    checks['failing file scrub: collect.sh failed'] = broken_rc != 0
-    checks['failing file scrub: no log printed'] = (
-        not any(line.startswith('::group::') for line in broken_console)
-        and not any(v in line for line in broken_other for v in must_mask))
-    checks['failing file scrub: no log left for the upload'] = (
-        not (broken_out / 'logs').exists()
-        and not any(v in p.read_text(errors='replace') for p in broken_files for v in must_mask))
+    broken_checks, broken_other, broken_files = failing_scrub_checks(
+        broken_console, broken_rc, work / 'inner-broken/fresh-out', must_mask)
+    checks.update(broken_checks)
 
     result = {
         'checks': checks,
@@ -89,8 +108,8 @@ def main(argv):
             'strings that must be masked': len(must_mask), 'mask commands printed': len(commands),
             'missing masks': len(missing), 'collected files': len(files), 'files with a leak': len(leaked),
             'values collected by credentials.py': len(collected),
-            'failing-scrub run: console lines besides the masks': len(broken_other),
-            'failing-scrub run: files left in the artifact directory': len(broken_files),
+            'failing-scrub run: console lines besides the masks': broken_other,
+            'failing-scrub run: files left in the artifact directory': broken_files,
         },
         'result': 'pass' if all(checks.values()) else 'fail',
     }

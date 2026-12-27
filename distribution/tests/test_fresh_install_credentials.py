@@ -23,6 +23,9 @@ HARNESS = DIST / 'ci/fresh-install'
 spec = importlib.util.spec_from_file_location('fresh_install_credentials', HARNESS / 'credentials.py')
 cred = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cred)
+check_spec = importlib.util.spec_from_file_location('fresh_install_mask_check', HARNESS / 'mask-check.py')
+mask_check = importlib.util.module_from_spec(check_spec)
+check_spec.loader.exec_module(mask_check)
 
 PW_MQTT = 'Qm7vT2xLp9RkW4sNa8Zc3YdHf6Jb1Ue0'
 PW_CODE = 'r4N8kq2LwX7pZ5tB9mC3vH6y'
@@ -224,6 +227,29 @@ class UrlPasswords(unittest.TestCase):
         self.assertEqual(cred.url_secrets(f'a=postgres://u:{PW_URL}@h1 b=redis://:Redis-Fake-99@h2/0'),
                          [PW_URL, 'Redis-Fake-99'])
 
+    def test_a_url_in_one_line_json_or_yaml_gives_the_bare_value(self):
+        # the punctuation after a URL in JSON or YAML is not part of the value (made-up token)
+        token = 'FakeTok3n-abcdef'
+        self.assertEqual(cred.url_secrets(f'{{"url":"https://h.example/x?token={token}"}}'), [token])
+        self.assertEqual(cred.url_secrets(f"url: 'https://h.example/x?mode=ro&token={token}'"), [token])
+        self.assertIn(token, cred.url_secrets(f'{{url: https://h.example/x?token={token}, mode: ro}}'))
+        # a later @ in another JSON string does not end the user-information password
+        self.assertIn(PW_URL, cred.url_secrets(f'{{"db":"postgres://u:{PW_URL}@db","tag":"build@nightly"}}'))
+        # a password that holds a quote is still read in full
+        self.assertEqual(cred.url_secrets("postgres://u:it's-a-Fake-1@db/x"), ["it's-a-Fake-1"])
+        secret = f'{{"name":"fresh-api","url":"https://h.example/v1/hook?mode=ro&token={token}"}}'
+        values = values_for(secret)
+        self.assertIn(token, values)
+        self.assertIn(token, self.masks(values))
+        self.assertNotIn(token + '"}', self.masks(values))
+        with tempfile.TemporaryDirectory() as tmp:
+            listing, logs = Path(tmp, 'list'), Path(tmp, 'logs')
+            logs.mkdir()
+            listing.write_text(''.join(json.dumps(v) + '\n' for v in values))
+            Path(logs, 'install.log').write_text(f'calling the hook with token={token}\n{secret}\n')
+            self.assertEqual(cred.scrub(listing, logs), 1)
+            self.assertEqual(Path(logs, 'install.log').read_text(), 'calling the hook with token=***\n***\n')
+
     def test_urls_without_a_password_give_nothing(self):
         for text in ('https://example.com/x', 'ssh://git@localhost:22/x', 'redis://default@cache:6379',
                      'postgres://woow:short@db/x', 'https://example.com/x?page=not-a-secret-at-all',
@@ -349,6 +375,12 @@ class CollectRun(unittest.TestCase):
         self.assertTrue((self.temp / 'fresh-out/result.json').is_file())
         self.assert_no_password_outside_the_masks(run.stdout, run.stderr)
 
+    def failing_scrub_checks(self, run):
+        """mask-check.py's checks of the self-test run whose file scrub fails, on this run."""
+        console = (run.stdout + run.stderr).splitlines()
+        checks, _, _ = mask_check.failing_scrub_checks(console, run.returncode, self.temp / 'fresh-out', self.PASSWORDS)
+        return checks
+
     def test_a_failed_scrub_prints_and_keeps_no_log(self):
         stand_in(self.bin / 'python3', f'for a in "$@"; do [[ $a == scrub ]] && exit 3; done\nexec {sys.executable} "$@"')
         run = self.collect()
@@ -359,6 +391,33 @@ class CollectRun(unittest.TestCase):
         self.assertTrue((self.temp / 'fresh-out/result.json').is_file())  # the result stays
         self.assertTrue((self.temp / 'withheld-logs/logs/container-fresh-app.log').is_file())
         self.assert_no_password_outside_the_masks(run.stdout, run.stderr)
+        checks = self.failing_scrub_checks(run)
+        self.assertEqual(len(checks), 5)
+        self.assertTrue(all(checks.values()), checks)
+        self.assertIn(f"echo '{mask_check.SCRUB_FAILED}' >&2", (HARNESS / 'collect.sh').read_text())
+
+    def test_mask_check_fails_a_run_withheld_because_a_secret_could_not_be_read(self):
+        stand_in(self.bin / 'podman', PODMAN_STAND_IN.replace("""'secret inspect') cat "$FAKE/secret" ;;""",
+                                                              "'secret inspect') exit 1 ;;"))
+        run = self.collect()
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('cannot read podman secret fresh-db-url: logs withheld', run.stderr)
+        self.assertFalse((self.temp / 'fresh-out/logs').exists())
+        checks = self.failing_scrub_checks(run)
+        self.assertTrue(checks['failing file scrub: the guard passed first (a "masked N" line was printed)'])
+        self.assertFalse(checks['failing file scrub: collect.sh named the failed file scrub'])
+
+    def test_mask_check_fails_a_run_the_guard_stopped(self):
+        stand_in(self.bin / 'python3', 'for a in "$@"; do [[ $a == masks ]] && echo "a stray line" >&2; done\n'
+                                       f'exec {sys.executable} "$@"')
+        run = self.collect()
+        self.assertEqual(run.returncode, 1)
+        self.assertIn('1 unexpected console line(s)', run.stdout)
+        self.assertNotIn('a stray line', run.stdout + run.stderr)
+        self.assertFalse((self.temp / 'fresh-out/logs').exists())
+        checks = self.failing_scrub_checks(run)
+        self.assertFalse(checks['failing file scrub: the guard passed first (a "masked N" line was printed)'])
+        self.assertFalse(checks['failing file scrub: collect.sh named the failed file scrub'])
 
     def test_a_step_stopped_during_the_scrub_leaves_no_log_to_upload(self):
         stand_in(self.bin / 'python3', 'for a in "$@"; do [[ $a == scrub ]] && { exec >/dev/null 2>&1; '

@@ -5,6 +5,8 @@
 # not re-run. Run 7 (fix round after the non-author acceptance) ran experiment:mask and the new
 # entry emqx-backport; both passed; 52137742853 ran nothing (documentation and post-run tools).
 # Run 52149627094 (iteration 8, polish of 2026-12-28) ran experiment:mask again after collect.sh
-# and credentials.py changed (fail-closed file scrub; URL passwords masked under any key); it
-# passed. This commit records it and changes documentation only, so nothing runs.
-none
+# and credentials.py changed; it passed; 52150304044 ran nothing (records).
+# Iteration 9 (fix round of the polish, 2026-12-28): experiment:mask again, because credentials.py
+# (a URL inside one-line JSON gives the bare query value) and mask-check.py (the failing-scrub
+# checks require the guard's summary and the scrub failure message) changed. No package runs.
+experiment:mask

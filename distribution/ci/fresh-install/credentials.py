@@ -29,7 +29,8 @@ first, then single lines).
 A password inside a URL gets its own mask under any key or none: a connection string such as
 db_uri = postgres://u:PW@db/x names no credential key, so its password is taken from the URL itself
 (url_secrets): from the secrets, from every string of the admins' config.json and from every value
-of the env files.
+of the env files. A URL inside one-line JSON or YAML gives the bare value: the quote and the
+punctuation after the URL are not part of it.
 """
 import json
 import re
@@ -47,9 +48,17 @@ KEY_VALUE = re.compile(r'''^\s*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*[:=]\s*(.+
 CONTROL = re.compile(r'[\x00-\x08\x0a-\x1f\x7f-\x9f  ]')
 MASK_PREFIX = '::add-mask::'
 # The password of a URL's user information (scheme://user:password@host; up to the last @ before
-# the path), and the query of a URL (credential-like parameters: ?password=..., &token=...).
-URL_USERINFO = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#@:]*:([^\s/?#]+)@')
-URL_QUERY = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*://[^\s?#]*\?([^\s#]+)')
+# the path), and the query of a URL (credential-like parameters: ?password=..., &token=...). Each
+# pattern pair reads a URL twice: up to a quote or an angle bracket, where a URL written in JSON,
+# YAML or prose ends ('{"url":"https://h/x?token=T"}' gives T, not 'T"}'), and as far as the URL
+# syntax allows, for a password that holds such a character itself.
+URL_START = r'[A-Za-z][A-Za-z0-9+.-]*://'
+URL_USERINFO = (re.compile(URL_START + r'''[^\s/?#@:"'<>]*:([^\s/?#"'<>]+)@'''),
+                re.compile(URL_START + r'[^\s/?#@:]*:([^\s/?#]+)@'))
+URL_QUERY = (re.compile(URL_START + r'''[^\s?#"'<>]*\?([^\s#"'<>]+)'''),
+             re.compile(URL_START + r'[^\s?#]*\?([^\s#]+)'))
+# Trimmed from the end of the second reading: what follows a URL in JSON, YAML flow or prose.
+AROUND = '"\',;)]}'
 # The file scrub: IPv4 addresses other than 127.0.0.1, and long mixed-case tokens (journal and
 # container logs only).
 IPV4 = re.compile(r'(?<![0-9.])(?!127\.0\.0\.1(?![0-9]))(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])')
@@ -83,19 +92,32 @@ def csv_fields(lines):
     return fields
 
 
+def query_values(query):
+    """The values of the credential-like parameters of a URL query."""
+    values = []
+    for pair in re.split('[&;]', query):
+        name, _, value = pair.partition('=')
+        if value and CREDENTIAL_KEY.search(name):
+            values.append(value)
+    return values
+
+
 def url_secrets(text):
     """The passwords inside the URLs of text, whatever key holds it: the password of each URL's
     user information and the value of each credential-like query parameter, as written and
-    percent-decoded (both forms can reach a log)."""
-    found = [match[1] for match in URL_USERINFO.finditer(text)]
-    for match in URL_QUERY.finditer(text):
-        for pair in re.split('[&;]', match[1]):
-            name, _, value = pair.partition('=')
-            if value and CREDENTIAL_KEY.search(name):
-                found.append(value)
+    percent-decoded (both forms can reach a log). Each URL is read up to a quote or an angle
+    bracket and, for a password that holds such a character, as far as the URL syntax allows
+    (that reading without the punctuation that follows a URL in the text); both are kept."""
+    (userinfo, userinfo_all), (query, query_all) = URL_USERINFO, URL_QUERY
+    found = [match[1] for match in userinfo.finditer(text)]
+    for match in query.finditer(text):
+        found += query_values(match[1])
+    wide = [match[1] for match in userinfo_all.finditer(text)]
+    for match in query_all.finditer(text):
+        wide += query_values(match[1])
+    found += [value.lstrip('"\'').rstrip(AROUND) for value in wide]
     parts = []
     for raw in found:
-        raw = raw.strip('"\'')  # a quoted URL: the closing quote is not part of the value
         for value in (raw, unquote(raw)):
             if len(value) >= MIN_LENGTH and value not in parts:
                 parts.append(value)
