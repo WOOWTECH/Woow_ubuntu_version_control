@@ -47,7 +47,7 @@ Files:
 | `results.py` | check records, downtime windows, the summary |
 | `mqttlite.py`, `httpprobe.py` | the downtime probes and MQTT test data (stdlib only) |
 | `nctest.py`, `cockpit_checks.py` | Nextcloud WebDAV data; Cockpit helper calls, logins and pages |
-| `scrub.py` | `::add-mask::` for every generated credential; scrubs the results before upload |
+| `scrub.py` | `::add-mask::` for every generated credential, one single-line command each (a multi-line secret is masked line by line); scrubs the results before upload |
 | `emqx-hand-edit.txt` | the reference machine's hand-made EMQX unit lines (resolved upstream by PR #18) |
 | `expected-cockpit-after.sha256` | the 5 installed files of release 2026.12.27.1 (public file hashes) |
 | `requirements-playwright.txt` | hash-pinned test tooling for the Nextcloud package's own Office browser test |
@@ -55,7 +55,15 @@ Files:
 
 CI only: the scripts change the machine they run on (apt, sudo, users, systemd --user, podman). Nothing from a
 real device goes into this run: public repositories at pinned commits, public images by digest, Node.js by its
-published checksum, throwaway credentials generated in the job and masked. The artifact holds logs and JSON only
-(retention 7 days); Nextcloud's short-lived WOPI access tokens are redacted from the collected logs as well.
+published checksum, throwaway credentials generated in the job. Each credential, and each line of a multi-line
+one, is registered with `::add-mask::` as soon as the step that creates it ends (installer output goes to a file
+first and is printed only after that); the job checks that every line the masking step prints is a mask command.
+The artifact holds logs and JSON only (retention 7 days); Nextcloud's short-lived WOPI access tokens are redacted
+from the collected logs as well.
+
+Runs up to commit `faa83cc` did not meet this: `scrub.py` printed the two-line EMQX bootstrap secret as one
+`::add-mask::` command, GitHub registered only its first line (the CSV header), and the second line, the generated
+MQTT user line with its throwaway password, appeared once in plain text in the `emqx-before` part of each job log.
+The acceptance record lists those runs.
 
 Acceptance record of the green run: `distribution/docs/acceptance/update-path-2026-12-27.md` (and `.zh-TW.md`).

@@ -78,6 +78,14 @@ PY
 }
 mask() { python3 "$HERE/scrub.py" mask --secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/nc-ci-user-password" \
   --secret-file "$PRIV/cockpit-login-password"; }
+# Every line scrub.py mask prints must be an ::add-mask:: command: a multi-line value printed as one command would
+# register only its first line and show the next ones in the log. The commands go to awk here (not to the log);
+# only counts are printed.
+mask_lines_only() {
+  python3 "$HERE/scrub.py" mask --secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/nc-ci-user-password" \
+    --secret-file "$PRIV/cockpit-login-password" 2>/dev/null |
+    awk '!/^::add-mask::/ { other++ } END { printf "%d line(s), %d of them not an ::add-mask:: command\n", NR, other + 0; exit (other > 0) ? 1 : 0 }'
+}
 sha_of_commit_file() { git -C "$1" show "$2:$3" | sha256sum | cut -d' ' -f1; } # <checkout> <commit> <path>
 entrance_page_is() { # entrance_page_is <base URL> <path> <sha256>: log in through that entrance, fetch, compare
   python3 "$HERE/cockpit_checks.py" entrance-page "$1" "$ADMIN" "$PRIV/cockpit-login-password" "$2" "$3"
@@ -116,6 +124,20 @@ log_has() { # log_has <file> <fixed string>
   if grep -qF -- "$2" "$1"; then grep -F -- "$2" "$1" | tail -n 1; return 0; fi
   printf 'not in %s: %s\n' "${1##*/}" "$2"
   return 1
+}
+full_smoke_summary_ok() { # <upgrade.sh log>: upgrade.sh prints 'upgrade complete' right after the full smoke test
+  # passed; the last full summary before that line must say 0 failed. The quick smoke test that upgrade.sh runs
+  # after a rollback ends its summary with '(quick)' and does not count.
+  awk '
+    /^[0-9]+ passed, [0-9]+ failed, [0-9]+ warnings$/ { last = $0 }
+    /upgrade complete \(unit snapshot:/ { complete = 1; exit }
+    END {
+      if (last == "") last = "<none>"
+      if (!complete) { print "no upgrade complete line; last full smoke summary: " last; exit 1 }
+      print "last full smoke summary before upgrade complete: " last
+      if (last ~ /^[0-9]+ passed, 0 failed, [0-9]+ warnings$/) exit 0
+      exit 1
+    }' "$1"
 }
 no_fail_lines() { # smoke output: no FAIL line
   local n
@@ -528,6 +550,8 @@ phase_emqx_before() {
   if (cd "$dir" && scripts/install.sh --accept-defaults --set "WOOW_EMQX_BIND=$LAN_IP") \
     >"$RES/emqx-before-install.log" 2>&1; then rc=0; else rc=$?; fi
   mask
+  check emqx-before 'every line the masking step prints is an ::add-mask:: command (multi-line secrets line by line)' \
+    mask_lines_only
   tail -n 40 "$RES/emqx-before-install.log"
   check emqx-before 'install.sh 937ab4b1 with its smoke test succeeded' bash -c \
     "test $rc = 0 && grep -F 'is installed and healthy' '$RES/emqx-before-install.log'"
@@ -610,6 +634,7 @@ phase_nextcloud_before() {
   git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach "$NC_BEFORE"
   check nextcloud-before 'checkout at the reference commit' head_is "$dir" "$NC_BEFORE"
   (cd "$dir" && scripts/install.sh) >"$RES/nextcloud-before-install-1.log" 2>&1
+  mask
   cat "$RES/nextcloud-before-install-1.log"
   check nextcloud-before 'first run created nextcloud.env and stopped for review' bash -c \
     "test -f '$env' && grep -F 'then run' '$RES/nextcloud-before-install-1.log'"
@@ -621,6 +646,8 @@ phase_nextcloud_before() {
   set_env_key "$env" NEXTCLOUD_TRUSTED_DOMAINS "localhost 127.0.0.1 $LAN_IP"
   if (cd "$dir" && scripts/install.sh) >"$RES/nextcloud-before-install-2.log" 2>&1; then rc=0; else rc=$?; fi
   mask
+  check nextcloud-before 'every line the masking step prints is an ::add-mask:: command (multi-line secrets line by line)' \
+    mask_lines_only
   tail -n 60 "$RES/nextcloud-before-install-2.log"
   check nextcloud-before 'install.sh 19a7609 with configure-office and its smoke test succeeded' bash -c \
     "test $rc = 0 && grep -F 'is installed and healthy' '$RES/nextcloud-before-install-2.log'"
@@ -962,7 +989,8 @@ phase_check2() {
   check check2 'upgrade.sh exited 0' same_value 0 "$(cat "$WORK/step2.rc")"
   check check2 'upgrade.sh ends with upgrade complete' log_has "$RES/emqx-upgrade.log" 'upgrade complete (unit snapshot:'
   check check2 'smoke test: no FAIL line' no_fail_lines "$RES/emqx-upgrade.log"
-  check check2 'smoke test summary: 0 failed' bash -c "grep -E '[0-9]+ passed, 0 failed' '$RES/emqx-upgrade.log'"
+  check check2 'full smoke test summary before upgrade complete: 0 failed (the quick one after a rollback does not count)' \
+    full_smoke_summary_ok "$RES/emqx-upgrade.log"
   check check2 'the hand-made line is gone from emqx.container' file_lacks_line "$unit" "$hand"
   check check2 'the packaged cleanup line replaces it' file_has_line "$unit" "$hand woow-emqx-ngrok"
   check check2 'HealthCmd is the curl on 127.0.0.1:18093/status' file_has_line "$unit" \

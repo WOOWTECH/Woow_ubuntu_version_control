@@ -2,11 +2,15 @@
 """Keep the run's generated credentials out of public CI logs and artifacts.
 
   scrub.py mask  [--secret-file F ...]          print ::add-mask:: for every podman secret value of this user and
-                                                 every given file (GitHub then hides them in the job log)
+                                                 every given file (GitHub then hides them in the job log); a value
+                                                 with line breaks is masked line by line
   scrub.py files <dir> [--secret-file F ...]    replace those values with *** in every file below <dir>
 
 All credentials here are throwaway values generated inside this CI job (by the package installers or by the
-harness). They are never printed; the ::add-mask:: workflow command itself is not shown in the log.
+harness). They are never printed; the ::add-mask:: workflow command itself is not shown in the log. The runner
+reads a workflow command up to the end of its line, so every command printed here is one line: a multi-line value
+(such as the EMQX bootstrap CSV, a header line and a user line with the password) is never printed as one command,
+because only its first line would be registered and the next lines would appear in the log in plain text.
 """
 import argparse
 import os
@@ -36,6 +40,7 @@ def podman_secret_values():
 
 
 def fragments(values):
+    """Every value and each of its lines (longest first): the whole value for scrubbing files, the lines for masks."""
     found = set()
     for value in values:
         for piece in [value] + value.splitlines():
@@ -43,6 +48,23 @@ def fragments(values):
             if len(piece) >= MIN_LEN:
                 found.add(piece)
     return sorted(found, key=len, reverse=True)
+
+
+def single_line(piece):
+    """True when no line break of any kind is inside (the runner would read the piece as one line)."""
+    return piece.splitlines() == [piece]
+
+
+def escape_data(value):
+    """Escape workflow command data like the Actions toolkit (core.setSecret); the runner turns %25, %0D and %0A
+    back into %, CR and LF. Values with a line break never get here (mask_commands), so in practice only % changes."""
+    return value.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+
+
+def mask_commands(secrets):
+    """One ::add-mask:: line per single-line fragment. Multi-line values are skipped: fragments() lists each of
+    their lines on its own, and those lines are what the log could show."""
+    return [f'::add-mask::{escape_data(secret)}' for secret in secrets if single_line(secret)]
 
 
 def collect(secret_files):
@@ -87,9 +109,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     secrets = collect(args.secret_file)
     if args.command == 'mask':
-        for secret in secrets:
-            print(f'::add-mask::{secret}')
-        print(f'masked {len(secrets)} credential value(s) in the job log', file=sys.stderr)
+        commands = mask_commands(secrets)
+        for command in commands:
+            print(command)
+        print(f'masked {len(commands)} credential value(s) in the job log; {len(secrets) - len(commands)} multi-line '
+              'value(s) masked line by line instead', file=sys.stderr)
         return 0
     changed = scrub_tree(args.root, secrets)
     print(f'scrubbed {changed} file(s) below {os.path.basename(args.root.rstrip("/"))}/ ({len(secrets)} values)')
