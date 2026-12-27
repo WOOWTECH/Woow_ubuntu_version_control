@@ -4,6 +4,24 @@
   "lock_sha256": "035e9653dfea9443a2823ee3a6ef2270010819fe7cb910f25173cd04099259c3",
   "decided": "2026-12-27",
   "rule": "First image = exactly what the reference machine runs now; newer upstream versions go into the second image.",
+  "decisions": {
+    "decided": "2026-12-27",
+    "note": "design decisions; they change no production machine",
+    "items": [
+      "login password: option A (a random initial password per device, shown on the login screen, changed at the first login)",
+      "delivered devices have no SSH; they are maintained through the Cockpit terminal, RustDesk or Tailscale",
+      "account services start when their .ready marker exists",
+      "the first image is what the reference machine runs (this lock); newer upstream versions go into the second image",
+      "first boot may use the network (LAN address, the production Cockpit brand from GitHub, downloads when a cache is incomplete)",
+      "native CLIs in the image keep Claude Code 2.1.346 and Codex 0.177.4; the build overrides the v0.2.27 installer pins 2.1.296 and 0.162.1",
+      "host-local hand edits are never re-applied by the build: each one becomes a GitHub change or is dropped (status in each host_local_changes entry)",
+      "the company commit identity on golden-image tools commit 0fb5f17 (PR #11) is accepted as is; no history rewrite"
+    ],
+    "open": [
+      "default Cockpit brand: woowtech or apporo (both stay supported; the build takes --brand)",
+      "whether the reference machine gets Cockpit 2026.12.27.1, EMQX a28604d21cd9 and Nextcloud 284266aa33c1 before the build"
+    ]
+  },
   "collected": "2026-12-27 (read-only, from the reference machine and public GitHub)",
   "rechecked": "2026-12-27 after review: all 52 containers still run the locked image IDs and no newer native upgrade was made",
   "generator": {
@@ -48,7 +66,8 @@
         {
           "what": "apps page: app-settings.js and apps.css",
           "commit": "29befbc9117357f179affaa36475e9b4204d6f07",
-          "detail": "Copied in on 2026-12-18 from main after PR #46 (Bot concurrency setting); byte-identical to that commit. Not part of a Cockpit release; the services helper on the reference machine still matches the pinned commit and not this one."
+          "detail": "Copied in on 2026-12-18 from main after PR #46 (Bot concurrency setting); byte-identical to that commit. Not part of a Cockpit release; the services helper on the reference machine still matches the pinned commit and not this one.",
+          "status": "pending: GitHub change or drop"
         }
       ],
       "older_components": [
@@ -64,7 +83,8 @@
             "pi-web-integration/woowtech-piweb-gateway.service": "a4fb047ef2483272f17cb8c7f60755873b7f9f86 (rendered twice: the LAN unit and the VPN unit)",
             "pi-web-integration/woowtech-piweb-gateway-public.service": "563cdff06120ba57b5dd838b1d8b9cd5944eefe9"
           },
-          "detail": "Installed 2026-11-13 together with the program above. Each unit equals its template once the installer fills __GATEWAY_HOST__ and __GATEWAY_PORT__ (LAN and VPN units) or __PUBLIC_ORIGIN__ (public unit); those are Environment lines and their values are not recorded, so no unit is byte-identical to a commit. Both template blobs are unchanged up to the pinned commit, but the pinned commit no longer writes the LAN and VPN units: its pi-web-integration/deploy.py calls them legacy listeners and refuses to apply while they are active, and installs the public gateway (cloudflare mode) or a VPN proxy container (vpn mode) instead."
+          "detail": "Installed 2026-11-13 together with the program above. Each unit equals its template once the installer fills __GATEWAY_HOST__ and __GATEWAY_PORT__ (LAN and VPN units) or __PUBLIC_ORIGIN__ (public unit); those are Environment lines and their values are not recorded, so no unit is byte-identical to a commit. Both template blobs are unchanged up to the pinned commit, but the pinned commit no longer writes the LAN and VPN units: its pi-web-integration/deploy.py calls them legacy listeners and refuses to apply while they are active, and installs the public gateway (cloudflare mode) or a VPN proxy container (vpn mode) instead.",
+          "status": "pending: GitHub change or drop for the LAN and VPN units (host-local: the pinned Cockpit no longer writes them); the public unit stays with the pinned Cockpit templates"
         }
       ],
       "device_generated": [
@@ -107,7 +127,8 @@
       "host_local_changes": [
         {
           "what": "emqx.container: ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance (with a 4-line comment)",
-          "detail": "Added by hand after a reboot left a stale entrance container (exit 125). PR #18 packages the same cleanup (it also removes woow-emqx-ngrok) and was merged on 2026-12-27 as a28604d21cd9633e581b8f13f26dd46ec9816205, but on top of a newer main that also carries package changes the reference machine does not run (settings engine 2.0.5 to 2.0.8, ngrok hardening, N100 startup fixes)."
+          "detail": "Added by hand after a reboot left a stale entrance container (exit 125). PR #18 packages the same cleanup (it also removes woow-emqx-ngrok) and was merged on 2026-12-27 as a28604d21cd9633e581b8f13f26dd46ec9816205, but on top of a newer main that also carries package changes the reference machine does not run (settings engine 2.0.5 to 2.0.8, ngrok hardening, N100 startup fixes).",
+          "status": "resolved upstream by Woow_podman_emqx #18 (a28604d21cd9); it arrives with the planned EMQX swap, never re-applied by hand"
         }
       ]
     },
@@ -155,7 +176,7 @@
         {
           "change": "PR #13 (Office gateway no longer serves the Collabora admin console)",
           "swap_to": "284266aa33c1e56ba569f82ee1e0e83afcee1c22",
-          "status": "approved exception; merged into maint/image-v1 on 2026-12-27; not yet on the reference machine. The only planned swap for this source: when it is deployed on the reference machine or when the build applies it.",
+          "status": "approved exception; merged into maint/image-v1 on 2026-12-27; not yet on the reference machine. Nextcloud stays pinned to 19a76095e00f, what the reference machine runs, until the reference machine is updated; this is then the only planned swap for this source.",
           "files": [
             "config/gateway.conf",
             "quadlet/nextcloud-office.container"
@@ -220,11 +241,13 @@
       "host_local_changes": [
         {
           "what": "code-server.container: one extra Environment line that sets WOOW_CONNECTOR_DATA_DIR, as the first line of [Container] (value not recorded)",
-          "detail": "hand edit, not in any commit"
+          "detail": "hand edit, not in any commit",
+          "status": "pending: GitHub change or drop"
         },
         {
           "what": "code-server.container: Image= the GHCR image by digest instead of the locally built tag",
-          "detail": "same image ID; the release installer pins images by ID anyway"
+          "detail": "same image ID; the release installer pins images by ID anyway",
+          "status": "pending: GitHub change or drop"
         }
       ]
     },
@@ -383,13 +406,19 @@
       "repo": "Woow_podman_nextcloud",
       "change": "PR #13 (merged into maint/image-v1)",
       "swap_to": "284266aa33c1e56ba569f82ee1e0e83afcee1c22",
-      "status": "approved exception, not yet on the reference machine; swap when it is deployed there or when the build applies it. This is the only planned Nextcloud swap: never swap to a merge of PR #7 into main."
+      "status": "approved exception, not yet on the reference machine. Nextcloud stays pinned to 19a76095e00f, what the reference machine runs, until the reference machine is updated; then swap to this commit. This is the only planned Nextcloud swap: never swap to a merge of PR #7 into main."
     },
     {
       "repo": "Woow_podman_emqx",
-      "change": "PR #18 (merged as a28604d21cd9633e581b8f13f26dd46ec9816205 on a newer main)",
-      "swap_to": null,
-      "status": "the reference machine runs only the cleanup line by hand; swapping to a28604d also brings newer package changes, so it waits for an owner decision (second image, or a backport of the single line)"
+      "change": "PR #18 (merged as a28604d21cd9633e581b8f13f26dd46ec9816205; that commit also contains PR #19, settings engine 2.0.8)",
+      "swap_to": "a28604d21cd9633e581b8f13f26dd46ec9816205",
+      "requires": {
+        "repo": "Woow_cockpit",
+        "release": "2026.12.27.1",
+        "commit": "f6f74cd53efb1f6603b0c501944d1bd17eb8c0df",
+        "why": "settings engine 2.0.8 needs Cockpit 2026.12.27.1 installed first"
+      },
+      "status": "planned. EMQX stays pinned to 937ab4b15fb7, what the reference machine runs, until the reference machine is updated: first Cockpit 2026.12.27.1, then EMQX a28604d21cd9. PR #18 also packages the hand-added cleanup line. Whether the reference machine is updated before the build is open (owner)."
     }
   ],
   "merged_during_collection": [
@@ -403,13 +432,12 @@
     "brand: woowtech or apporo (default still open); pass --brand and the brand material lock distribution/brand-materials/2026.12.27-rc1-dual-brand.json",
     "authorized image materials for the 21 private images (materials.json for this release is written when they are exported)",
     "remote access: Tailscale 1.104.5 from the vendor apt repository and RustDesk 1.5.1 from its GitHub release, each checked against the sha256 in remote_access",
-    "a decision on each host-local change (EMQX cleanup line, two code-server edits, Cockpit apps page files): reproduce it in the build or accept the difference",
-    "a decision on the Pi Web gateway: the reference machine runs the 2026-11-13 LAN, VPN and public gateway units; the pinned Cockpit installs only the public gateway (or the VPN proxy) and treats the LAN and VPN units as legacy"
+    "nothing for the host-local edits (EMQX cleanup line, two code-server edits, Cockpit apps page files, Pi Web LAN and VPN gateway units): decided 2026-12-27, the build never re-applies them; each becomes a GitHub change or is dropped (status in host_local_changes and older_components)"
   ],
   "phase_2_blockers": [
     "distribution/installer/woow-release.py is still pinned to 2026.11.15-rc1; switching it (and the brand profiles) to this lock is phase 2",
     "the MCP step installs all nine admins from one checkout and the unsigned path requires each image's revision label to equal that checkout: odoo-mcp-admin needs its own checkout at b17fa3d7e4b4",
-    "the native installer at v0.2.27 would install Claude Code 2.1.296 and Codex 0.162.1; keep the reference versions 2.1.346 and 0.177.4",
+    "the native installer at v0.2.27 would install Claude Code 2.1.296 and Codex 0.162.1; decided 2026-12-27: the image keeps 2.1.346 and 0.177.4, so the build must override those pins (not implemented yet)",
     "build-plan steps remote-tailscale and remote-rustdesk are pending-new-lock: they must install exactly the versions and sha256 in remote_access"
   ]
 }

@@ -96,6 +96,31 @@ class ReleaseLocks(unittest.TestCase):
                 built = sorted(c for build in provenance['mcp_builds'] for c in build['containers'])
                 self.assertEqual(built, sorted(lock['mcp_provenance']))
 
+    def test_each_mcp_container_is_listed_under_the_build_of_its_revision(self):
+        # The sets of revisions and containers can match while a container is listed under the
+        # wrong build, so every container is checked against the commit of the build that lists it.
+        for name, lock in locks().items():
+            path = RELEASES / name / 'provenance.json'
+            if not path.exists():
+                continue
+            provenance = json.loads(path.read_text())
+            listed = [c for build in provenance['mcp_builds'] for c in build['containers']]
+            with self.subTest(release=name):
+                self.assertEqual(len(listed), len(set(listed)))  # one build per container
+                self.assertEqual(set(listed), set(lock['mcp_provenance']))
+            for build in provenance['mcp_builds']:
+                for container in build['containers']:
+                    with self.subTest(release=name, container=container):
+                        self.assertEqual(lock['mcp_provenance'][container]['org.opencontainers.image.revision'],
+                                         build['commit'])
+            source = provenance['sources'].get('Woow_podman__mcp_server', {})
+            builds = {build['commit']: sorted(build['containers']) for build in provenance['mcp_builds']}
+            if 'second_build' in source:
+                with self.subTest(release=name, source='Woow_podman__mcp_server'):
+                    self.assertIn(source['commit'], builds)
+                    self.assertEqual(sorted(source['second_build']['containers']),
+                                     builds[source['second_build']['commit']])
+
     def test_brand_materials_are_bound_to_their_release(self):
         found = locks()
         for path in sorted(MATERIALS.glob('*.json')):
@@ -127,7 +152,25 @@ class ReleaseLocks(unittest.TestCase):
                 with self.subTest(release=name, change=change['change']):
                     if change['swap_to'] is not None:
                         self.assertRegex(change['swap_to'], r'^[a-f0-9]{40}$')
+                    if 'requires' in change:  # a change that must be on the reference machine first
+                        self.assertRegex(change['requires']['commit'], r'^[a-f0-9]{40}$')
                     self.assertTrue(change['status'])
+
+    def test_host_local_changes_are_never_reapplied(self):
+        # Decided 2026-12-27: the build never re-applies a hand edit of the reference machine. Each
+        # one becomes a GitHub change or is dropped, so each records which of the two it is waiting for.
+        statuses = ('pending: GitHub change or drop', 'resolved upstream by ')
+        for name in locks():
+            path = RELEASES / name / 'provenance.json'
+            if not path.exists():
+                continue
+            provenance = json.loads(path.read_text())
+            edits = [e for entry in provenance['sources'].values() for e in entry.get('host_local_changes', [])]
+            edits += [e for entry in provenance['sources'].values() for e in entry.get('older_components', [])
+                      if 'status' in e]
+            for edit in edits:
+                with self.subTest(release=name, edit=edit['what']):
+                    self.assertTrue(edit.get('status', '').startswith(statuses), edit.get('status'))
 
     def test_remote_access_packages_are_pinned(self):
         # Delivered devices are maintained through RustDesk or Tailscale (no SSH), so the

@@ -6,11 +6,12 @@ This is the release lock for the **first golden image**. It records exactly what
 the reference machine ran on 2026-12-27, except one side stack that is left out
 on purpose (see [Not in this release](#not-in-this-release)). Rule (decided
 2026-12-27): the first image uses the reference machine's versions; newer
-upstream versions go into the second image.
+upstream versions go into the second image (all decisions:
+[Decisions](#decisions-decided-2026-12-27)).
 
-- 52 containers, 39 images (21 private, built locally), 18 source repositories,
-  native Pi Agent v0.2.27, and the RustDesk and Tailscale versions for remote
-  access. Same `schema_version` 1 shape as
+- 52 containers; 39 images, 21 private (20 built locally, 1 from a private
+  registry); 18 source repositories; native Pi Agent v0.2.27; and the RustDesk
+  and Tailscale versions for remote access. Same `schema_version` 1 shape as
   [2026.11.15-rc1](../2026.11.15-rc1/lock.json).
 - [lock.json](lock.json): the lock.
 - [provenance.json](provenance.json): how each source was proven, host-local
@@ -22,6 +23,38 @@ upstream versions go into the second image.
 Status: candidate. `distribution/installer/woow-release.py` still installs
 2026.11.15-rc1. Switching the installer to this lock is phase 2 (validation on a
 clean machine).
+
+## Decisions (decided 2026-12-27)
+
+Design decisions; they change no production machine. The golden-image guide
+([golden-image.md](../../docs/golden-image.md), section "Decisions") explains
+the first five.
+
+- Login password: option A. Each device gets a random initial password, shown
+  on the login screen, and must change it at the first login.
+- Delivered devices have no SSH. They are maintained through the Cockpit
+  terminal, RustDesk or Tailscale.
+- Account services start when their `.ready` marker exists.
+- The first image is what the reference machine runs (this lock). Newer
+  upstream versions go into the second image.
+- First boot may use the network: the LAN address, the production Cockpit
+  brand from GitHub, and downloads when a cache is incomplete.
+- The native CLIs in the image keep the reference versions, Claude Code 2.1.346
+  and Codex 0.177.4. The build overrides the v0.2.27 installer pins (Claude
+  Code 2.1.296, Codex 0.162.1).
+- Host-local hand edits are never re-applied by the build. Each one becomes a
+  GitHub change or is dropped (status in
+  [Host-local changes](#host-local-changes)).
+- The company commit identity on golden-image tools commit `0fb5f17` (PR #11)
+  is accepted as is; the history is not rewritten.
+
+Still open (owner):
+
+- The default Cockpit brand: woowtech or apporo. Both stay supported; the
+  build takes `--brand`.
+- Whether the reference machine gets Cockpit 2026.12.27.1, EMQX
+  `a28604d21cd9` and Nextcloud `284266aa33c1` before the build (see
+  [Pending swaps](#pending-swaps)).
 
 ## How each source was proven
 
@@ -60,8 +93,9 @@ installed package runs from a clean checkout at the commit.
 
 - **Woow_cockpit**: two apps-page files (`app-settings.js`, `apps.css`) were
   copied from `29befbc91173` (main after PR #46) on 2026-12-18. The lock keeps
-  the release commit; the build must copy those two files or accept the
-  difference. The Pi Web gateway program on the reference machine is older
+  the release commit, and the build does not copy the two files (a host-local
+  edit, see [Host-local changes](#host-local-changes)). The Pi Web gateway
+  program on the reference machine is older
   (2026-11-15) than the one the pinned commit ships.
 - **Cockpit Pi Web gateway units**: `woowtech-piweb-gateway.service` (LAN),
   `woowtech-piweb-gateway-vpn.service` (VPN) and
@@ -78,31 +112,40 @@ installed package runs from a clean checkout at the commit.
 
 ## Pending swaps
 
+EMQX and Nextcloud stay pinned to what the reference machine runs until the
+reference machine is updated. Planned swaps:
+
+- **EMQX stays on `937ab4b15fb7`** (the reference machine also has a
+  hand-added cleanup line, which the build does not re-apply). Planned swap:
+  `a28604d21cd9`, the PR #18 merge on main. PR #18 packages that cleanup line;
+  the commit also contains PR #19 (settings engine 2.0.8), which needs Cockpit
+  2026.12.27.1 (`f6f74cd53efb`) installed first. Order: Cockpit
+  2026.12.27.1, then EMQX.
 - **Nextcloud stays on `19a76095e00f`**: that commit is on `maint/image-v1`
   (the commit just before the PR #13 merge), so it stays reachable. It is also
   the head of open draft PR #7, which targets main. Main is 13 commits past
   their common base, with changes the reference machine does not run. **Never
-  swap to a merge of PR #7 into main.**
-- **Approved pending change, Nextcloud PR #13**: merged into `maint/image-v1`
-  as `284266aa33c1` on 2026-12-27, not yet on the reference machine. Swap to it
-  when it is deployed there or when the build applies it. This is the only
-  planned Nextcloud swap.
-- **EMQX PR #18**: the reference machine runs `937ab4b15fb7` plus the cleanup
-  line by hand. PR #18 (merged as `a28604d21cd9`) packages that line on a newer
-  main with other package changes. The swap waits for an owner decision.
+  swap to a merge of PR #7 into main.** Planned swap: `284266aa33c1`, the
+  PR #13 merge into `maint/image-v1` (2026-12-27, approved exception). This is
+  the only planned Nextcloud swap.
+- Whether the reference machine gets these updates before the build is still
+  open (owner). After an update, the lock is collected again from the
+  reference machine.
 - Merged while this lock was made: Home Assistant #7, MCP edge #1 and
   watchdog #1. The lock already uses their merge commits.
 
 ## Host-local changes
 
-The build must reproduce these or accept the difference:
+Decided 2026-12-27: the build never re-applies a hand edit made on the
+reference machine. Each one becomes a GitHub change or is dropped.
 
-- EMQX: `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance`.
-- code-server: an extra `WOOW_CONNECTOR_DATA_DIR` environment line; the image
-  is referenced by digest (same image ID).
-- Cockpit: the two apps-page files above.
-- Cockpit Pi Web: the 2026-11-13 LAN and VPN gateway units above (the pinned
-  Cockpit treats them as legacy).
+| Host-local edit | Status |
+| --- | --- |
+| EMQX: the cleanup line `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance` | resolved upstream by Woow_podman_emqx #18 (`a28604d21cd9`); it arrives with the planned EMQX swap |
+| code-server: an extra `WOOW_CONNECTOR_DATA_DIR` environment line (value not recorded) | pending: GitHub change or drop |
+| code-server: the image referenced by digest instead of the local tag (same image ID) | pending: GitHub change or drop |
+| Cockpit: the two apps-page files above (`app-settings.js`, `apps.css` from `29befbc91173`) | pending: GitHub change or drop |
+| Cockpit Pi Web: the 2026-11-13 LAN and VPN gateway units above (the pinned Cockpit treats them as legacy) | pending: GitHub change or drop |
 
 ## Remote access: RustDesk and Tailscale
 
@@ -166,8 +209,8 @@ them or hand them to customers.
 - Authorized materials for the 21 private images. `materials.json` for this
   release is written when they are exported.
 - Tailscale 1.104.5 and RustDesk 1.5.1, each checked against the sha256 above.
-- A decision on each host-local change listed above, including the Pi Web
-  gateway units.
+- Nothing for the host-local edits: the build does not re-apply them (status
+  in [Host-local changes](#host-local-changes)).
 
 First boot may use the network (decided 2026-12-27). Examples: the LAN address,
 the production Cockpit brand from GitHub, and downloads when the cache is
@@ -181,7 +224,8 @@ incomplete.
   requires each image's revision label to equal that checkout, so
   `odoo-mcp-admin` needs its own checkout at `b17fa3d7e4b4`.
 - The native installer at v0.2.27 would install Claude Code 2.1.296 and
-  Codex 0.162.1. Keep the reference versions.
+  Codex 0.162.1. Decided 2026-12-27: the image keeps 2.1.346 and 0.177.4, so
+  the build overrides those pins (not implemented yet).
 - `distribution/image/build-plan.json` steps marked `pending-new-lock`.
   `remote-tailscale` and `remote-rustdesk` must install exactly the versions
   and sha256 above.
@@ -203,5 +247,9 @@ incomplete.
    `/var/lib/dpkg/info/<package>.md5sums`, and run `dpkg --verify <package>`.
 4. Run `python3 -m unittest discover -s distribution/tests`.
    `test_release_locks.py` checks the shape of every lock, the provenance
-   binding, the brand material binding, the remote-access pins, and that the
-   new files carry no host details and no Environment values.
+   binding (each MCP container under the build of its revision), the brand
+   material binding, the remote-access pins, the pending swaps and host-local
+   statuses, and that the new files carry no host details and no Environment
+   values. With the golden-image tools of PR #11, also set
+   `WOOW_HOST_DENYLIST` in your shell (comma-separated names of the reference
+   machine; never commit it) to check the new files for those names too.

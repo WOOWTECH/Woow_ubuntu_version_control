@@ -4,10 +4,11 @@
 
 這是**第一片母片**的版本鎖。它記下參考機在 2026-12-27 實際在跑的版本，
 只有一組旁支容器是刻意不收的（見[這個版本不包含的東西](#這個版本不包含的東西)）。
-規則（2026-12-27 決定）：第一片母片用參考機現在的版本；上游比較新的版本留給第二片。
+規則（2026-12-27 決定）：第一片母片用參考機現在的版本；上游比較新的版本留給第二片
+（全部的決定見[已決定的事項](#已決定的事項2026-12-27-決定)）。
 
-- 52 個容器、39 個映像（21 個是本機自建的私有映像）、18 個原始碼倉庫、
-  原生 Pi Agent v0.2.27，以及遠端維護用的 RustDesk 和 Tailscale 版本。
+- 52 個容器；39 個映像，其中 21 個是私有映像（20 個本機自建、1 個來自私有映像庫）；
+  18 個原始碼倉庫；原生 Pi Agent v0.2.27；以及遠端維護用的 RustDesk 和 Tailscale 版本。
   格式和 [2026.11.15-rc1](../2026.11.15-rc1/lock.json) 一樣（`schema_version` 1）。
 - [lock.json](lock.json)：版本鎖本身。
 - [provenance.json](provenance.json)：每個來源怎麼證明、參考機上的手動修改、待換的版本、原生元件版本、遠端維護套件（給程式讀）。
@@ -16,6 +17,28 @@
 
 狀態：候選版。`distribution/installer/woow-release.py` 目前還是安裝 2026.11.15-rc1。
 把安裝程式換成這份版本鎖，是第二階段（在乾淨機器上驗證）的工作。
+
+## 已決定的事項（2026-12-27 決定）
+
+這些是設計上的決定，不會因此去改任何正式機器。前五項的細節見母片說明
+（[golden-image.zh-TW.md](../../docs/golden-image.zh-TW.md) 的「已決定的事項」）。
+
+- 登入密碼：選甲。每台機器自動產生一組初始密碼，顯示在登入畫面，第一次登入時強制改密碼。
+- 交給客戶的機器不開 SSH，用 Cockpit 終端機、RustDesk 或 Tailscale 維護。
+- 需要帳號的服務，要等它的 `.ready` 標記檔出現才會啟動。
+- 第一片母片就是參考機現在跑的版本（也就是這份版本鎖）；上游比較新的版本留給第二片。
+- 第一次開機可以用網路：取得區網位址、從 GitHub 拿正式的 Cockpit 品牌、快取不完整時下載。
+- 母片裡的原生命令列工具用參考機的版本：Claude Code 2.1.346、Codex 0.177.4。
+  建置時會蓋掉 v0.2.27 安裝程式預設的版本（Claude Code 2.1.296、Codex 0.162.1）。
+- 參考機上的手動修改，建置時一律不照做：每一項不是做成 GitHub 上的正式變更，就是捨棄
+  （狀態見[參考機上的手動修改](#參考機上的手動修改)）。
+- 母片工具 PR #11 的 commit `0fb5f17` 用的是公司的 commit 身分，照原樣接受，不改寫歷史。
+
+還沒決定（等負責人）：
+
+- 預設的 Cockpit 品牌：woowtech 或 apporo。兩種都會繼續支援，建置時用 `--brand` 指定。
+- 建置之前，參考機要不要先裝 Cockpit 2026.12.27.1、EMQX `a28604d21cd9` 和 Nextcloud `284266aa33c1`
+  （見[待換的版本](#待換的版本)）。
 
 ## 每個來源怎麼證明
 
@@ -52,9 +75,9 @@
 ## 同一個來源不只一個 commit
 
 - **Woow_cockpit**：應用頁的兩個檔（`app-settings.js`、`apps.css`）是 2026-12-18 從
-  `29befbc91173`（PR #46 合併後的 main）複製過去的。版本鎖記的是正式版 commit；
-  建置時要嘛把這兩個檔也放進去，要嘛接受這個差異。參考機上的 Pi Web 入口程式比
-  這個 commit 附的舊（2026-11-15 那一版）。
+  `29befbc91173`（PR #46 合併後的 main）複製過去的。版本鎖記的是正式版 commit，
+  建置時也不會把這兩個檔放進去（這是參考機上的手動修改，見[參考機上的手動修改](#參考機上的手動修改)）。
+  參考機上的 Pi Web 入口程式比這個 commit 附的舊（2026-11-15 那一版）。
 - **Cockpit 的 Pi Web 入口服務檔**：`woowtech-piweb-gateway.service`（區網）、
   `woowtech-piweb-gateway-vpn.service`（VPN）和 `woowtech-piweb-gateway-public.service`（公開）
   是 2026-11-13～15 那一版安裝程式（`pi-web-integration/install.sh`，`93c975789041`～`98647b082d37`）
@@ -66,26 +89,31 @@
 
 ## 待換的版本
 
-- **Nextcloud 固定在 `19a76095e00f`，不換**：這個 commit 在 `maint/image-v1` 上
+EMQX 和 Nextcloud 固定在參考機現在跑的版本，參考機更新之前都不換。預定要換的版本：
+
+- **EMQX 固定在 `937ab4b15fb7`**（參考機另外手動加了一行清理指令，建置時不照做）。
+  預定換成 `a28604d21cd9`，也就是 main 上合併 PR #18 的 commit。PR #18 把那一行清理指令正式做進套件；
+  這個 commit 也包含 PR #19（設定引擎 2.0.8），而設定引擎 2.0.8 需要先裝好 Cockpit 2026.12.27.1
+  （`f6f74cd53efb`）。順序：先換 Cockpit 2026.12.27.1，再換 EMQX。
+- **Nextcloud 固定在 `19a76095e00f`**：這個 commit 在 `maint/image-v1` 上
   （PR #13 合併前的那個 commit），會一直留在那條分支上。它也剛好是草稿 PR #7 的最新版，
   但 PR #7 是要合進 main，而 main 已經比兩者的共同起點多了 13 個 commit，裡面有參考機沒在跑的變更。
-  **絕對不要換成 PR #7 合進 main 的 commit。**
-- **已核准、還沒裝上去：Nextcloud PR #13**：2026-12-27 已合併到 `maint/image-v1`，
-  commit 是 `284266aa33c1`，參考機還沒裝。參考機裝上去、或建置時套用它，就換過去。
-  這是 Nextcloud 唯一要換的一次。
-- **EMQX PR #18**：參考機跑的是 `937ab4b15fb7`，再手動加一行清理指令。PR #18
-  （合併成 `a28604d21cd9`）把這一行正式做進套件，但它是接在比較新的 main 上，
-  還帶了其他套件變更。要不要換，等負責人決定。
+  **絕對不要換成 PR #7 合進 main 的 commit。** 預定換成 `284266aa33c1`，也就是 PR #13 合併到
+  `maint/image-v1` 的 commit（2026-12-27，已核准的例外）。這是 Nextcloud 唯一要換的一次。
+- 建置之前參考機要不要先做這些更新，還在等負責人決定。參考機更新之後，這份版本鎖要重新從參考機收集。
 - 做這份版本鎖的時候剛好合併的：Home Assistant #7、MCP 入口 #1、看門狗 #1。版本鎖已經用它們合併後的 commit。
 
 ## 參考機上的手動修改
 
-建置時要照做，或接受差異：
+2026-12-27 決定：參考機上的手動修改，建置時一律不照做；每一項不是做成 GitHub 上的正式變更，就是捨棄。
 
-- EMQX：`ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance`。
-- code-server：多一行 `WOOW_CONNECTOR_DATA_DIR` 環境變數；映像改用雜湊指定（映像 ID 相同）。
-- Cockpit：上面說的應用頁兩個檔。
-- Cockpit Pi Web：上面說的 2026-11-13 區網和 VPN 入口服務（固定的 Cockpit 把它們當成舊入口）。
+| 參考機上的手動修改 | 狀態 |
+| --- | --- |
+| EMQX：清理指令 `ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance` | 上游已解決：Woow_podman_emqx #18（`a28604d21cd9`），跟著預定的 EMQX 換版一起進來 |
+| code-server：多一行 `WOOW_CONNECTOR_DATA_DIR` 環境變數（值不記錄） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
+| code-server：映像改用雜湊指定，不用本機的標籤（映像 ID 相同） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
+| Cockpit：上面說的應用頁兩個檔（`app-settings.js`、`apps.css`，來自 `29befbc91173`） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
+| Cockpit Pi Web：上面說的 2026-11-13 區網和 VPN 入口服務（固定的 Cockpit 把它們當成舊入口） | 待處理：做成 GitHub 變更或捨棄（pending: GitHub change or drop） |
 
 ## 遠端維護：RustDesk 和 Tailscale
 
@@ -138,7 +166,7 @@ woowtechbot 映像是本機自建的私有映像，裡面有 Google Antigravity�
   `--brand <品牌> --brand-lock 2026.12.27-rc1-dual-brand.json`。
 - 21 個私有映像的授權素材。這個版本的 `materials.json` 等匯出素材時再寫。
 - Tailscale 1.104.5 和 RustDesk 1.5.1，各自用上面的 sha256 檢查。
-- 上面每一項手動修改要怎麼處理的決定，包括 Pi Web 入口服務。
+- 參考機上的手動修改不用準備：建置時不照做（狀態見[參考機上的手動修改](#參考機上的手動修改)）。
 
 第一次開機可以用網路（2026-12-27 決定），例如取得區網位址、從 GitHub 拿正式的 Cockpit 品牌、
 快取不完整時下載。
@@ -148,7 +176,8 @@ woowtechbot 映像是本機自建的私有映像，裡面有 Google Antigravity�
 - `woow-release.py` 和品牌設定還固定在 2026.11.15-rc1（`RELEASE`）。
 - MCP 步驟用同一個資料夾裝 9 個管理容器，而且沒簽章時要求每個映像的 revision 標籤等於
   那個資料夾的 commit，所以 `odoo-mcp-admin` 需要自己一個 `b17fa3d7e4b4` 的資料夾。
-- v0.2.27 的原生安裝程式會裝 Claude Code 2.1.296 和 Codex 0.162.1；要保留參考機的版本。
+- v0.2.27 的原生安裝程式會裝 Claude Code 2.1.296 和 Codex 0.162.1。2026-12-27 決定：
+  母片保留 2.1.346 和 0.177.4，所以建置時要蓋掉這兩個預設版本（還沒做）。
 - `distribution/image/build-plan.json` 裡標成 `pending-new-lock` 的步驟；
   `remote-tailscale` 和 `remote-rustdesk` 要裝的正是上面的版本和 sha256。
 
@@ -165,5 +194,7 @@ woowtechbot 映像是本機自建的私有映像，裡面有 Google Antigravity�
    檢查 sha256，拿套件裡的 md5sums 清單（`dpkg-deb --ctrl-tarfile`）和
    `/var/lib/dpkg/info/<套件>.md5sums` 比對，再跑 `dpkg --verify <套件>`。
 4. 執行 `python3 -m unittest discover -s distribution/tests`。
-   `test_release_locks.py` 會檢查每份版本鎖的格式、provenance 和品牌素材的綁定、遠端維護套件的版本，
-   以及新檔案裡沒有主機資料、也沒有 Environment 的值。
+   `test_release_locks.py` 會檢查每份版本鎖的格式、provenance 的綁定（每個 MCP 容器都列在它 revision 的那次建置底下）、
+   品牌素材的綁定、遠端維護套件的版本、待換版本和手動修改的狀態，以及新檔案裡沒有主機資料、也沒有 Environment 的值。
+   有了 PR #11 的母片工具之後，可以再在自己的終端機設定 `WOOW_HOST_DENYLIST`
+   （參考機自己的名稱，用逗號隔開；絕對不要存進專案），一併檢查新檔案裡有沒有這些名稱。
