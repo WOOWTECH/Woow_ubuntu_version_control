@@ -1,0 +1,308 @@
+# Fresh-install acceptance, 2026-12-27 (release 2026.12.27-rc1)
+
+[繁體中文](fresh-install-2026-12-27.zh-TW.md)
+
+Each Podman package of the release lock
+[2026.12.27-rc1](../../releases/2026.12.27-rc1/lock.json), plus the commits merged on
+2026-12-27, was installed on its own **clean GitHub-hosted runner** (Ubuntu 24.04.5 LTS, x86_64)
+through the package's documented install path, at the commit the lock records (or the merge
+commit named below), and then checked. Workflow:
+[`.github/workflows/fresh-install-e2e.yml`](../../../.github/workflows/fresh-install-e2e.yml);
+harness and the per-package entries: [`distribution/ci/fresh-install/`](../../ci/fresh-install/).
+
+## What each job does
+
+1. **Prepare** (`prepare-runner.sh`): rootless Podman `4.9.3+ds1-1ubuntu0.2` (the version the lock
+   records), netavark, aardvark-dns, Quadlet under `systemd --user`, linger on. The job stops
+   unless the user manager runs, Quadlet is present, the network backend is netavark and the runner
+   has no container and no Quadlet unit.
+2. **Images** (`seed-images.py`, required step `seed-images`): every public image the lock records
+   for the package is pulled **by its locked digest**; the image ID must equal the lock's. Images
+   the lock records as local builds of public repositories are built in the job by the package's
+   own install path from the pinned commit. No private image is pulled.
+3. **Install** (required step `install`, plus `install-first-run` where the package's README says
+   the first run only writes the env file): the package's `scripts/install.sh`, which ends with the
+   package's own `tests/smoke.sh` (the MCP admins: `products/deploy/manage.sh <product> install`,
+   which ends with `manage.sh <product> smoke`).
+4. **Minimal real checks** (`checks.py`, the step "Minimal real checks"): every Quadlet unit
+   active; every container running, and healthy when it has a healthcheck; seeded containers run
+   exactly the locked image ID; every published TCP port accepts connections; the health URLs
+   answer the listed status; enabled timers and paths active; no failed user unit.
+5. Credentials are generated inside the job by the packages themselves, masked with
+   `::add-mask::` and scrubbed from the logs before anything is printed or kept.
+
+A job passes only when every required step exits 0 and the checks find no problem (see "How a job
+passes" in the [harness README](../../ci/fresh-install/README.md)).
+
+## Results
+
+- Run 1: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803> (head `29afd835c142`): 18 jobs, 16 passed.
+- Run 2: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663> (head `05625055b3f3`): only the two packages that failed in run 1, omnigent on 3
+  separate fresh runners; the 16 others are not re-run.
+- Run 3: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52116532646> (head `cb20ce950b00`): the DNS join experiment behind the omnigent finding,
+  and hc-watchdog once more as the end-to-end check of that head's harness changes. The job
+  passed; the run's summary job failed because of a harness bug (with a single job,
+  download-artifact unpacks the artifact one level higher than with several, and the summary
+  listed the passed job as missing), fixed in `63fd1973441c`.
+- Run 4: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315> (head `63fd1973441c`): omnigent on 4 more fresh runners with name-lookup
+  probes inside its containers (diagnostic data; the install step still decides).
+- Run 5: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52120121946> (head `817a4cf684ee`): the bridge MAC experiment behind the omnigent finding; no
+  package re-run.
+
+| Package (job) | Repository | Commit | Result | Job | Steps that prove it |
+| --- | --- | --- | --- | --- | --- |
+| n8n | Woow_podman_n8n | `0c8ac412d0aa` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529096) | install-first-run, install (smoke: "all checks passed"; queue mode with webhook processor, 7 containers), checks |
+| emqx-lock | Woow_podman_emqx | `937ab4b15fb7` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529087) | install (`--without-ngrok`, smoke), checks (5 broker ports, dashboard 200) |
+| emqx-main | Woow_podman_emqx | `25a2352d24a7` (main head at 2026-12-27T12:15Z; still the head at 14:17Z) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529162) | install (smoke), settings-engine (`scripts/settings.py get`: engine = the vendored engine version), checks |
+| homeassistant | Woow_podman_homeassistant | `b0de21826827` (lock = PR #7 merge) | **pass** (with a stand-in image) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529147) | install-first-run, install (`--with-matter --without-mcp`, smoke), checks (`/manifest.json` 200) |
+| litellm | Woow_podman_litellm | `a8e6d748b2ae` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529077) | install (image built from the pinned commit, smoke), checks (`/health/liveliness` 200) |
+| hermes | Woow_podman_hermes | `4fb676c93285` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529120) | install (`--no-llm`, image built in the job, smoke), checks (`/health` 200) |
+| nextcloud-lock | Woow_podman_nextcloud | `19a76095e00f` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529166) | install-first-run, install (smoke), checks (`/status.php` 200); informational record: the Office admin paths are not refused at the gateway (302, 401, 403, 400; one 404) |
+| nextcloud-284266 | Woow_podman_nextcloud | `284266aa33c1` (maint/image-v1, PR #13 merge) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529097) | install-first-run, install (smoke), office-admin-console (required: all 7 admin paths answer 404, both editing paths 200), checks |
+| odoo | Woow_podman_odoo | `c578b8ab9d7d` (lock) | **pass** (package default images) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529129) | install (gateway on, smoke), checks (`/web/health` 200, gateway `/nginx-health` 200) |
+| omnigent | Woow_podman_omnigent_package | `fa10bbb585e2` (lock) | **fail: package defect 1** (the first install failed on 3 of 8 fresh runners; the documented re-run passed every time) | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529187) (fail); run 2: [omnigent-1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582494) (pass), [omnigent-2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582474) (fail), [omnigent-3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582557) (fail); run 4 (with lookup probes): [omnigent-1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396287), [omnigent-2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396253), [omnigent-3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396280), [omnigent-4](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396188) (all pass) | install (the first run decides), diagnose and install-rerun (informational: after the re-run, smoke 17 passed, 0 failed) |
+| opendesign | Woow_podman_opendesign | `ba19a59e73a8` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529178) | install (`WOOW_OD_PASEO=off`, image built in the job, smoke), checks (`/api/health` 200) |
+| headscale | Woow_podman_vpn_headscale_package | `f580cf123a0f` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529126) | install (headscale and headplane built in the job, smoke), checks (`/health` 200) |
+| code-server | Woow_podman_code_server_package | `e7dbbea1a184` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529144) | install (`--no-build`, locked image by digest), smoke-full (`tests/smoke.sh` without `--quick`), checks (`/healthz` 200) |
+| cf-tunnel | Woow_cloudflare_tunnel_webgui | `e6226c53db2c` (lock) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529158) | install-first-run, install (image built in the job, smoke), checks (web GUI 200) |
+| mcp-admins | Woow_podman__mcp_server | `a63ba8574a8d` (the build commit the lock records for 8 admins) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529168) | build-images (the 8 admin images from the pinned commit), install-headscale, -emqx, -hermes, -n8n, -litellm, -nextcloud, -opendesign (each `manage.sh install` + smoke), install-k8s (passed outright), checks (8 admins healthy) |
+| mcp-odoo-admin | Woow_podman__mcp_server | `b17fa3d7e4b4` (the build commit the lock records for the Odoo admin) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529252) | build-images, install-odoo (`manage.sh install` + smoke), checks |
+| mcp-edge | Woow_podman_mcp_edge | `988662a51e66` (lock = PR #1 merge) | **pass** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529222) | install (smoke: the edge's routing rules), checks (`/healthz` 200) |
+| hc-watchdog | Woow_podman_hc_watchdog | `f232c9fe6d15` (lock = PR #1 merge) | **pass once a container exists; fail on a host without containers (package defect 2)** | [run 1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529289) (fail: empty runner), [run 2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582466) (pass), [run 3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52116532646/job/161151371694) (pass) | empty-host-dry-run (informational, exit 1: reproduces defect 2), workload-container (one container with a healthcheck), install (smoke: "socket ok; 1 running containers with a healthcheck, 1 healthcheck timers"), heal-test (the watchdog repairs a replaced private socket: daemon-reexec, socket answers again, healthcheck timers kept and created for a new container), checks |
+
+Images in the passed jobs: every container that runs a public locked image ran **exactly the locked
+image ID** (checked per container). Locally built images (litellm, hermes-agent, nextcloud-app,
+open-design*, headscale, headplane, woow-cf-tunnel, the 9 MCP admins) were built in the job from
+the pinned public commit; their image IDs differ from the reference machine's because these builds
+are not byte-reproducible.
+
+Runner facts (every job): Ubuntu 24.04.5 LTS, runner image 20261111.635, kernel 7.0 (`7.0.0-1020-azure`,
+or `7.0.0-1018-aws` on GitHub's other runner fleet), Podman `4.9.3+ds1-1ubuntu0.2`
+(= lock), systemd 255, cgroup v2 with the systemd cgroup manager, netavark, Quadlet present,
+linger on, no container and no Quadlet unit before the package.
+
+## Package defects found
+
+### 1. Woow_podman_omnigent_package `fa10bbb585e2`: the first install can fail at the admin settings
+
+**What happens.** On a clean host, `scripts/install.sh --yes` creates and starts every unit, sees
+`/health` answer 200 and right away runs `scripts/admin-sync.sh` once: a new process inside
+`omnigent-server` that opens a new connection to `omnigent-postgres`. On 3 of 8 fresh runners this
+ended about 22 s later with
+`ERROR: the admin settings were not applied: could not apply the admin settings (OperationalError)`
+and install.sh exited 1 before its smoke checks.
+
+**Evidence.**
+
+- [Run 1, omnigent](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529187): install exit 1 with that message.
+- Run 2, three fresh runners: [omnigent-1](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582494) passed (admin-sync ran 2.4 s
+  after the runner container started: "'admin' already matches the settings");
+  [omnigent-2](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582474) and [omnigent-3](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582557) failed the same way.
+- [Run 4](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315), four more fresh runners with lookup probes inside the containers: all four
+  passed (see "Platform finding" below).
+- Timeline, omnigent-2 (UTC, from the step log, the unit journals and the watcher): 13:17:21.3
+  install.sh restarts every unit; 13:17:34.27 to .33 the `omnigent-runner` container is created
+  and started (the `UserNS=keep-id` image copy takes about 10 s before it); 13:17:34.36 `/health`
+  200, 30 ms after the runner joined the network; 13:17:56.8 OperationalError. omnigent-3: runner
+  started 13:18:25.515, `/health` 200 at 13:18:25.538, OperationalError 13:18:48.1.
+- Watcher (`omnigent-db-watch.py`: once a second, inside `omnigent-server`, resolve
+  `omnigent-postgres` and open a new database connection with a 5 s connect timeout): in both
+  failing jobs the first probe after the runner start did not finish within 30 s. omnigent-2:
+  probes from 13:18:10 on all succeeded. omnigent-3: a probe at 13:19:17, 52 s after the runner
+  start, still got `gaierror: [Errno -3] Temporary failure in name resolution` for the lookup.
+  omnigent-1: every probe from 0.9 s after the runner start succeeded.
+- PostgreSQL logged no connection or authentication error in the failing jobs: the attempts did
+  not reach it. Run 1 had no watcher, so the watcher is not the cause.
+- The documented re-run converges: `install-rerun` (informational) passed in both failing jobs
+  (admin-sync "ok", smoke 17 passed, 0 failed).
+- Platform: Podman `4.9.3+ds1-1ubuntu0.2`, netavark `1.4.0-4`, aardvark-dns `1.4.0-5` (Ubuntu
+  24.04 packages, the versions the reference machine runs); network `omnigent` with DNS enabled;
+  one aardvark-dns process.
+
+**Cause.** Two parts.
+
+- Trigger, in the platform (see "Platform finding" below; the failing runs recorded no MAC data,
+  so this rests on the timing, the failure signature, the MAC change run 4 saw at the runner's
+  join and run 5's deterministic reproduction): `omnigent-runner` joins the `omnigent` network
+  last. With netavark 1.4.0 its interface can become the network bridge's MAC address;
+  `omnigent-server` keeps the old MAC in its ARP entry of the gateway, where aardvark-dns answers,
+  and its name lookups get no answer until that entry is refreshed: 23 to 32 s when the change
+  was made on purpose in run 5 (4 changes of 4, the same `Temporary failure in name resolution`).
+  The server's existing database connections go from container to container, not through the
+  gateway, so `/health` keeps answering 200.
+- In the package: `scripts/install.sh` (lines 222 to 239) waits for `/health` 200 and then runs
+  admin-sync once; `scripts/admin-sync.py` reports any exception as "could not apply the admin
+  settings (type)" and exits 1, with no retry. The runner starts about 30 ms before `/health`
+  first answers 200, so whenever its join changes the bridge MAC, the single attempt falls into
+  the window. The package's CI covers an upgrade from a legacy install and a VM cold boot, not a
+  first install on a clean host; its legacy-install test fixture
+  (`tests/rootless-legacy-fixtures.py`) already retries OperationalError with SQLSTATE none,
+  08001, 08003 or 08006 when it seeds the database.
+
+**Minimal reproduction.**
+
+1. A clean GitHub-hosted `ubuntu-24.04` runner with rootless Podman 4.9.3, netavark,
+   aardvark-dns and linger (`distribution/ci/fresh-install/prepare-runner.sh`).
+2. `git clone https://github.com/WOOWTECH/Woow_podman_omnigent_package` and check out
+   `fa10bbb585e2150f9758fd20a884e579e27df017`.
+3. `scripts/install.sh --yes`: exit 1 with the message above on 3 of 8 runners. Running it again
+   exits 0 (smoke 17 of 17).
+
+The platform part without package code, deterministic:
+`distribution/ci/fresh-install/bridge-mac-experiment.sh` on the same kind of runner (run 5): each
+change of the bridge MAC leaves a running container without name answers for 23 to 32 s.
+
+**Suggested fix (for the package owner; nothing was changed in that repository).** In admin-sync,
+retry transient connection errors (OperationalError with SQLSTATE none, 08001, 08003 or 08006: the
+set the package's test fixture already retries) for up to about 120 s, well beyond the 23 to 32 s
+window; or, before admin-sync, wait until `omnigent-postgres` resolves and accepts a connection from
+inside `omnigent-server`.
+
+**Effect on a new device.** When the runner's join changes the bridge MAC (3 of 8 fresh installs
+here), the first install stops with an error before the smoke checks and the operator has to run
+install.sh again. Upgrades of existing machines were not tested here.
+
+### 2. Woow_podman_hc_watchdog `f232c9fe6d15`: install fails on a host without any container
+
+**What happens.** `scripts/install.sh` ends with `podman-hc-watchdog --dry-run` as its smoke check.
+On a host where `podman ps -a` lists no container, `known_ids()` (`bin/podman-hc-watchdog`, line
+243, called by `reconcile()` on every run) raises "podman ps -a listed no container; not deciding
+what is an orphan", `main()` returns 1, and install.sh stops with
+`install.sh: ERROR: podman-hc-watchdog --dry-run failed` (exit 1).
+
+**Evidence.** [Run 1, hc-watchdog](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52105140803/job/161117529289): install exit 1 with these two lines on
+the empty runner. [Run 2, hc-watchdog](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52113194663/job/161142582466): the same command run first
+(`empty-host-dry-run`, informational) exits 1 with the same message; after one container with a
+healthcheck is started (`workload-container`), `install` and `heal-test` pass.
+
+**Minimal reproduction.** On a clean host with rootless Podman and no container: clone
+`https://github.com/WOOWTECH/Woow_podman_hc_watchdog`, check out
+`f232c9fe6d15df524cf4c3e938f4fe393cb36f33`, run `python3 bin/podman-hc-watchdog --dry-run`: it
+prints the error and exits 1 (`scripts/install.sh` fails the same way).
+
+**Suggested fix (for the package owner).** When there is no healthcheck unit, nothing can be an
+orphan: skip the `podman ps -a` lookup and report "nothing to check" with exit 0; keep the refusal
+for the case where healthcheck units exist but `podman ps -a` lists nothing.
+
+**Effect.** Installing the watchdog before any application container fails. From the source (not
+run separately here): on such a host, the timer (every 2 minutes) and the path unit would also
+exit 1 on every run until a container exists.
+
+## Platform finding: a joining container can cut name lookups for about half a minute
+
+Not a package defect: it comes from netavark `1.4.0-4`, the version Ubuntu 24.04 ships and the
+reference machine runs. It is the trigger of defect 1. Evidence in three steps (runs 3 to 5),
+then what it means beyond omnigent.
+
+### Experiment: name lookups while a container joins (run 3)
+
+Run 3, job [experiment-dns-join](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52116532646/job/161151371681) (`dns-join-experiment.sh`; public images
+by the locked digests, no package code): on a new Podman network with DNS, a probe container (the
+omnigent-server image) resolved a peer container's name every 0.5 s, each lookup in its own
+thread, while other containers joined: a 40 s control phase, then three times a container started
+with `--userns keep-id:uid=1000,gid=1000` (the way `omnigent-runner` starts) and a container
+without keep-id, 45 s apart.
+
+| Phase | Lookups | Failed | Slower than 2 s | Longest |
+| --- | --- | --- | --- | --- |
+| control (nothing joins) | 80 | 0 | 0 | 0 ms |
+| 3 joins with keep-id | 278 | 0 | 0 | 1 ms |
+| 3 joins without keep-id | 271 | 0 | 0 | 0 ms |
+
+**Result: no stall in this run.** A join alone does not always cut lookups: as runs 4 and 5 show,
+it does so only when the joining interface's random MAC becomes the bridge's MAC while the
+probe's cached MAC belongs to another port (this run did not record the bridge MAC). Two more
+observations from runs 1 and 2:
+
+- The failure happened on both GitHub runner fleets: kernel `7.0.0-1020-azure` in run 1,
+  `7.0.0-1018-aws` in both failures of run 2; the passing job of run 2 ran on `azure`. The
+  experiment ran on `azure`.
+- During the failing window, `omnigent-runner`, which had just joined, reached `omnigent-server`
+  by name (its logins got HTTP 401 answers at 10 s intervals, until the operator account
+  existed), while new processes in `omnigent-server` could not resolve `omnigent-postgres`.
+
+### Probes inside the package's containers (run 4)
+
+Run 4, <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315>: omnigent on 4 more fresh runners (all on the `azure` fleet) with
+`omnigent-dns-probe.py`: inside `omnigent-server` and inside `omnigent-runner`, a lookup of
+`omnigent-postgres` every 0.5 s (IPv4 only, and any family) for 180 s from each container's
+start, with the container's ARP entry of its default gateway after each lookup. All 4 first
+installs passed; 720 lookups per container and job, none failed, the longest took 20 ms. In
+[omnigent-4](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52118360315/job/161157396188), the gateway MAC that `omnigent-server` saw changed at the moment
+`omnigent-runner` started (13:54:31.5 UTC; the runner saw the new MAC from its start), and the
+server's entry followed within 0.3 s, so nothing was lost that time. In the three other jobs the
+gateway MAC did not change.
+
+That change is a known netavark behaviour, fixed upstream in netavark 1.9.0 (commit
+`730e1bffb6e0`, "bridge: force static mac on bridge interface"): the kernel gives a Linux bridge
+the lowest MAC address of its ports, so a container that joins can change the bridge's MAC;
+existing ARP entries keep the old MAC and packets sent to it are lost until the entry is
+refreshed (the upstream report saw about 100 s). Ubuntu 24.04 ships netavark `1.4.0-4`, the
+version the reference machine runs. Whether a join changes the MAC depends on the random MAC of
+the joining container's interface, which fits a failure that hits some fresh installs and not
+others.
+
+### The bridge MAC change, made on purpose (run 5)
+
+Run 5, job [experiment-bridge-mac](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52120121946/job/161163070316) (`bridge-mac-experiment.sh`; public
+images by the locked digests, no package code; `azure` runner): the same probe, while the bridge's
+MAC address was changed inside the rootless network namespace (`ip link set dev <bridge> address`),
+twice to a MAC no port has (`a1`, `a2`, each time waiting until the probe's ARP entry showed it)
+and twice away from it (`b1`, `b2`). The bridge had `arp_notify` 0 (no gratuitous ARP when its MAC
+changes); the probe had the kernel's default neighbour settings (base reachable time 30 s, first
+probe after 5 s, 3 unicast probes).
+
+| Change | Lookups stalled from | First answer after the change | Stalled lookups (failed) |
+| --- | --- | --- | --- |
+| none (control, 30 s) | no stall | | 0 (0) |
+| first MAC to `a1` | +0.3 s | +31.9 s | 63 (33) |
+| `a1` to `b1` | +0.2 s | +23.7 s | 47 (17) |
+| `b1` to `a2` | +0.2 s | +28.7 s | 57 (27) |
+| `a2` to `b2` | +0.5 s | +23.0 s | 45 (15) |
+
+**Result: every change of the bridge MAC (4 of 4) left the running container without name answers
+for 23 to 32 s.** Lookups in that window failed after 20 s with `gaierror: [Errno -3] Temporary
+failure in name resolution`, the error of the omnigent failures, or were answered only after 5 to
+15 s. The probe's ARP entry of the gateway switched to the new MAC when the answers came back.
+
+### What it means beyond omnigent (for the owner; nothing was decided or changed)
+
+- Every Podman network with DNS on this netavark version is exposed: when a container starts on a
+  network (first install, update, or a restart by `Restart=always`), its interface's random MAC
+  can become the bridge's MAC, and the other containers on that network lose name answers for
+  about half a minute. By the same mechanism, other traffic to the gateway (outbound connections)
+  should be lost too; that was not tested here.
+- A single attempt right after a container start, like omnigent's admin-sync, fails when it falls
+  into the window; a step that retries for longer than the window does not. The 16 packages that
+  passed were not examined for whether the window hit them.
+- Possible directions, none tested here: a netavark with the upstream fix (1.9.0 or newer; the
+  Ubuntu 24.04 archive has 1.4.0), a fixed MAC on each bridge (what the fix does), or retries in
+  the packages for steps that run right after their containers start.
+
+## What was not covered, and why
+
+- **Woow_podman_woowtechbot**: internal only (the image contains the Google Antigravity runtime);
+  never built or pulled in public CI.
+- **Woow_native_os_pi_agent**: a native installer, not a Podman package; its pins include the
+  Antigravity CLI.
+- **Woow_cockpit** (and its containers `woow-cockpit-pwa`, `apporo-cockpit-pwa`): a system
+  package (apt Cockpit and add-ons through sudo), covered by the image build lane. The EMQX job
+  checks settings engine 2.0.8 only through `scripts/settings.py get`; the Cockpit page replay
+  needs Cockpit 2026.12.27.1.
+- **Private images**: Home Assistant's locked image is built from a private source; the job runs
+  the public upstream base image it starts FROM (Home Assistant Core 2026.9.1) as a stand-in, so
+  the WOOWTECH preinstall layer and `homeassistant-mcp` are not covered. Odoo's locked images come
+  from a private PaaS base and registry; the job runs the package's own default public images
+  (official Odoo 18.0-20260817, pgvector PostgreSQL 16).
+- **External authorizations** (accounts, tokens, hardware): real Cloudflare tunnels
+  (`apporo-cockpit-tunnel`, the cf-tunnel token), ngrok (`headscale-ngrok`, EMQX's tunnel), VPN
+  peers, Tailscale, model provider sign-ins and LLM keys, SMTP and public URLs, k8s cluster
+  credentials, Zigbee and Bluetooth devices.
+- **Upgrades and existing data**: every job is a first install on a clean runner; upgrades from
+  earlier package versions and the reference machine's live data were not exercised.
+- **Other hardware**: the runners are x86_64 virtual machines; ARM devices and real peripherals
+  were not covered.
+- **Byte-identical images** for the locally built ones (see above), and the reference machine's
+  host-local edits (never re-applied: they are dropped or already fixed upstream).
+- Per package, `not_covered` in [packages.json](../../ci/fresh-install/packages.json) lists the
+  details.
