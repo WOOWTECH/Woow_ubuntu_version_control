@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Enroll this release's Quadlet applications in Cockpit's trusted backup catalog."""
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 
 HELPER = '/usr/local/libexec/woowtech-cockpit-backup'
-STATE = Path.home() / '.local/state/woow-release/2026.11.15-rc1'
+_release_spec = importlib.util.spec_from_file_location('woow_release', Path(__file__).with_name('woow-release.py'))
+_release = importlib.util.module_from_spec(_release_spec)
+_release_spec.loader.exec_module(_release)  # the one release this installer installs
+STATE = _release.STATE
 
 def call(command, data=None):
     result = subprocess.run(['sudo', HELPER, command], input=json.dumps(data or {}).encode() if data is not None else None, capture_output=True)

@@ -19,9 +19,20 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE = '2026.11.15-rc1'
+RELEASE = '2026.12.27-rc1'
+# Every committed release lock; plan --release renders another one, nothing else installs it.
+RELEASES = sorted(path.parent.name for path in (ROOT / 'releases').glob('*/lock.json'))
 LOCK = json.loads((ROOT / 'releases' / RELEASE / 'lock.json').read_text())
-MATERIALS = json.loads((ROOT / 'releases' / RELEASE / 'materials.json').read_text())['images']
+# The trusted checksum index of the authorized private image archives. It is
+# written when those archives are exported; until then import_images refuses
+# to load private images (it never trusts an index found next to the archives).
+_materials_index = ROOT / 'releases' / RELEASE / 'materials.json'
+MATERIALS = json.loads(_materials_index.read_text())['images'] if _materials_index.is_file() else None
+_provenance_file = ROOT / 'releases' / RELEASE / 'provenance.json'
+PROVENANCE = json.loads(_provenance_file.read_text()) if _provenance_file.is_file() else {}
+# Claude Code and Codex at the release's versions, installed over the native
+# installer's own pins (see install_native_clis). Empty: keep the installer's pins.
+NATIVE_CLIS = PROVENANCE.get('native', {}).get('cli_pins', {}).get('packages', {})
 STATE = Path.home() / '.local/state/woow-release' / RELEASE
 SOURCES = STATE / 'sources'
 QDIR = Path.home() / '.config/containers/systemd'
@@ -42,6 +53,9 @@ APPS = {
     'woow-code-server': ('Woow_podman_code_server_package', ['--no-build', '--without-tailscale', '--yes']),
     'woow-cf-tunnel': ('Woow_cloudflare_tunnel_webgui', ['--image', LOCK['images'][LOCK['containers']['woow-cf-tunnel']['image_id']]['tags'][0]]),
 }
+MCP_REPO = 'Woow_podman__mcp_server'
+MCP_PRODUCTS = [('headscale', 18509), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504),
+                ('litellm', 18505), ('nextcloud', 18506), ('opendesign', 18507), ('k8s', 18508)]
 
 def run(args, **kw):
     kw.setdefault('umask', 0o022)  # Upstream templates must remain readable in unprivileged containers.
@@ -118,15 +132,46 @@ def platform_install():
     run(['sudo', 'bash', ROOT / 'installer/ensure-swap.sh'])
     (STATE / 'packages.txt').write_text(output(['dpkg-query', '-W', '-f=${Package}\t${Version}\n']) + '\n')
 
+def mcp_checkouts(lock=None):
+    """Each MCP product's checkout: the commit its locked admin image was built from.
+
+    The unsigned install gate requires the checkout HEAD to equal the image's
+    org.opencontainers.image.revision label. Products built from the locked
+    source commit share SOURCES/Woow_podman__mcp_server; a product built from
+    another commit gets its own checkout, SOURCES/Woow_podman__mcp_server-<commit12>.
+    A product without a recorded label uses the shared checkout (its gate still
+    compares the label). A lock without the MCP repository has no MCP products.
+    """
+    lock = LOCK if lock is None else lock
+    shared = lock['sources'].get(MCP_REPO)
+    if shared is None:
+        return {}
+    checkouts = {}
+    for product, _port in MCP_PRODUCTS:
+        labels = lock.get('mcp_provenance', {}).get(product + '-mcp-admin', {})
+        commit = labels.get('org.opencontainers.image.revision', shared)
+        if not re.fullmatch('[0-9a-f]{40}', commit):
+            raise SystemExit(f'{product}-mcp-admin: the image revision is not a full commit ID.')
+        checkouts[product] = (commit, SOURCES / (MCP_REPO if commit == shared else f'{MCP_REPO}-{commit[:12]}'))
+    return checkouts
+
+def source_trees(lock=None):
+    """(repository, commit, checkout) for every locked source and every extra MCP build checkout."""
+    lock = LOCK if lock is None else lock
+    trees = [(repo, commit, SOURCES / repo) for repo, commit in lock['sources'].items()]
+    for commit, dest in sorted(set(mcp_checkouts(lock).values())):
+        if dest.name != MCP_REPO:
+            trees.append((MCP_REPO, commit, dest))
+    return trees
+
 def fetch_sources(materials):
     SOURCES.mkdir(parents=True, exist_ok=True)
-    for repo, commit in LOCK['sources'].items():
-        dest = SOURCES / repo
+    for repo, commit, dest in source_trees():
         if dest.exists():
             if output(['git', '-C', dest, 'rev-parse', 'HEAD']) != commit:
-                raise SystemExit(f'Source mismatch: {repo}')
+                raise SystemExit(f'Source mismatch: {dest.name}')
             continue
-        cached = materials.parent / 'sources' / repo
+        cached = materials.parent / 'sources' / dest.name
         if (cached / '.git').exists() and output(['git', '-C', cached, 'rev-parse', 'HEAD']) == commit:
             run(['git', 'clone', '--no-hardlinks', cached, dest])
             run(['git', '-C', dest, 'remote', 'set-url', 'origin', f'https://github.com/WOOWTECH/{repo}.git'])
@@ -136,14 +181,13 @@ def fetch_sources(materials):
             run(['git', '-C', dest, 'fetch', '--depth=1', 'origin', commit])
             run(['git', '-C', dest, 'checkout', '--detach', 'FETCH_HEAD'])
         if output(['git', '-C', dest, 'rev-parse', 'HEAD']) != commit:
-            raise SystemExit(f'Commit verification failed: {repo}')
+            raise SystemExit(f'Commit verification failed: {dest.name}')
 
 def source_modes():
     # Git checkout under a restrictive caller umask can turn public 0644
     # configuration templates into 0600. Restore only Git-tracked file modes;
     # generated device credentials outside these source trees remain private.
-    for repo in LOCK['sources']:
-        dest = SOURCES / repo
+    for _repo, _commit, dest in source_trees():
         for entry in output(['git', '-C', dest, 'ls-files', '-s']).splitlines():
             metadata, name = entry.split('\t', 1)
             mode = metadata.split()[0]
@@ -155,9 +199,6 @@ def image_exists(ref):
     return subprocess.run(['podman', 'image', 'exists', ref]).returncode == 0
 
 def import_images(materials, selected=None):
-    manifest = json.loads((materials / 'materials.json').read_text())
-    if manifest['release'] != RELEASE:
-        raise SystemExit('Wrong materials release.')
     wanted = set(LOCK['images'])
     if selected:
         wanted = set()
@@ -166,6 +207,18 @@ def import_images(materials, selected=None):
                 match = re.search(r'^ContainerName=(.+)$', path.read_text(), re.M)
                 if match and match[1] in LOCK['containers']:
                     wanted.add(LOCK['containers'][match[1]]['image_id'])
+    if MATERIALS is None:
+        # No checksum index in Git for this release: a private image can only
+        # come from an archive nobody can verify, so nothing is loaded at all.
+        missing = sorted(ident for ident in wanted if LOCK['images'][ident]['private_material'] and not image_exists(ident))
+        if missing:
+            raise SystemExit(f'Release {RELEASE} has no materials.json yet: {len(missing)} private images need authorized '
+                             'archives whose checksums are not committed. Nothing was imported.')
+        manifest = {'release': RELEASE, 'images': {}}
+    else:
+        manifest = json.loads((materials / 'materials.json').read_text())
+    if manifest['release'] != RELEASE:
+        raise SystemExit('Wrong materials release.')
     for ident, rec in LOCK['images'].items():
         if ident not in wanted:
             continue
@@ -394,8 +447,9 @@ def native():
     env['PI_AGENT_PIWEB_ARTIFACT'] = str(cached)
     with (STATE / 'native-pi.log').open('a') as log:
         result = subprocess.run(['bash', str(repo / 'install.sh')], env=env, stdout=log, stderr=subprocess.STDOUT, umask=0o022)
-    if result.returncode:
-        raise SystemExit('Native Pi installer failed; see private native-pi.log')
+        if result.returncode:
+            raise SystemExit('Native Pi installer failed; see private native-pi.log')
+        install_native_clis(log)
     run(['python3', ROOT / 'installer/patch-native-startup.py'])
     import secrets
     pwfile = STATE / 'piweb-password'
@@ -412,12 +466,57 @@ def native():
     run(['systemctl', '--user', 'daemon-reload'])
     run(['systemctl', '--user', 'restart', 'pi-web.service'])
 
+def install_native_clis(log, pins=None, native_root=None):
+    """Replace the native installer's Claude Code and Codex with the release's versions.
+
+    The pinned installer (lib/pins.sh) sets its own CLI versions and has no
+    supported override, so this runs right after install.sh, on every native
+    run (first boot reruns install.sh too). Each CLI comes from the committed
+    npm lockfile it was installed from on the reference machine: the committed
+    files must match the SHA-256 in provenance.json, and npm ci checks every
+    package tarball against the lockfile's sha512 integrity before installing.
+    """
+    pins = NATIVE_CLIS if pins is None else pins
+    native_root = Path.home() / '.local/share/pi-agent' if native_root is None else native_root
+    node = native_root / 'node/bin'
+    env = os.environ.copy()
+    env['PATH'] = str(node) + os.pathsep + env.get('PATH', '')
+    release_dir = ROOT / 'releases' / RELEASE
+    for name, pin in sorted(pins.items()):
+        files = {}
+        for key in ('package_json', 'package_lock'):
+            path = release_dir / pin[key]['path']
+            if path.is_symlink() or not path.is_file() or digest(path) != pin[key]['sha256']:
+                raise SystemExit(f'{name}: committed npm file differs from provenance.json; no CLI changed.')
+            files[key] = path
+        locked = json.loads(files['package_lock'].read_text())['packages'].get('node_modules/' + pin['package'], {})
+        if locked.get('version') != pin['version'] or locked.get('integrity') != pin['integrity']:
+            raise SystemExit(f'{name}: the npm lockfile does not pin {pin["package"]}@{pin["version"]}; no CLI changed.')
+        prefix = native_root / pin['prefix']
+        prefix.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(files['package_json'], prefix / 'package.json')
+        shutil.copyfile(files['package_lock'], prefix / 'package-lock.json')
+        # npm ci installs exactly the lockfile (removing what install.sh put there).
+        run([node / 'node', node / 'npm', 'ci', '--prefix', prefix, '--no-audit', '--no-fund'], env=env, stdout=log, stderr=subprocess.STDOUT)
+        # Same as the installer's clis stage: drop musl builds on glibc Linux.
+        for musl in prefix.glob('node_modules/*/*-linux-*-musl'):
+            shutil.rmtree(musl)
+        installed = json.loads((prefix / 'node_modules' / pin['package'] / 'package.json').read_text()).get('version')
+        query = subprocess.run([prefix / 'node_modules/.bin' / pin['bin'], '--version'], capture_output=True, text=True, timeout=120)
+        found = re.search(r'\d+\.\d+\.\d+', query.stdout)
+        if installed != pin['version'] or query.returncode or not found or found[0] != pin['version']:
+            raise SystemExit(f'{name} is not {pin["version"]} after npm ci; see private native-pi.log')
+        print(f'{name} {pin["version"]} installed from the committed npm lockfile', file=log, flush=True)
+
 def mcp():
-    repo = SOURCES / 'Woow_podman__mcp_server'
-    # Pin to the actual deployed build's merged source, not today's arbitrary main.
-    if subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', LOCK['sources'][repo.name], 'origin/main']).returncode:
-        run(['git', '-C', repo, 'fetch', '--unshallow', 'origin', 'main'])
-    for product, port in [('headscale', 18509), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504), ('litellm', 18505), ('nextcloud', 18506), ('opendesign', 18507), ('k8s', 18508)]:
+    checkouts = mcp_checkouts()
+    # Each checkout stays at the commit its image was built from (not today's
+    # arbitrary main); the gate needs that commit's ancestry to origin/main.
+    for commit, repo in sorted(set(checkouts.values())):
+        if subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', commit, 'origin/main']).returncode:
+            run(['git', '-C', repo, 'fetch', '--unshallow', 'origin', 'main'])
+    for product, port in MCP_PRODUCTS:
+        repo = checkouts[product][1]
         extra = []
         if product == 'headscale' and not (Path.home() / '.config/headscale-mcp-admin/headscale-mcp-admin.env').exists():
             extra = ['--origin', 'http://127.0.0.1:' + str(port)]
@@ -569,15 +668,18 @@ def verify_brand(selection=None):
 def verify(selection=None, allow_development=False):
     result = {'release': RELEASE, 'containers': {}, 'external_authorizations_pending': LOCK['external_authorizations']}
     result['sources'] = {}
-    for repo, expected in LOCK['sources'].items():
-        actual = subprocess.run(['git', '-C', SOURCES / repo, 'rev-parse', 'HEAD'], capture_output=True, text=True)
-        overlays = subprocess.run(['git', '-C', SOURCES / repo, 'diff', '--name-only'], capture_output=True, text=True)
-        result['sources'][repo] = {'commit_matches': actual.returncode == 0 and actual.stdout.strip() == expected, 'local_overlays': overlays.stdout.splitlines()}
+    for _repo, expected, checkout in source_trees():
+        actual = subprocess.run(['git', '-C', checkout, 'rev-parse', 'HEAD'], capture_output=True, text=True)
+        overlays = subprocess.run(['git', '-C', checkout, 'diff', '--name-only'], capture_output=True, text=True)
+        result['sources'][checkout.name] = {'commit_matches': actual.returncode == 0 and actual.stdout.strip() == expected, 'local_overlays': overlays.stdout.splitlines()}
     result['native_versions'] = {}
     native_root = Path.home() / '.local/share/pi-agent'
     pins = (SOURCES / 'Woow_native_os_pi_agent/lib/pins.sh').read_text()
     for name, pin, executable in [('node', 'NODE', native_root / 'node/bin/node'), ('claude', 'CLAUDE', native_root / 'bin/claude'), ('codex', 'CODEX', native_root / 'bin/codex'), ('pi', None, native_root / 'bin/pi')]:
-        expected = re.search('^PIN_' + pin + r'_VERSION=([0-9.]+)', pins, re.M)[1] if pin else LOCK['native_pi_version']
+        if name in NATIVE_CLIS:
+            expected = NATIVE_CLIS[name]['version']  # the release overrides the installer's pin
+        else:
+            expected = re.search('^PIN_' + pin + r'_VERSION=([0-9.]+)', pins, re.M)[1] if pin else LOCK['native_pi_version']
         try:
             query = subprocess.run([executable, '--version'], capture_output=True, text=True, timeout=30)
             match = re.search(r'\d+\.\d+\.\d+', query.stdout)
@@ -604,7 +706,7 @@ def verify(selection=None, allow_development=False):
     for unit, user in [('pi-web.service', True), ('woow-native-connection.service', True), ('hermes-provision.service', True), ('cockpit.socket', False), ('woowtech-piweb-gateway.service', False)]:
         query = subprocess.run(['systemctl', *(['--user'] if user else []), 'is-active', unit], capture_output=True, text=True)
         result['native_units'][unit] = query.returncode == 0 and query.stdout.strip() == 'active'
-    # A single read avoids 47 Podman startup/lock cycles under cold-boot load.
+    # A single read avoids one Podman startup/lock cycle per container under cold-boot load.
     # Podman may still return records for existing names when another is absent.
     proc = subprocess.run(['podman', 'inspect', *LOCK['containers']], capture_output=True, text=True)
     try:
@@ -646,16 +748,22 @@ def main():
     p.add_argument('--brand-lock', type=Path, help='Committed material lock inside distribution/brand-materials')
     p.add_argument('--development', action='store_true', help='Allow a local Cockpit commit for plan/brand only; never release eligible')
     p.add_argument('--cockpit-source', type=Path, help='Explicit clean local Git checkout; requires --development')
+    p.add_argument('--release', choices=RELEASES, default=RELEASE, help='plan only: render another committed release lock; every other action installs ' + RELEASE)
     args = p.parse_args()
     if (args.development or args.cockpit_source is not None) and args.action not in ('plan', 'brand'):
         p.error('Local development sources are allowed only for plan and brand')
+    if args.release != RELEASE and args.action != 'plan':
+        p.error('--release is for plan only; this installer installs release ' + RELEASE)
+    lock_path = ROOT / 'releases' / args.release / 'lock.json'
     try:
-        selection = brands.select(args.brand, RELEASE, ROOT / 'releases' / RELEASE / 'lock.json', STATE,
+        selection = brands.select(args.brand, args.release, lock_path,
+                                  STATE if args.release == RELEASE else STATE.parent / args.release,
                                   args.brand_lock, args.cockpit_source, args.development)
     except (ValueError, OSError, KeyError, TypeError) as error:
         p.error(str(error))
     if args.action == 'plan':
-        print(json.dumps({'release': RELEASE, 'applications': list(APPS), 'containers': len(LOCK['containers']), 'new_device': True, 'requires_authorized_materials': True, 'pending_authorizations': LOCK['external_authorizations'], 'branding': selection}, indent=2))
+        lock = LOCK if args.release == RELEASE else json.loads(lock_path.read_text())
+        print(json.dumps({'release': args.release, 'applications': list(APPS), 'containers': len(lock['containers']), 'new_device': True, 'requires_authorized_materials': True, 'pending_authorizations': lock['external_authorizations'], 'branding': selection}, indent=2))
         return
     if args.action in ('apply', 'cockpit', 'brand') and not selection['ready']:
         p.error(selection['reason'])
