@@ -372,16 +372,28 @@ class FirstBoot:
                 if lib.exists(path):
                     path.unlink()
 
+    def unit_load_state(self, unit):
+        """systemd's LoadState of a system unit ('loaded', 'not-found', ...); None when systemctl cannot say."""
+        shown = self.runner.run(['systemctl', 'show', '--property', 'LoadState', '--value', unit], check=False,
+                                capture=True)
+        return (shown.stdout or '').strip() or None if shown.returncode == 0 else None
+
     def open_system_gates(self):
+        """Removes the first-boot gate of the system units seal.py gated and starts them. The seal record names
+        every gated system unit of the image tools, also those of packages this image does not install (legacy
+        gateway units, or a CI-scoped build): systemd reports those not-found, and they are not asked to start."""
         units = self.seal.get('first_boot_gated_system_units', [])
         for unit in units:
             dropin = self.device(f'etc/systemd/system/{unit}.d/{lib.GATE_DROPIN}')
             if lib.exists(dropin):
                 dropin.unlink()
         self.runner.run(['systemctl', 'daemon-reload'], check=False)
-        if units:
+        missing = [unit for unit in units if self.unit_load_state(unit) == 'not-found']
+        start = [unit for unit in units if unit not in missing]
+        if start:
             # Units that still wait for an account keep their account gate and stay off.
-            self.runner.run(['systemctl', 'start', '--no-block', *units], check=False)
+            self.runner.run(['systemctl', 'start', '--no-block', *start], check=False)
+        return {'started': start, 'not_installed': missing}
 
     def run(self):
         if self.device(lib.FIRST_BOOT_DONE).exists():

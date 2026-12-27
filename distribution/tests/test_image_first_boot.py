@@ -34,6 +34,7 @@ class FakeRunner:
         self.root_source = ''
         self.growpart_rc = 0
         self.visudo_rc = 0
+        self.show_rc = 0
         self.seen = []  # (command, what the disk looked like when it ran)
 
     def sudoers_state(self):
@@ -66,6 +67,11 @@ class FakeRunner:
             (self.root / 'etc/ssh/ssh_host_ed25519_key.pub').write_text(f'ssh-ed25519 AAAANEWKEY{self.keygen} root@device\n')
         elif args[:2] == ['rustdesk', '--get-id']:
             out = self.rustdesk_id
+        elif args[:2] == ['systemctl', 'show'] and args[2:5] == ['--property', 'LoadState', '--value']:
+            # a unit file of the image, or not-found as systemd says for a unit no package installed
+            places = ('etc/systemd/system', 'usr/lib/systemd/system', 'lib/systemd/system')
+            out = 'loaded' if any((self.root / place / args[5]).is_file() for place in places) else 'not-found'
+            rc = self.show_rc
         elif args[:2] == ['systemctl', 'start'] and args[2].startswith('user@'):
             bus = self.root / f'run/user/{self.uid}/bus'
             bus.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +123,7 @@ class FirstBootTests(unittest.TestCase):
         write(self.root, 'usr/bin/rustdesk', '')
         (self.root / 'etc/ssh').mkdir(parents=True)
         write(self.root, 'etc/systemd/system/woowtech-piweb-gateway.service.d/' + lib.GATE_DROPIN, '[Unit]\n')
+        write(self.root, 'usr/lib/systemd/system/woowtech-piweb-gateway.service', '[Service]\n')
         self.runner = FakeRunner(self.root)
 
     def boot(self, **kw):
@@ -151,6 +158,35 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(self.runner.count('runuser', '-u', 'woow'), 1)
         self.assertEqual(self.runner.count('systemctl', 'start', '--no-block', 'woowtech-piweb-gateway.service'), 1)
         self.assertTrue(self.runner.count('systemctl', 'disable'))
+
+    def test_only_gated_system_units_the_image_installs_are_started(self):
+        units = ['woowtech-piweb-gateway.service', 'cockpit-apporo-pi-local.service', 'cockpit-apporo-pi-public.service']
+        record = json.loads((self.root / lib.SEAL_RECORD).read_text())
+        record['first_boot_gated_system_units'] = units
+        write(self.root, lib.SEAL_RECORD, json.dumps(record))
+        for unit in units:
+            write(self.root, f'etc/systemd/system/{unit}.d/' + lib.GATE_DROPIN, '[Unit]\n')
+        # an account gate drop-in alone (seal.py writes one for every account-gated unit) is no unit file
+        write(self.root, 'etc/systemd/system/cockpit-apporo-pi-public.service.d/10-woow-account-gate.conf', '[Unit]\n')
+        self.boot().run()
+        starts = [c for c in self.runner.calls if c[:2] == ['systemctl', 'start'] and not c[-1].startswith('user@')]
+        self.assertEqual(starts, [['systemctl', 'start', '--no-block', 'woowtech-piweb-gateway.service']])
+        for unit in units:  # every first-boot gate is removed, installed or not
+            self.assertFalse((self.root / f'etc/systemd/system/{unit}.d' / lib.GATE_DROPIN).exists())
+        step = json.loads((self.root / lib.SYSTEM_STATE / 'first-boot/open-system-gates.json').read_text())
+        self.assertEqual(step['started'], ['woowtech-piweb-gateway.service'])
+        self.assertEqual(step['not_installed'], ['cockpit-apporo-pi-local.service', 'cockpit-apporo-pi-public.service'])
+        # no gated unit installed: nothing to start
+        runner = FakeRunner(self.root)
+        boot = fb.FirstBoot(self.root, runner=runner, plan=self.plan, home='/srv/woow', uid=1000, gid=1000,
+                            sleep=lambda seconds: None)
+        (self.root / 'usr/lib/systemd/system/woowtech-piweb-gateway.service').unlink()
+        self.assertEqual(boot.open_system_gates(), {'started': [], 'not_installed': units})
+        self.assertEqual(runner.count('systemctl', 'start'), 0)
+        # when systemctl cannot say, the unit is asked to start as before
+        runner.show_rc = 1
+        self.assertEqual(boot.open_system_gates()['started'], units)
+        self.assertEqual(runner.count('systemctl', 'start', '--no-block'), 1)
 
     def test_identity_marks_the_seal_record_booted_before_anything_else(self):
         self.boot().identity()
