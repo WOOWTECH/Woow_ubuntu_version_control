@@ -18,7 +18,7 @@ set -euo pipefail
 
 tools="$REPO_DIR/distribution/image"
 DEVICE_DISK_GIB="${DEVICE_DISK_GIB:-200}"
-SERIAL_LOG="$RESULTS/logs/serial-device.log"
+SERIAL_LOG="$RESULTS/logs/serial-device-boot1.log"  # one file per boot: set again by run_boot
 results_disk="$WORK2/ci-results.raw"
 ci_root="$WORK2/ci-root"
 
@@ -104,6 +104,7 @@ ssh_probe() {
 run_boot() {
   local n=$1 budget=$2 probes="$RESULTS/ssh-probes-boot$1.tsv" next_probe=0
   : > "$probes"
+  SERIAL_LOG="$RESULTS/logs/serial-device-boot$n.log"
   boot_started=$SECONDS
   log "device boot $n"
   boot_device

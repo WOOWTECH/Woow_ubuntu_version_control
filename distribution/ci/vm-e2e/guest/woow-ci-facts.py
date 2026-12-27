@@ -577,15 +577,20 @@ def step_logs(user, scrub, lines=80):
 def device_hook(user=SERVICE_USER):
     started = time.monotonic()
     deadline = started + 45 * 60
-    RESULTS_MOUNT.mkdir(parents=True, exist_ok=True)
-    for _ in range(60):
-        if RESULTS_DEVICE.exists():
-            break
-        time.sleep(2)
-    subprocess.run(['mount', str(RESULTS_DEVICE), str(RESULTS_MOUNT)], check=True)
-    number = 1 + len([p for p in RESULTS_MOUNT.glob('boot*') if p.is_dir()])
-    out_dir = RESULTS_MOUNT / f'boot{number}'
-    out_dir.mkdir()
+    try:
+        RESULTS_MOUNT.mkdir(parents=True, exist_ok=True)
+        for _ in range(60):
+            if RESULTS_DEVICE.exists():
+                break
+            time.sleep(2)
+        subprocess.run(['mount', str(RESULTS_DEVICE), str(RESULTS_MOUNT)], check=True)
+        number = 1 + len([p for p in RESULTS_MOUNT.glob('boot*') if p.is_dir()])
+        out_dir = RESULTS_MOUNT / f'boot{number}'
+        out_dir.mkdir()
+    except (OSError, subprocess.CalledProcessError):
+        # no results disk: power off now instead of letting the runner wait for its time limit
+        subprocess.run(['systemctl', 'poweroff', '--no-block'], check=False)
+        return 1
     progress = out_dir / 'progress.txt'
 
     def note(text):
