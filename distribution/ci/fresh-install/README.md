@@ -6,8 +6,9 @@ the commits merged on 2026-12-27) on its own clean GitHub-hosted Ubuntu 24.04 ru
 
 1. `prepare-runner.sh`: rootless Podman 4.9 (the lock's package version), netavark and
    aardvark-dns, Quadlet under `systemd --user`, linger on (`loginctl enable-linger`). It fails
-   unless the user manager runs, Quadlet is present, the network backend is netavark and the
-   runner has no container and no Quadlet unit yet.
+   unless the Podman package is exactly the lock's version, the user manager runs, container
+   storage is at the default path, cgroups are v2 with the systemd manager, Quadlet is present,
+   the network backend is netavark and the runner has no container and no Quadlet unit yet.
 2. `run-package.sh <id>`: fetch the repository at the pinned commit, pull the public images the
    lock records **by digest** (`seed-images.py` checks each image ID against the lock and tags it
    the way the package's Quadlet pins it), then run the package's documented install path

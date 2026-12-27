@@ -2,6 +2,7 @@
 # <name>-experiment.sh. A file without any id runs every package and no experiment.
 # Run 52105140803 (head 29afd835c142) passed 16 entries; runs 52113194663 and 52116532646
 # passed hc-watchdog; omnigent's first install failed on 3 of 8 fresh runners (runs 1, 2 and
-# 52118360315). Run 52116532646 ran experiment:dns-join (no stall). This run: the bridge MAC
-# experiment behind the omnigent finding; no package is re-run.
+# 52118360315). Experiments: dns-join in 52116532646 (no stall), bridge-mac in 52120121946
+# (4 of 4 MAC changes cut lookups). This run: bridge-mac once more on a fresh runner, as a
+# second sample and as the end-to-end check of the stricter prepare-runner.sh.
 experiment:bridge-mac
