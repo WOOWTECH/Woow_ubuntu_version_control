@@ -8,21 +8,27 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 （這次用新的一行指令更新固定版本），每次都把整條路徑再跑一次（見
 [Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28) 和 [Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)）。
 
-**結論：程序可行，但 EMQX 那一步有一個產品問題。** 五次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後
-一次是在測試工具的修正回合之後，見[修正回合](#修正回合2026-12-28)），一次用 Cockpit 2026.12.27.2（見
-[Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)），最新一次用 Cockpit 2026.12.28.1（見
-[Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)；用這一版的第一次執行停在 Nextcloud 那一步，說明也在那一節）。另一次執行發現：舊的
-broker 正在停止時如果剛好有 MQTT 用戶端連進來，EMQX 更新會自己回退；另外一個專門的 job 在五次執行裡都是第一次重新啟動
-就重現了這個問題（見[EMQX 的發現](#emqx-的發現連線用戶端的密碼寫進日誌更新因此回退)）。
+**結論：程序可行，但有兩個產品問題：EMQX 第 2 步（舊的 broker 停止時連進來的用戶端，密碼會被寫進 journal，
+`upgrade.sh` 因此把更新回退）和 Nextcloud 第 3 步（`install.sh` 重新啟動 Office 和閘道之後，Nextcloud 本體會停頓
+20 到 40 秒，這時 `install.sh` 可能沒有任何訊息就以結束碼 1 結束：用 2026.12.28.1 的 3 次完整執行裡有 1 次，CI 裡
+同樣的重新啟動總共 35 次裡有 1 次）。** 六次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後一次是在
+測試工具的修正回合之後，見[修正回合](#修正回合2026-12-28)），一次用 Cockpit 2026.12.27.2（見
+[Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)），兩次用 Cockpit 2026.12.28.1（見
+[Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)；用這一版的第一次執行停在 Nextcloud 那一步，說明也在那一節，
+[第二次修正回合](#第二次修正回合2026-12-28)量測了那個停頓）。另一次執行發現：舊的 broker 正在停止時如果剛好有 MQTT
+用戶端連進來，EMQX 更新會自己回退；另外一個專門的 job 在六次執行裡都是第一次重新啟動就重現了這個問題（見
+[EMQX 的發現](#emqx-的發現連線用戶端的密碼寫進日誌更新因此回退)）。
 
 | | |
 | --- | --- |
-| 最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>，commit `b69a7c4fd491df6c7c8e647d22a2beca7a1c0e98`（Cockpit 2026.12.28.1）：215 項檢查，204 項通過、0 項失敗、11 項只記錄不判定 |
+| 最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>，commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c`（Cockpit 2026.12.28.1，[第二次修正回合](#第二次修正回合2026-12-28)）：217 項檢查，204 項通過、0 項失敗、13 項只記錄不判定 |
+| 先前的完整執行（Cockpit 2026.12.28.1） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>，commit `b69a7c4`：215 項檢查，204 項通過、0 項失敗、11 項只記錄 |
+| Nextcloud 第 3 步的量測 | 執行 52172716787 的 `measure-nextcloud-stall` job（`install.sh` 跑 12 次）和執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288>，commit `42bba68`（跑 16 次再加一次刻意製造的停止；其他 job 刻意跳過）：都通過，各 39 項檢查 |
 | 先前的完整執行（Cockpit 2026.12.27.2） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489>，commit `f30452a`：213 項檢查，203 項通過、0 項失敗、10 項只記錄 |
 | 先前的完整執行（Cockpit 2026.12.27.1） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532>，commit `2de0203`（[修正回合](#修正回合2026-12-28)）：211 項檢查，201 項通過、0 項失敗、10 項只記錄；<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>，commit `faa83cc`：209 項檢查，199 項通過、0 項失敗、10 項只記錄；<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>，commit `35be033`：204 項檢查，194 項通過、0 項失敗、10 項只記錄 |
-| EMQX 的發現 | 執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081>（commit `72179e3`）在第 2 步失敗；由執行 52130839828、52137807532、52145126489、52161599630 和 52164090132 的 `repro-emqx-password-log` job 重現 |
+| EMQX 的發現 | 執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081>（commit `72179e3`）在第 2 步失敗；由執行 52130839828、52137807532、52145126489、52161599630、52164090132 和 52172716787 的 `repro-emqx-password-log` job 重現 |
 | Workflow | `.github/workflows/update-path-e2e.yml`，測試工具在 `distribution/ci/update-path/`（分支 `feat/update-path-e2e-20261227`） |
-| 執行機器 | GitHub 託管 `ubuntu-24.04`：Ubuntu 24.04.5、4 顆 CPU、16 GB、systemd 255、podman 4.9.3；kernel 7.0.0-1020-azure（執行 52130839828、52145126489 和 52164090132）、7.0.0-1018-aws（執行 52137807532 和 52161599630） |
+| 執行機器 | GitHub 託管 `ubuntu-24.04`：Ubuntu 24.04.5、4 顆 CPU、16 GB、systemd 255、podman 4.9.3（aardvark-dns 1.4.0-5、netavark 1.4.0-4）；kernel 7.0.0-1020-azure（執行 52130839828、52145126489 和 52164090132，以及兩次量測 job）、7.0.0-1018-aws（執行 52137807532、52161599630 和 52172716787） |
 | 執行當下的 EMQX main | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5`（每一次都是） |
 | 擁有者那段指令 | `distribution/ci/update-path/owner-sudo-step.sh`，從 `1e93348` 起 sha256 是 `845cd08909ec3cd93757d1c5e9e186228fe8df6c50e350e0dcbf02051c10cc44`（Cockpit 2026.12.28.1，和給擁有者的說明裡那段一模一樣）；執行 52145126489 是 `d87dcb1764a624d92c11c04e3ac313862d6f77cc383c4a762bf57a3205f9c932`（Cockpit 2026.12.27.2）；更早的執行是 `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8`（Cockpit 2026.12.27.1） |
 | 擁有者那段用的 Cockpit 發行版 | 從執行 52161599630 起是 2026.12.28.1：commit `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45`（main 合併 Woow_cockpit PR #60 的那個 commit），tree `902bcf94deb8a1aa1659a903dbed33319f508887`；執行 52145126489 是 2026.12.27.2（`f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e`，tree `7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a`）；更早的執行是 2026.12.27.1（`f6f74cd53efb1f6603b0c501944d1bd17eb8c0df`，tree `74f6515661970aa9872733d83fa00e23c4dc6d97`） |
@@ -263,15 +269,17 @@ job 紀錄裡都沒有任何一行 EMQX 初始密鑰以明文出現（用它使�
   一樣；用這一版自己的 `plan` 對參考機器已安裝檔案的複本試算，列出的還是同樣 6 個檔案，不建資料夾、不刪檔、不裝套件，
   品牌 woowtech。Apporo 入口還是要重裝，而且這次發行說明自己就這樣要求：helper 改了，有 Apporo 雙入口的主機更新共同層
   之後，要用同一份來源再執行一次 `parallel-ingress/manage.py install`。
-- **一行指令更新固定版本。** 新的 `distribution/ci/update-path/refresh-cockpit-pin.py` 會找出最新的發行版（`release/<版本>`
-  分支，以及合併進 main 的發行 PR，不管是一般合併還是 squash），列出從目前固定的發行版到它之間，安裝檔案有哪些變了；
+- **一行指令更新固定版本。** 新的 `distribution/ci/update-path/refresh-cockpit-pin.py` 會找出最新的發行版（已經合併進
+  main 的發行分支和已經合併的發行 PR，不管是一般合併還是 squash；還沒合併的發行分支不算發行版），列出從目前固定的
+  發行版到它之間，安裝檔案有哪些變了；
   如果只有安裝檔案的內容變了，就改寫 `owner-sudo-step.sh`（和它的 `.sha256`）、`run.sh` 和
   `expected-cockpit-after.sha256` 裡固定的版本。安裝器多了參數、plan 會多出或少掉檔案、或 helper 不再綁定引擎 2.0.8
   時一律拒絕；helper、平行入口安裝器或安裝器程式碼有改時，要等人讀過那個改動、加上 `--reviewed` 才會繼續。這次它一開始
   就拒絕了（helper 有改）；讀完 helper 的改動之後（見上面），用 `--reviewed helper` 改寫了固定版本。`--check` 只回答
-  「目前固定的發行版還是不是最新的」（是：結束碼 0；有更新的：3）；每次執行都會在第 1 步記下它的答案，lead 的第 0 項
-  檢查也用它。單元測試：`distribution/tests/test_update_path_refresh_pin.py`（27 項，用自己做出來的發行歷史測）；同一個
-  commit 上分支的 250 項單元測試都通過。
+  「目前固定的發行版還是不是最新的」：結束碼 0（是）、3（已經有更新的發行版合併了，或有別的狀況要先看），從
+  [第二次修正回合](#第二次修正回合2026-12-28)起還有 4（等一下：有更新的發行分支，但還沒合併進 main）；每次執行都會在
+  第 1 步記下它的答案，lead 的第 0 項檢查也用它。單元測試：`distribution/tests/test_update_path_refresh_pin.py`（27 項，
+  用自己做出來的發行歷史測；第二次修正回合起 30 項）；同一個 commit 上分支的 250 項單元測試都通過。
 - **測試工具裡不會失敗的檢查（已修正）。** 「終端機顯示同樣的 RESULT」原本在 `bash -c` 裡跑 `grep ... | tail -n 1`，
   沒有 pipefail，所以就算什麼都沒找到也會通過；現在它比對終端機完整畫面文字和擁有者紀錄檔裡的 9 行 RESULT，任何一邊
   少了或不一樣就失敗。用同樣的方式把 `run.sh` 其他 `bash -c` 管線全部讀過，又找到五個：預期雜湊值的檢查（第 1 步前後）
@@ -305,7 +313,7 @@ status.php 從這一步開始後第 4 秒到第 42 秒都逾時；容器自己�
 自己的紀錄檔最後幾行存成結果檔（只是為了找原因，有遮蔽、不印到 job 紀錄）。下一次執行通過了，但也有同樣的停頓，只是
 比較短（20 秒）。對參考機器的第 3 步來說：重新啟動後 status.php 可能有大約 40 秒沒有回應；如果 `install.sh` 沒有訊息就
 結束，第 3 步就不算完成。套件說它的設定步驟可以重複執行、第一次失敗可以接著再跑，但 CI 裡沒有跑第二次 `install.sh`；
-要不要再跑由 lead 決定。
+要不要再跑由 lead 決定。[第二次修正回合](#第二次修正回合2026-12-28)量測了這個停頓多常發生、原因是什麼。
 
 兩次執行的重現 job 都再次確認了 EMQX 的發現：第一次重新啟動，密碼就出現在 68 行（52161599630）和 37 行（52164090132）
 journal 裡；已安裝套件的 smoke 測試在 A8 失敗；main 的 `upgrade.sh` 兩次都在 A8 失敗並回退；broker 一直是健康的。兩次
@@ -315,6 +323,90 @@ journal 裡；已安裝套件的 smoke 測試在 A8 失敗；main 的 `upgrade.s
 執行的公開 job 紀錄（各兩個 job）都搜尋過「EMQX 初始密鑰使用者那一行、而且密碼看得見」（`<使用者>,<密碼>,false`，就是
 修正回合之前外洩過的那一行）：每個都是 0 行（只計數、不印出）。這個計數只涵蓋這個樣式；其他產生出來的值靠的是使用前
 就登記的遮蔽。
+
+## 第二次修正回合（2026-12-28）
+
+非作者驗收 2026.12.28.1 那幾次執行時，在第 3 步找到一個產品風險（中），在更新固定版本的工具和書面檢查裡找到四個小問題
+（低）。commit `dbd8af8` 改了測試工具和那個工具；update-path 執行
+[52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) 三個 job 都通過。
+commit `42bba68` 只改了量測 job；執行
+[52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) 只跑那個 job（它最新
+commit 的說明裡有 `[measure-only]`，見 workflow），也通過。擁有者那段沒有改（sha256 `845cd089...`）。
+
+| # | 結果（執行 52172716787） | 實測中斷時間 | 重新啟動的項目（= 預測） |
+| --- | --- | --- | --- |
+| 1 | 通過（49 項檢查）；密碼提示 1 次、只輸入 1 次；這段 6.8 秒跑完，結束碼 0；終端機和紀錄檔的 9 行 RESULT 相同；執行當下的 `--check`：`OK: the pinned release 2026.12.28.1 is the newest release` | Apporo 入口 1 次連線被拒（0.25 秒）。其他：沒有中斷 | 備份計時器、`cockpit-apporo-pi-public`、`cockpit-apporo-pi-local`、`apporo-cockpit-pwa`（容器換新）。主 Cockpit 沒有重新啟動 |
+| 2 | 通過（35 項檢查）；`upgrade complete` 之前最後一次完整 smoke 總結是 `16 passed, 0 failed, 1 warnings` | MQTT 連線探測 3.5 秒、常駐 MQTT 用戶端 2.9 秒、EMQX 管理頁 4.3 秒。其他：沒有中斷 | `emqx.service`、`emqx-entrance.service` |
+| 2b | 通過（10 項檢查） | MQTT 連線探測 3.8 秒、常駐 MQTT 用戶端 3.6 秒、EMQX 管理頁 4.0 秒。其他：沒有中斷 | `emqx.service`、`emqx-entrance.service` |
+| 3 | 通過（31 項檢查）；`install.sh` 第一次就以結束碼 0 結束（不需要再跑），smoke 通過；app 映像檔已在本機 | Nextcloud status.php 0.5 秒、Collabora discovery 2.0 秒；整步 16 秒。其他：沒有中斷 | `nextcloud-office`、`nextcloud-gateway` |
+
+重現 job 再次確認了 EMQX 的發現（第一次重新啟動，密碼就出現在 69 行 journal 裡；已安裝套件的 smoke 測試在 A8 失敗；
+main 的 `upgrade.sh` 兩次都在 A8 失敗並回退；broker 一直是健康的）。遮蔽：EMQX 安裝後遮蔽步驟印了 6 行、Nextcloud
+安裝後 9 行，全部都是遮蔽指令；兩次執行的公開 job 紀錄（共四個 job）裡，符合「EMQX 初始密鑰使用者那一行、而且密碼
+看得見」的都是 0 行（只計數、不印出）。
+
+**Nextcloud 第 3 步：重新啟動之後的停頓，量測結果。** 執行 52161599630 裡 Nextcloud 的 `install.sh` 沒有任何訊息就以
+結束碼 1 結束；執行 52164090132 裡 Nextcloud 本體停頓了 20 秒，但沒有造成問題（兩次都寫在
+[Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)）。
+
+- 測試工具新增的部分：主要 job 的第 3 步會在 app 容器裡面探測（`ncprobe.php`，用
+  `podman exec -u www-data nextcloud-app php` 執行：每秒用容器名稱和用位址各連一次 PostgreSQL 和 Redis，另外只做名稱
+  查詢），一定會留下這一步期間 Nextcloud 自己的紀錄（不再只有失敗時才留），而且第一次 `install.sh` 停下來時會再跑
+  一次同一個 `install.sh`（只記錄；「install.sh exited 0」這項檢查還是看第一次的結束碼）。新的 job
+  `measure-nextcloud-stall` 建出一樣的 Nextcloud 起點，然後一次又一次地跑 `install.sh`，輪流用 284266aa（第 3 步）和
+  退回 19a76095：兩個 commit 的程式完全相同，每次都會重新啟動 `nextcloud-office` 和 `nextcloud-gateway`，所以每一次
+  都是第 3 步那段時間的一個樣本。`ncstall.py` 負責分析這些時段。
+- 執行 52172716787 的主要 job，第 3 步這次沒有停頓：app 容器裡面用名稱連線 72 次、用位址連線 72 次、名稱查詢 72 次，
+  沒有一次變慢或失敗。
+
+| `install.sh` 重新啟動 `nextcloud-office` 和 `nextcloud-gateway` | 次數 | status.php 中斷超過 10 秒 | `install.sh` 停下來 |
+| --- | --- | --- | --- |
+| 用 Cockpit 2026.12.27.1 和 2026.12.27.2 的完整執行的第 3 步（52122615373、52130839828、52137807532、52145126489） | 4 | 0（0.25 到 6.0 秒） | 0 |
+| 用 Cockpit 2026.12.28.1 的完整執行的第 3 步（52161599630、52164090132、52172716787） | 3 | 2（38 秒、20 秒） | 1（52161599630） |
+| 執行 52172716787 的量測 job | 12 | 2（22 秒、22 秒） | 0 |
+| 執行 52175936288 的量測 job | 16 | 1（14 秒；另有一次 6.5 秒） | 0 |
+| 合計 | 35 | 5 | 1 |
+
+- 原因是 Podman 網路裡的名稱查詢，不是 PostgreSQL、Redis、PHP 或 Apache。量到中斷的四次重新啟動，每一次在重新啟動
+  之後，app 容器裡查詢容器名稱都失敗或卡住：`gethostbyname('nextcloud-db')` 等了 20 秒放棄（查不到；用名稱連線失敗，
+  訊息是 `php_network_getaddresses: getaddrinfo for nextcloud-db failed: Temporary failure in name resolution`；其中
+  兩次下一個查詢又花了 5 秒），或是花了 10 秒。同一段時間裡，用位址連 PostgreSQL 和 Redis 每一次都在幾毫秒內就有
+  回應（量測過的 29 個時段裡沒有一次變慢或失敗）。沒有中斷的那幾次重新啟動，名稱查詢一次都沒有變慢。rootless Podman
+  替這個網路提供名稱查詢的 `aardvark-dns`，它的程序編號一直沒變。app 容器只有一個名稱伺服器、搜尋清單是
+  `dns.podman`、沒有設定任何選項，所以查詢收不到回答時要 20 秒才放棄（預設逾時 5 秒、試 2 次，加上 `dns.podman` 和
+  不加各查一次）。16 次執行前後，Nextcloud 自己的紀錄檔都只有 1 行：這些停頓 Nextcloud 什麼都沒有記。
+- 為什麼 `install.sh` 只是偶爾會停：重新啟動之後，它馬上經過閘道檢查 status.php；如果剛好在名稱查詢開始失敗之前檢查
+  通過，下一個指令 `occ background:cron`（輸出丟到 `/dev/null`）就會碰上失敗的名稱查詢。刻意製造的停止說明了查詢要
+  失敗多久才會這樣：在執行 52175936288 裡，測試工具在 `install.sh` 印出 status.php 那一行的同時（它開始後 2.5 秒），
+  把 `aardvark-dns` 停住（SIGSTOP）30 秒。`install.sh` 沒有停下來：它的 `occ` 呼叫一直等，名稱伺服器恢復後就完成了
+  （經過閘道的 status.php 有 26 秒沒有回應）。執行 52161599630 的停頓大約 40 秒（app 自己的健康檢查請求 41 秒後拿到
+  HTTP 500），所以 `occ` 很可能連續碰上兩次失敗的查詢。其他量到的停頓都在 22 秒以內，`install.sh` 都等過去了（最多
+  花 36 秒，平常大約 16 秒）。
+- 再跑一次 `install.sh`：在刻意製造停止的那次，名稱伺服器恢復 30 秒後又跑了一次同一個 `install.sh`：9 個檔案 0 個有
+  變、什麼都沒有重新啟動、設定步驟重新套用、smoke 通過、結束碼 0。量測的執行沒有一次停下來，所以「真的停下來之後馬上
+  再跑一次」沒有看到。這種停止發生時，檔案和服務單元都已經更新好了，就是刻意停止那次第二個 `install.sh` 開始時的狀態；
+  那時還沒做的是停下來之後的步驟（cron 模式、vector 擴充、補索引、Office 設定）和 smoke 測試，而第二次執行會把它們
+  再做一遍。
+- 對參考機器第 3 步的意思：重新啟動後 status.php 可能大約 40 秒沒有回應。如果 `install.sh` 在印出
+  `status.php: version 35.0.1, maintenance false` 之後沒有任何訊息就以非 0 的結束碼結束，更新本身已經完成，但第 3 步
+  還沒做完。可以選的做法，由 lead 或擁有者在交出那段指令之前決定：(a) 改程序：等一分鐘，再跑一次同一個 `install.sh`
+  （證據見上）；(b) 改 Nextcloud 套件：重新啟動之後的 `occ` 呼叫要印出輸出並重試，不要不出聲就停；或在重新啟動之後
+  等到 app 容器又查得到 `nextcloud-db` 和 `nextcloud-redis`；(c) 兩個都做。為什麼在網路上換掉兩個容器，會讓 Ubuntu
+  24.04 的 aardvark-dns 1.4.0-5 和 netavark 1.4.0-4 名稱查詢失敗最長大約 40 秒，目前還不知道。
+
+**更新固定版本的工具和書面檢查（低）。**
+
+- `refresh-cockpit-pin.py --check` 現在有三種回答：結束碼 0 `OK`；結束碼 3 表示已經有更新的發行版合併了，或有別的
+  狀況要先看（`NEWER`、`NO RELEASE FOUND`、`NOT FOUND`、`DIFFERENT`）；結束碼 4 `WAIT` 表示有更新的
+  `release/<版本>` 分支，但還沒合併進 main（以前這只是一行附註，回答還是 `OK`）。完全找不到已合併的發行版時，它會
+  明白說出來（結束碼 3），不再因為 KeyError 出錯。README 和這份紀錄把發行版定義成「已經合併進 main 的發行分支，或
+  已經合併的發行 PR（一般合併或 squash）」。單元測試：這個工具 30 項（新增 3 項），`ncstall.py` 8 項；`dbd8af8`
+  上分支的 261 項單元測試都通過。
+- lead 的書面檢查（不在這個 repository 裡）第 0 項現在列出：新的一次執行通過之後，要從這個分支更新哪些複本（擁有者
+  那段和它的 sha256、預期的檔案雜湊值，以及第 3、8 項和 RESULT 範例裡預期的版本、commit 和 tree），而且把
+  `--check` 的結束碼 4 讀成「等一下」。README 也寫明這個工具只改寫這個 repository 裡的複本。
+- 這份紀錄和 PR 的結論都寫出兩個產品問題。
+- 量測 job 的 workflow 步驟名稱還寫著「install.sh 12 times」；從 `42bba68` 起實際跑 16 次（改名會再觸發一次執行）。
 
 ## 測試機器和參考機器的差異
 
@@ -364,9 +456,11 @@ journal 裡；已安裝套件的 smoke 測試在 A8 失敗；main 的 `upgrade.s
 | [52145126489](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489) | `f30452a` | **全部通過**，用 Cockpit 2026.12.27.2（`f26173a7`）；重現 job 再次確認了 EMQX 的發現 |
 | [52161599630](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52161599630) | `1e93348` | 用 Cockpit 2026.12.28.1（`6c24bd78`）第 1、2、2b 步通過；第 3 步：Nextcloud 本體 38 秒沒有回應時，`install.sh` 沒有訊息就以結束碼 1 結束（見 [Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)）；重現 job 再次確認了 EMQX 的發現 |
 | [52164090132](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132) | `b69a7c4` | **全部通過**，用 Cockpit 2026.12.28.1（`6c24bd78`）；重現 job 再次確認了 EMQX 的發現 |
+| [52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) | `dbd8af8` | **全部通過**，用 Cockpit 2026.12.28.1（[第二次修正回合](#第二次修正回合2026-12-28)：Nextcloud app 裡面的探測、`--check` 結束碼 4）；重現 job 再次確認了 EMQX 的發現；量測 job：`install.sh` 跑 12 次，停頓 2 次（各 22 秒），沒有一次停下來 |
+| [52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) | `42bba68` | 只跑量測 job（`[measure-only]`）：**通過**；`install.sh` 跑 16 次，超過 10 秒的停頓 1 次，沒有一次停下來；刻意把名稱伺服器停住 30 秒也沒有讓 `install.sh` 停下來，第二次 `install.sh` 結果健康 |
 
 每一次執行的附件（只有紀錄和 JSON，保留 7 天）裡有每一項檢查和它的輸出、探測紀錄、擁有者終端機的完整畫面文字和
-擁有者那段的紀錄檔；重現 job 的附件叫 `repro-emqx-password-log`。
+擁有者那段的紀錄檔；重現 job 的附件叫 `repro-emqx-password-log`，量測 job 的叫 `measure-nextcloud-stall`。
 
 ## 這幾次執行沒有涵蓋的
 
@@ -375,6 +469,9 @@ journal 裡；已安裝套件的 smoke 測試在 A8 失敗；main 的 `upgrade.s
 - `upgrade.sh` 自己的自動回退以外（EMQX 的發現裡看到了），任何一步的回退。
 - 2026.12.28.1 的 helper 對超過長度的 Omnigent 設定值給的新回答：測試機器上沒有 Omnigent 套件；這部分由 Woow_cockpit
   自己的測試涵蓋。
-- 第 3 步像執行 52161599630 那樣停下來之後，再跑一次 `install.sh`。
+- 第 3 步像執行 52161599630 那樣真的停下來之後，馬上再跑一次 `install.sh`：量測的 28 次執行沒有一次停下來，刻意把
+  名稱伺服器停住 30 秒也沒有讓 `install.sh` 停下來。在已經更新好的系統上再跑一次 `install.sh` 有跑過（結果健康），見
+  [第二次修正回合](#第二次修正回合2026-12-28)。
+- 為什麼在 Podman 網路上換掉兩個容器，會讓容器名稱查詢失敗最長大約 40 秒。
 - 如果擁有者同意時已經有比 2026.12.28.1 更新的發行版：用 `distribution/ci/update-path/` 裡的 `refresh-cockpit-pin.py`
   換固定版本（或由它說明哪些改動要先有人讀過），推上去讓這個 workflow 重新跑過，才把新的那段交出去。

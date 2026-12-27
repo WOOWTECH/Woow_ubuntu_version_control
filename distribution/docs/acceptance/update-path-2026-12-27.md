@@ -10,22 +10,29 @@ new one-command pin refresh; the whole path was run again each time (see
 [Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28) and
 [Cockpit release 2026.12.28.1](#cockpit-release-202612281-2026-12-28)).
 
-**Result: the procedure works, with one product problem in the EMQX step.** Five full runs passed every check: three
-with Cockpit 2026.12.27.1, the last of them after a fix round of the harness (see [Fix round](#fix-round-2026-12-28)),
-one with Cockpit 2026.12.27.2 (see [Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28)) and the
-latest with Cockpit 2026.12.28.1 (see [Cockpit release 2026.12.28.1](#cockpit-release-202612281-2026-12-28); the first
-run with that release stopped in the Nextcloud step, described there). One run found that the EMQX update can roll
-itself back when an MQTT client connects while the old broker stops; a separate job reproduced it on the first
-restart, in five runs (see [EMQX finding](#emqx-finding-a-connecting-clients-password-in-the-log-makes-the-update-roll-back)).
+**Result: the procedure works, with two product problems: EMQX step 2 (a client that connects while the old broker
+stops gets its password written to the journal, and `upgrade.sh` then rolls the update back) and Nextcloud step 3
+(`install.sh` can exit 1 without a message while the Nextcloud app stalls for 20 to 40 s after its restart of Office
+and the gateway: 1 of 3 full runs with 2026.12.28.1, and 1 of 35 such restarts in CI in all).** Six full runs passed
+every check: three with Cockpit 2026.12.27.1, the last of them after a fix round of the harness (see
+[Fix round](#fix-round-2026-12-28)), one with Cockpit 2026.12.27.2 (see
+[Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28)) and two with Cockpit 2026.12.28.1 (see
+[Cockpit release 2026.12.28.1](#cockpit-release-202612281-2026-12-28); the first run with that release stopped in
+the Nextcloud step, described there, and the [second fix round](#second-fix-round-2026-12-28) measured that stall).
+One run found that the EMQX update can roll itself back when an MQTT client connects while the old broker stops; a
+separate job reproduced it on the first restart, in six runs (see
+[EMQX finding](#emqx-finding-a-connecting-clients-password-in-the-log-makes-the-update-roll-back)).
 
 | | |
 | --- | --- |
-| Latest full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>, commit `b69a7c4fd491df6c7c8e647d22a2beca7a1c0e98` (Cockpit 2026.12.28.1): 215 checks, 204 passed, 0 failed, 11 recorded for information |
+| Latest full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>, commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c` (Cockpit 2026.12.28.1, the [second fix round](#second-fix-round-2026-12-28)): 217 checks, 204 passed, 0 failed, 13 recorded for information |
+| Earlier full run (Cockpit 2026.12.28.1) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>, commit `b69a7c4`: 215 checks, 204 passed, 0 failed, 11 recorded |
+| Nextcloud step-3 measurement | job `measure-nextcloud-stall` of run 52172716787 (12 `install.sh` runs) and run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288>, commit `42bba68` (16 runs and a forced stop; the other jobs skipped on purpose): passed, 39 checks each |
 | Earlier full run (Cockpit 2026.12.27.2) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489>, commit `f30452a`: 213 checks, 203 passed, 0 failed, 10 recorded |
 | Earlier full runs (Cockpit 2026.12.27.1) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52137807532>, commit `2de0203` (the [fix round](#fix-round-2026-12-28)): 211 checks, 201 passed, 0 failed, 10 recorded; <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52130839828>, commit `faa83cc`: 209 checks, 199 passed, 0 failed, 10 recorded; <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52122615373>, commit `35be033`: 204 checks, 194 passed, 0 failed, 10 recorded |
-| EMQX finding | run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081> (commit `72179e3`) failed in step 2; reproduced by job `repro-emqx-password-log` of runs 52130839828, 52137807532, 52145126489, 52161599630 and 52164090132 |
+| EMQX finding | run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081> (commit `72179e3`) failed in step 2; reproduced by job `repro-emqx-password-log` of runs 52130839828, 52137807532, 52145126489, 52161599630, 52164090132 and 52172716787 |
 | Workflow | `.github/workflows/update-path-e2e.yml`, harness `distribution/ci/update-path/` (branch `feat/update-path-e2e-20261227`) |
-| Runner | GitHub-hosted `ubuntu-24.04`: Ubuntu 24.04.5, 4 CPUs, 16 GB, systemd 255, podman 4.9.3; kernel 7.0.0-1020-azure (runs 52130839828, 52145126489 and 52164090132), 7.0.0-1018-aws (runs 52137807532 and 52161599630) |
+| Runner | GitHub-hosted `ubuntu-24.04`: Ubuntu 24.04.5, 4 CPUs, 16 GB, systemd 255, podman 4.9.3 (aardvark-dns 1.4.0-5, netavark 1.4.0-4); kernel 7.0.0-1020-azure (runs 52130839828, 52145126489 and 52164090132, both measurement jobs), 7.0.0-1018-aws (runs 52137807532, 52161599630 and 52172716787) |
 | EMQX main at run time | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5` (all runs) |
 | Owner block | `distribution/ci/update-path/owner-sudo-step.sh`, sha256 `845cd08909ec3cd93757d1c5e9e186228fe8df6c50e350e0dcbf02051c10cc44` since `1e93348` (Cockpit 2026.12.28.1, the same bytes as the block in the owner's instructions); `d87dcb1764a624d92c11c04e3ac313862d6f77cc383c4a762bf57a3205f9c932` in run 52145126489 (Cockpit 2026.12.27.2); `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8` in the runs before (Cockpit 2026.12.27.1) |
 | Cockpit release in the owner block | 2026.12.28.1: commit `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45` (main's merge of Woow_cockpit PR #60), tree `902bcf94deb8a1aa1659a903dbed33319f508887`, since run 52161599630; 2026.12.27.2 (`f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e`, tree `7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a`) in run 52145126489; 2026.12.27.1 (`f6f74cd53efb1f6603b0c501944d1bd17eb8c0df`, tree `74f6515661970aa9872733d83fa00e23c4dc6d97`) in the runs before |
@@ -288,17 +295,19 @@ this time with a tool that does the pin refresh in one command, and the whole pa
   machine's installed files lists the same 6 files, no directories, removals or packages, brand woowtech. The Apporo
   reinstall stays, and this time the release notes ask for it: the helper changed, so a host with the Apporo entrance
   runs `parallel-ingress/manage.py install` again from the same source after the common layer.
-- **One-command refresh.** New `distribution/ci/update-path/refresh-cockpit-pin.py` finds the newest release (the
-  `release/<version>` branches and the release pull requests merged into main, merge or squash), prints what changed
+- **One-command refresh.** New `distribution/ci/update-path/refresh-cockpit-pin.py` finds the newest release (release
+  branches merged into main and merged release pull requests, by merge or squash; a release branch that is not merged
+  yet is not a release), prints what changed
   in the installed files since the pinned release, and rewrites the pins in `owner-sudo-step.sh` (and its `.sha256`),
   `run.sh` and `expected-cockpit-after.sha256` when only installed file content changed. New installer flags, other
   plan files or a helper that no longer binds engine 2.0.8 are refused; a change to the helper, the parallel entrance
   installer or the installer code is refused until a person has read it and passes `--reviewed`. Here it refused
   first (the helper changed); after the helper change was read (above), `--reviewed helper` rewrote the pins.
-  `--check` answers whether the pinned release is still the newest one (exit 0, or 3 when a newer release exists);
-  every run records its answer in step 1, and the lead's check 0 uses it. Unit tests:
-  `distribution/tests/test_update_path_refresh_pin.py` (27 tests on made-up release histories); the branch's 250 unit
-  tests passed on the run's commit.
+  `--check` answers whether the pinned release is still the newest one: exit 0 (OK), 3 (a newer merged release, or
+  something to look at first) and, since the [second fix round](#second-fix-round-2026-12-28), 4 (wait: a newer
+  release branch is not merged into main yet); every run records its answer in step 1, and the lead's check 0 uses
+  it. Unit tests: `distribution/tests/test_update_path_refresh_pin.py` (27 tests on made-up release histories, 30
+  since the second fix round); the branch's 250 unit tests passed on the run's commit.
 - **Harness checks that could not fail (fixed).** `the terminal shows the same RESULT block` ran `grep ... | tail -n 1`
   in `bash -c` without pipefail, so it passed even when nothing matched; it now compares the 9 RESULT lines of the
   terminal transcript with those of the owner log and fails when either lacks them or they differ. Reading every other
@@ -339,7 +348,8 @@ when this happens (diagnosis only, scrubbed, not printed). The next run passed, 
 (20 s). For step 3 on the reference machine this means: expect status.php not to answer for up to about 40 s after
 the restart, and if `install.sh` stops without a message, step 3 is not done. The package says its configuration
 steps are idempotent and a failed first run can be resumed, but a second `install.sh` was not run in CI; whether to
-run it is the lead's decision.
+run it is the lead's decision. The [second fix round](#second-fix-round-2026-12-28) measured how often the stall
+happens and what causes it.
 
 The reproduction jobs of both runs confirmed the EMQX finding again: the password appeared in 68 (52161599630) and 37
 (52164090132) journal lines on the first restart, the installed smoke test failed on A8, `upgrade.sh` at main failed
@@ -351,6 +361,102 @@ all of them mask commands (reproduction job: 5). The public job logs of both run
 the EMQX bootstrap user line with a visible password (`<user>,<password>,false`, the line that leaked before the fix
 round): 0 lines in each (counted, never printed). That count covers only this pattern; the other generated values
 are protected by masks registered before use.
+
+## Second fix round (2026-12-28)
+
+The non-author acceptance of the 2026.12.28.1 runs found one product risk in step 3 (medium) and four small problems
+in the refresh tool and the written checks (low). Commit `dbd8af8` changed the harness and the tool; update-path run
+[52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) passed all three jobs.
+Commit `42bba68` changed only the measurement job; run
+[52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) ran only that job (its
+head commit message carries `[measure-only]`, see the workflow) and passed. The owner block did not change (sha256
+`845cd089...`).
+
+| # | Result (run 52172716787) | Measured downtime | Restarted (= prediction) |
+| --- | --- | --- | --- |
+| 1 | passed (49 checks); one password prompt, typed once; the block finished after 6.8 s and exited 0; the terminal and the log show the same 9 RESULT lines; `--check` at run time: `OK: the pinned release 2026.12.28.1 is the newest release` | Apporo entrance: one refused request (0.25 s). Others: none | backup timer, `cockpit-apporo-pi-public`, `cockpit-apporo-pi-local`, `apporo-cockpit-pwa` (container replaced). Main Cockpit not restarted |
+| 2 | passed (35 checks); last full smoke summary before `upgrade complete`: `16 passed, 0 failed, 1 warnings` | MQTT connect loop 3.5 s, steady MQTT client 2.9 s, EMQX dashboard 4.3 s. Others: none | `emqx.service`, `emqx-entrance.service` |
+| 2b | passed (10 checks) | MQTT connect loop 3.8 s, steady MQTT client 3.6 s, EMQX dashboard 4.0 s. Others: none | `emqx.service`, `emqx-entrance.service` |
+| 3 | passed (31 checks); `install.sh` exited 0 on its first run (no second run needed), smoke passed; the app image was cached | Nextcloud status.php 0.5 s, Collabora discovery 2.0 s; the step took 16 s. Others: none | `nextcloud-office`, `nextcloud-gateway` |
+
+The reproduction job confirmed the EMQX finding again (the password in 69 journal lines on the first restart; the
+installed smoke test failed on A8; `upgrade.sh` at main failed on A8 and rolled back on both attempts; the broker stayed
+healthy). Masking: after the EMQX install the masking step printed 6 lines and after the Nextcloud install 9, all of
+them mask commands; the public job logs of both runs (all four jobs) have 0 lines that match the EMQX bootstrap user
+line with a visible password (counted, never printed).
+
+**Nextcloud step 3: the stall after the restart, measured.** In run 52161599630 Nextcloud's `install.sh` exited 1
+without a message, and in run 52164090132 the app stalled for 20 s without consequences (both described in
+[Cockpit release 2026.12.28.1](#cockpit-release-202612281-2026-12-28)).
+
+- Added to the harness: in step 3 of the main job, probes inside the app container (`ncprobe.php`, run with
+  `podman exec -u www-data nextcloud-app php`: TCP connects to PostgreSQL and Redis by container name and by address,
+  and the name lookups alone, every second), Nextcloud's own log entries of the step (always, not only on a failure),
+  and one more run of the same `install.sh` if the first one stops (recorded; the first exit code still decides the
+  check `install.sh exited 0`). A new job, `measure-nextcloud-stall`, builds the same Nextcloud before state and runs
+  `install.sh` again and again, alternately at 284266aa (step 3) and back at 19a76095: the scripts are identical in
+  both commits and every run restarts `nextcloud-office` and `nextcloud-gateway`, so each run is a sample of step 3's
+  window. `ncstall.py` analyses the windows.
+- In the main job of run 52172716787 step 3 had no stall: inside the app container none of the 72 connects by name,
+  72 connects by address or 72 lookups was slow or failed.
+
+| Restarts of `nextcloud-office` and `nextcloud-gateway` by `install.sh` | Restarts | status.php outage over 10 s | `install.sh` stopped |
+| --- | --- | --- | --- |
+| Step 3 of the full runs with Cockpit 2026.12.27.1 and 2026.12.27.2 (52122615373, 52130839828, 52137807532, 52145126489) | 4 | 0 (0.25 to 6.0 s) | 0 |
+| Step 3 of the full runs with Cockpit 2026.12.28.1 (52161599630, 52164090132, 52172716787) | 3 | 2 (38 s, 20 s) | 1 (52161599630) |
+| Measurement job of run 52172716787 | 12 | 2 (22 s, 22 s) | 0 |
+| Measurement job of run 52175936288 | 16 | 1 (14 s; one more of 6.5 s) | 0 |
+| All | 35 | 5 | 1 |
+
+- The cause is name resolution inside the Podman network, not PostgreSQL, Redis, PHP or Apache. In each of the four
+  measured restarts with an outage, the lookups of the container names inside the app container failed or hung right
+  after the restart: `gethostbyname('nextcloud-db')` gave up after 20 s (not resolved; a connect by name failed with
+  `php_network_getaddresses: getaddrinfo for nextcloud-db failed: Temporary failure in name resolution`; in two of
+  them the next lookup took another 5 s) or took 10 s. In the same windows every connect to PostgreSQL and Redis by
+  address answered within a few milliseconds (no slow or failed one in any of the 29 measured windows). In the
+  restarts without an outage no lookup was slow. The process id of `aardvark-dns`, rootless Podman's name server for
+  the network, never changed. The app container has one name server, the search list `dns.podman` and no resolver
+  options, so a lookup that gets no answer gives up after 20 s (the default 5 s timeout and 2 attempts, for the name
+  with and without `dns.podman`).
+  Nextcloud's own log file had 1 line before and after the 16 runs: Nextcloud logged nothing about these stalls.
+- Why `install.sh` stops only sometimes: its status check goes through the gateway right after the restart; when it
+  passes just before the lookups start failing, the next command, `occ background:cron` (output to `/dev/null`), meets
+  the failing lookups. The forced stop shows how long they must fail: in run 52175936288 the harness stopped
+  `aardvark-dns` (SIGSTOP) for 30 s from the moment `install.sh` printed its status line (2.5 s after it started).
+  `install.sh` did not stop: its `occ` calls waited and finished after the name server ran again (status.php through
+  the gateway did not answer for 26 s). In run 52161599630 the stall lasted about 40 s (the app's own health request
+  got HTTP 500 after 41 s), so `occ` most likely met two failing lookups in a row. Every other measured stall was 22 s
+  or shorter, and `install.sh` waited it out (it took up to 36 s instead of about 16 s).
+- A second `install.sh`: in the forced run the same `install.sh` ran again 30 s after the name server ran again: 0 of
+  9 files changed, nothing restarted, the configuration steps ran again, smoke passed, exit 0. No measured run stopped,
+  so a second `install.sh` right after a real stop was not seen. After such a stop the files and the units are already
+  updated, the state the forced run's second `install.sh` started from; what is still missing then are the steps after
+  the stop (cron mode, the vector extension, missing indices, the Office configuration) and the smoke test, which that
+  second run repeats.
+- What it means for step 3 on the reference machine: expect status.php not to answer for up to about 40 s after the
+  restart. If `install.sh` exits non-zero without a message right after its line `status.php: version 35.0.1,
+  maintenance false`, the update itself is in place but step 3 is not done. Options, for the lead or the owner to
+  choose before the block is handed out: (a) in the procedure, wait a minute and run the same `install.sh` again
+  (evidence above); (b) in the Nextcloud package, report the output of the `occ` calls after the restart and retry them
+  instead of stopping silently, or wait after the restart until the app container resolves `nextcloud-db` and
+  `nextcloud-redis` again; (c) both. Why replacing two containers on the network makes the lookups fail for up to
+  40 s with Ubuntu 24.04's aardvark-dns 1.4.0-5 and netavark 1.4.0-4 is not known.
+
+**Refresh tool and written checks (low).**
+
+- `refresh-cockpit-pin.py --check` has three answers now: exit 0 `OK`; exit 3 for a newer merged release or something
+  to look at first (`NEWER`, `NO RELEASE FOUND`, `NOT FOUND`, `DIFFERENT`); exit 4 `WAIT` when a newer
+  `release/<version>` branch is not merged into main yet (before, that was only a note and the answer was `OK`). When
+  no merged release is found at all it says so (exit 3) instead of failing with a KeyError. The README and this record
+  define a release as a release branch merged into main or a merged release pull request (merge or squash). Unit
+  tests: 30 for the tool (3 new), 8 for `ncstall.py`; the branch's 261 unit tests passed on `dbd8af8`.
+- The lead's written checks (outside this repository) now list in check 0 what to refresh from this branch after a new
+  passed run (the owner block and its sha256, the expected file hashes, and the expected version, commit and tree in
+  checks 3 and 8 and in the RESULT example), and read `--check` exit 4 as "wait". The README says that the tool
+  rewrites only the copies in this repository.
+- The headline of this record and of the pull request names both product problems.
+- The measurement job's workflow step is still named "install.sh 12 times"; it runs 16 since `42bba68` (renaming it
+  would start another run).
 
 ## Runner and reference machine: differences
 
@@ -406,9 +512,12 @@ are protected by masks registered before use.
 | [52145126489](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489) | `f30452a` | **passed**, all steps with Cockpit 2026.12.27.2 (`f26173a7`); the reproduction job confirmed the EMQX finding again |
 | [52161599630](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52161599630) | `1e93348` | steps 1, 2 and 2b passed with Cockpit 2026.12.28.1 (`6c24bd78`); step 3: Nextcloud `install.sh` exited 1 without a message while the app did not answer for 38 s (see [Cockpit release 2026.12.28.1](#cockpit-release-202612281-2026-12-28)); the reproduction job confirmed the EMQX finding again |
 | [52164090132](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132) | `b69a7c4` | **passed**, all steps with Cockpit 2026.12.28.1 (`6c24bd78`); the reproduction job confirmed the EMQX finding again |
+| [52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) | `dbd8af8` | **passed**, all steps with Cockpit 2026.12.28.1 ([second fix round](#second-fix-round-2026-12-28): probes inside the Nextcloud app, `--check` exit 4); the reproduction job confirmed the EMQX finding again; the measurement job: 12 `install.sh` runs, 2 stalls of 22 s, none stopped |
+| [52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) | `42bba68` | measurement job only (`[measure-only]`): **passed**; 16 `install.sh` runs, 1 stall over 10 s, none stopped; the forced 30 s name-server stop did not stop `install.sh`, and the second `install.sh` ended healthy |
 
 Each run's artifact (logs and JSON only, kept 7 days) holds every check with its output, the probe logs, the owner
-terminal transcript and the owner block's log; the reproduction job's artifact is `repro-emqx-password-log`.
+terminal transcript and the owner block's log; the reproduction job's artifact is `repro-emqx-password-log`, the
+measurement job's `measure-nextcloud-stall`.
 
 ## Not covered by these runs
 
@@ -418,7 +527,10 @@ terminal transcript and the owner block's log; the reproduction job's artifact i
 - A rollback of any step other than `upgrade.sh`'s own automatic rollback (seen in the EMQX finding).
 - The 2026.12.28.1 helper's new answers for over-size Omnigent settings values: no Omnigent package runs on the
   runner; Woow_cockpit's own tests cover them.
-- A second `install.sh` after a step-3 stop like the one in run 52161599630.
+- A second `install.sh` right after a real step-3 stop like the one in run 52161599630: none of the 28 measured runs
+  stopped, and the forced 30 s stop of the name server did not make `install.sh` stop. A second `install.sh` on the
+  already updated system ran (healthy); see the [second fix round](#second-fix-round-2026-12-28).
+- Why replacing two containers on the Podman network makes the container name lookups fail for up to about 40 s.
 - If a release newer than 2026.12.28.1 exists when the owner approves: `refresh-cockpit-pin.py` in
   `distribution/ci/update-path/` moves the pins (or says what a person must read first), and a push runs this
   workflow again before the new block is handed out.
