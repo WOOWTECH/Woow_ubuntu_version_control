@@ -83,3 +83,41 @@ jobs:
           path: ${{ runner.temp }}/update-path/results/
           retention-days: 7
           if-no-files-found: warn
+
+  # Reproduction of a finding of run 52127384081: MQTT clients that connect while emqx.service stops get their
+  # password written to the broker's log (EMQX 5.8.9), after which the package's smoke test fails on A8 and
+  # upgrade.sh rolls the EMQX update back. Same before state as above for EMQX (937ab4b1), then restarts with
+  # clients connecting, the installed smoke test, and upgrade.sh at main HEAD twice.
+  repro-emqx-password-log:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch directory of the run
+        run: echo "UPDATE_PATH_WORK=$RUNNER_TEMP/update-path" >> "$GITHUB_ENV"
+      - name: Prepare the runner (LAN-like address)
+        run: bash distribution/ci/update-path/run.sh prep
+      - name: Platform packages at the lock versions
+        run: bash distribution/ci/update-path/run.sh platform
+      - name: Rootless Podman + systemd --user with linger
+        run: bash distribution/ci/update-path/run.sh userenv
+      - name: Before state - EMQX 937ab4b1 plus the hand-made unit line
+        run: bash distribution/ci/update-path/run.sh emqx-before
+      - name: Restarts while clients connect; the smoke test; upgrade.sh at main HEAD
+        timeout-minutes: 30
+        run: bash distribution/ci/update-path/run.sh repro-emqx
+      - name: Collect, scrub and summarize
+        if: always()
+        run: bash distribution/ci/update-path/run.sh final
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-emqx-password-log
+          path: ${{ runner.temp }}/update-path/results/
+          retention-days: 7
+          if-no-files-found: warn

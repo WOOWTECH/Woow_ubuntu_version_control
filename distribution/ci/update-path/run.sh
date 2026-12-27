@@ -698,9 +698,7 @@ phase_office_before() {
   gate office-before
 }
 
-phase_testdata() {
-  local payload sha
-  say 'test data: MQTT retained message and persistent session, Nextcloud user with a file'
+write_mqtt_password() { # the broker's generated MQTT password into a 0600 file of the job (never printed)
   python3 -I - "$PRIV/mqtt-password" <<'PY'
 import os, subprocess, sys
 value = subprocess.run(['podman', 'secret', 'inspect', '--showsecret', '--format', '{{.SecretData}}',
@@ -709,6 +707,12 @@ fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
 os.write(fd, value.encode())
 os.close(fd)
 PY
+}
+
+phase_testdata() {
+  local payload sha
+  say 'test data: MQTT retained message and persistent session, Nextcloud user with a file'
+  write_mqtt_password
   payload="retained-$(newtoken)"
   sha=$(printf '%s' "$payload" | sha256sum | cut -d' ' -f1)
   printf '%s\n' "$sha" >"$WORK/retained.sha256"
@@ -1118,6 +1122,67 @@ phase_check3() {
   gate check3
 }
 
+# ---- reproduction of the EMQX finding of run 52127384081 (a job of its own) ----------------------------------
+mqtt_pw_counts() { # how often the MQTT password appears in the emqx.service journal and in the container log
+  local j l
+  j=$(journalctl --user -u emqx.service -o cat --no-pager 2>/dev/null | grep -cF -f "$PRIV/mqtt-password" || true)
+  l=$(podman logs --tail 2000 woow-emqx 2>&1 | grep -cF -f "$PRIV/mqtt-password" || true)
+  printf 'journal %s, container log %s\n' "${j:-0}" "${l:-0}"
+}
+mqtt_pw_absent() { local c; c=$(mqtt_pw_counts); printf '%s\n' "$c"; [[ $c == 'journal 0, container log 0' ]]; }
+mqtt_pw_present() { local c; c=$(mqtt_pw_counts); printf '%s\n' "$c"; [[ $c != 'journal 0, container log 0' ]]; }
+mqtt_pw_lines_masked() { # the journal lines that hold the password, with the password replaced by ***
+  journalctl --user -u emqx.service -o cat --no-pager 2>/dev/null | python3 -I -c '
+import sys
+secret = open(sys.argv[1]).read().strip()
+hits = [line.replace(secret, "***") for line in sys.stdin if secret in line]
+for line in hits[:2]:
+    print(line.rstrip()[:1500])
+print(f"{len(hits)} line(s)")' "$PRIV/mqtt-password"
+}
+
+phase_repro_emqx() {
+  local old=$HOME/woow-emqx-${EMQX_BEFORE:0:12} stop=$WORK/repro.stop sha new n=0 found=0 i rc
+  say 'reproduction: MQTT clients keep connecting (as real devices do) while emqx.service restarts'
+  write_mqtt_password
+  mask
+  check repro 'before: the MQTT password is neither in the emqx.service journal nor in the container log' mqtt_pw_absent
+  rm -f "$stop"
+  for i in 1 2 3 4 5 6 7 8; do
+    setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
+      --timeout 2 probe --out "$RES/repro-connect-$i.jsonl" --stop-file "$stop" --interval 0.01 >/dev/null 2>&1 &
+  done
+  sleep 3
+  while ((n < 5)); do
+    n=$((n + 1))
+    say "restart $n of emqx.service (the restart install.sh and upgrade.sh do) while 8 clients connect"
+    systemctl --user restart emqx.service
+    wait_healthy woow-emqx 180 || true
+    if mqtt_pw_present >/dev/null; then found=$n; break; fi
+  done
+  touch "$stop"
+  sleep 3
+  fact repro_restarts_until_leak "$found"
+  check repro "EMQX wrote a connecting client's password to its log during a restart (restart $n of at most 5)" mqtt_pw_present
+  info repro 'the logged line, the password replaced by ***' "$(mqtt_pw_lines_masked)"
+  (cd "$old" && tests/smoke.sh) >"$RES/repro-smoke-937ab4b.log" 2>&1 || true
+  check repro "the installed package's own smoke test (937ab4b1) now fails on A8" \
+    log_has "$RES/repro-smoke-937ab4b.log" 'FAIL A8 the MQTT password appears'
+  sha=$(git ls-remote "$EMQX_REPO" refs/heads/main | cut -f1)
+  new=$HOME/woow-emqx-${sha:0:12}
+  fact emqx_main_sha "$sha"
+  git clone --quiet "$EMQX_REPO" "$new"
+  git -C "$new" -c advice.detachedHead=false checkout --quiet --detach "$sha"
+  for i in 1 2; do
+    if (cd "$new" && scripts/upgrade.sh) >"$RES/repro-upgrade-$i.log" 2>&1; then rc=0; else rc=$?; fi
+    mask
+    check repro "step 2 on such a machine, attempt $i: upgrade.sh at main ${sha:0:12} fails its smoke test on A8 and rolls back" \
+      bash -c "test $rc != 0 && grep -F 'FAIL A8 the MQTT password appears' '$RES/repro-upgrade-$i.log' && grep -F 'upgrade failed and was rolled back' '$RES/repro-upgrade-$i.log'"
+  done
+  check repro 'after the rollbacks the previous broker is healthy' wait_healthy woow-emqx 180
+  gate repro
+}
+
 phase_final() {
   mkdir -p "$RES" "$PRIV"
   touch "$WORK/probes.stop"
@@ -1152,6 +1217,7 @@ main() {
     office-before) phase_office_before ;;
     probes-start) phase_probes_start ;;
     settings-save) phase_settings_save ;;
+    repro-emqx) phase_repro_emqx ;;
     *) printf 'unknown phase %s\n' "$phase" >&2; exit 2 ;;
   esac
 }

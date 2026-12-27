@@ -84,6 +84,40 @@ class Dav:
             return archive.read('content.xml').decode('utf-8', 'replace')
 
 
+def hidden(locator, timeout):
+    try:
+        locator.wait_for(state='hidden', timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def close_welcome(page, frame):
+    """Collabora's first-run welcome overlay (a new browser profile always gets it): how it was closed."""
+    overlay = frame.locator('.iframe-welcome-wrap')
+    welcome = next((f for f in page.frames if '/welcome/welcome.html' in f.url), None)
+    if welcome is not None:
+        close = welcome.locator('#welcome-close')
+        try:
+            close.wait_for(state='visible', timeout=15000)
+            close.click()
+            if hidden(overlay, 10000):
+                return 'closed with its close button'
+        except Exception:
+            pass
+        try:
+            close.dispatch_event('click')
+            if hidden(overlay, 5000):
+                return 'closed with a click event on its close button (the button never became visible)'
+        except Exception:
+            pass
+    page.keyboard.press('Escape')
+    if hidden(overlay, 5000):
+        return 'closed with Escape'
+    frame.evaluate("document.querySelectorAll('.iframe-welcome-wrap').forEach(function (e) { e.remove(); })")
+    return 'removed by the test (it could not be closed)'
+
+
 def run(label):
     base, user, password = public_url(), 'admin', admin_password()
     dav = Dav(base, user, password, f'ci-office-{label}-{uuid.uuid4().hex[:10]}.odt')
@@ -134,11 +168,7 @@ def run(label):
                     result['state_word_count'] = {'visible': state.first.is_visible(),
                                                   'text': (state.first.text_content() or '').strip()[:80]}
                 if frame.locator('.iframe-welcome-wrap').is_visible():
-                    welcome = next((f for f in page.frames if '/welcome/welcome.html' in f.url), None)
-                    if welcome is not None:
-                        welcome.locator('#welcome-close').click()
-                        frame.locator('.iframe-welcome-wrap').wait_for(state='hidden', timeout=10000)
-                        result['welcome_closed'] = True
+                    result['welcome'] = close_welcome(page, frame)
                 frame.locator('#document-canvas').click(position={'x': 350, 'y': 150})
                 page.keyboard.press('Control+End')
                 page.keyboard.type(TYPED)

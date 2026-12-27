@@ -28,11 +28,18 @@ After each step: measured downtime (MQTT connect loop and a steady client, EMQX 
 Collabora discovery, the Apporo entrance, the main Cockpit), test data intact, which units restarted against the
 rehearsal's prediction, the EMQX settings replay bound by Cockpit 2026.12.27.1 (engine 2.0.8), the 9 holds.
 
+A second job, `repro-emqx-password-log`, reproduces a finding of run 52127384081: MQTT clients that connect while
+emqx.service stops get their password written to the broker's log (EMQX 5.8.9 logs the failed authentication
+call with its arguments); the package's smoke test then fails on A8 (it searches the whole emqx.service journal),
+so `upgrade.sh` rolls the EMQX update back, again on every later attempt. The job builds the same EMQX before
+state, restarts the broker while 8 clients connect, runs the installed smoke test and then `upgrade.sh` at main
+twice.
+
 Files:
 
 | File | What it does |
 |---|---|
-| `run.sh <phase>` | the phases of the workflow, one per step |
+| `run.sh <phase>` | the phases of the workflow, one per step (`repro-emqx`: the reproduction job) |
 | `owner-sudo-step.sh`, `.sha256` | the owner block (byte-identical to the one in the owner's instructions) |
 | `ptypaste.py` | the terminal: pastes the block into an interactive shell of the second account like xterm.js does |
 | `dryrun_gate.py` | the procedure's "the dry run must print exactly this" rule for EMQX and Nextcloud |
