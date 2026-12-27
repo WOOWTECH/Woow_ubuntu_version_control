@@ -62,7 +62,7 @@ class CiScopeTests(unittest.TestCase):
         self.release = build.load_release()
         source = Path(self.tmp.name) / 'systemd-user.pam'
         source.write_text('@include common-account\nsession optional pam_systemd.so\n')
-        patcher = mock.patch.object(build, 'USER_MANAGER_PAM_SOURCE', str(source))
+        patcher = mock.patch.object(build, 'USER_MANAGER_PAM_SOURCES', (str(source),))
         patcher.start()
         self.addCleanup(patcher.stop)
 

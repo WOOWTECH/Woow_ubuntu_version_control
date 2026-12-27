@@ -312,7 +312,8 @@ class RecordingRunner:
         return subprocess.CompletedProcess(args, 0, out, '')
 
 
-# /etc/pam.d/systemd-user as Ubuntu 24.04 ships it (Debian packaging: account checks from common-account)
+# /usr/lib/pam.d/systemd-user as Ubuntu 24.04 ships it: Debian's debian/extra/pam.d/systemd-user (systemd
+# 255.4), account checks from common-account; no copy in /etc/pam.d
 SYSTEMD_USER_PAM = '''# This file is part of systemd.
 #
 # Used by systemd --user instances.
@@ -324,17 +325,21 @@ session  required pam_selinux.so nottys open
 session  required pam_loginuid.so
 session  required pam_limits.so
 @include common-session-noninteractive
-session optional pam_systemd.so
+session  optional pam_keyinit.so force revoke
+session  optional pam_systemd.so
 '''
 
 
 def hermetic_pam_source(test, module):
-    """install-first-boot reads the build machine's systemd-user PAM file: tests use a fixed copy."""
-    path = Path(test.tmp.name) / 'systemd-user.pam'
-    path.write_text(SYSTEMD_USER_PAM)
-    patcher = mock.patch.object(module, 'USER_MANAGER_PAM_SOURCE', str(path))
+    """install-first-boot reads the build machine's systemd-user PAM file: tests use a fixed copy
+    (a missing local copy in /etc/pam.d, then the vendor file)."""
+    etc = Path(test.tmp.name) / 'etc-pam.d-systemd-user'
+    vendor = Path(test.tmp.name) / 'usr-lib-pam.d-systemd-user'
+    vendor.write_text(SYSTEMD_USER_PAM)
+    patcher = mock.patch.object(module, 'USER_MANAGER_PAM_SOURCES', (str(etc), str(vendor)))
     patcher.start()
     test.addCleanup(patcher.stop)
+    return etc, vendor
 
 
 class BuildTests(unittest.TestCase):
@@ -342,7 +347,7 @@ class BuildTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.release = build.load_release()
-        hermetic_pam_source(self, build)
+        self.pam_etc, self.pam_vendor = hermetic_pam_source(self, build)
 
     def make(self, identity=('c' * 40, False), facts=None, marked=True, runner=None, **kw):
         return build.Build(args(**kw), home=self.tmp.name, release=self.release, identity=identity, runner=runner,
@@ -433,6 +438,7 @@ class BuildTests(unittest.TestCase):
                                return_value=subprocess.CompletedProcess([], 0, 'c' * 40 + '\n', '')):
             self.make(runner=runner).install_first_boot()
         pam = runner.inputs['sudo tee ' + build.USER_MANAGER_PAM]
+        self.assertIn(f'from {self.pam_vendor} ', pam)  # no local copy: the vendor file, as PAM reads it
         self.assertNotIn('@include common-account', pam)
         self.assertIn('\naccount required pam_unix.so no_pass_expiry\n', pam)
         for line in SYSTEMD_USER_PAM.splitlines():
@@ -451,7 +457,14 @@ class BuildTests(unittest.TestCase):
         for text in ('session optional pam_systemd.so\n', '@include common-account\n@include common-account\n',
                      '# @include common-account\n'):
             with self.assertRaises(build.lib.Refusal):
-                build.user_manager_pam(text)
+                build.user_manager_pam(text, 'systemd-user')
+        # a local copy in /etc/pam.d is what PAM reads, so it is the source; none at all is refused
+        self.pam_etc.write_text('@include common-account\nsession optional pam_systemd.so\n')
+        self.assertEqual(build.user_manager_pam_source(), str(self.pam_etc))
+        self.pam_etc.unlink()
+        self.pam_vendor.unlink()
+        with self.assertRaises(build.lib.Refusal):
+            build.user_manager_pam_source()
 
     def test_plan_has_the_canary_before_verification(self):
         order = [row['id'] for row in self.make().view()['steps']]
