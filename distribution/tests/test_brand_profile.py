@@ -79,6 +79,31 @@ class BrandMaterialSafety(unittest.TestCase):
         self.assertEqual(woow['base_lock_sha256'], apporo['base_lock_sha256'])
         self.assertFalse(self.state.exists())
 
+    def test_feature_profile_id_and_its_old_alias_select_the_current_profile(self):
+        self.assertEqual(brands.FEATURE_PROFILE, 'appliance-x86_64')
+        self.assertTrue((ROOT / 'profiles' / (brands.FEATURE_PROFILE + '.json')).is_file())
+        self.assertEqual(json.loads((ROOT / 'profiles' / (brands.FEATURE_PROFILE + '.json')).read_text())['id'],
+                         brands.FEATURE_PROFILE)
+        for brand in brands.BRANDS:  # the shipped brand profiles use the current id, not the alias
+            self.assertEqual(json.loads((ROOT / 'brands' / (brand + '.json')).read_text())['feature_profile'],
+                             brands.FEATURE_PROFILE)
+        self.assertEqual(len(brands.FEATURE_PROFILE_ALIASES), 1)
+        path = self.dist / 'brands/apporo.json'
+        for written in (brands.FEATURE_PROFILE, *brands.FEATURE_PROFILE_ALIASES):
+            with self.subTest(written=written):
+                data = json.loads(path.read_text())
+                data['feature_profile'] = written
+                path.write_text(json.dumps(data))
+                self.assertEqual(brands.profile('apporo')['feature_profile'], brands.FEATURE_PROFILE)
+                self.assertEqual(self.select('apporo')['feature_profile'], brands.FEATURE_PROFILE)
+        for written in ('other-x86_64', brands.FEATURE_PROFILE.upper(), None, ['appliance-x86_64']):
+            with self.subTest(written=written):
+                data = json.loads(path.read_text())
+                data['feature_profile'] = written
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, 'Unsupported brand profile'):
+                    self.select('apporo')
+
     def test_unknown_brand_and_function_overrides_are_rejected(self):
         with self.assertRaises(ValueError):
             self.select('../apporo')

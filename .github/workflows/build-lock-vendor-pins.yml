@@ -1,0 +1,198 @@
+name: Build lock vendor pins
+# Real runs for release 2026.12.27-rc1 on throwaway GitHub runners, public sources only:
+# - nodejs-20: the NodeSource pin of provenance.json against the vendor's signed index, then
+#   build.py's own vendor-nodejs step installs it, and the pinned Cockpit gateway starts on it;
+# - cli-lockfiles: the committed Claude Code and Codex npm lockfiles are regenerated from their
+#   package.json with the native installer's Node.js and must be byte-identical; npm ci from them
+#   installs the release versions and refuses a changed integrity;
+# - mutation-check: each follow-up change of this branch, undone in a scratch copy, fails its tests.
+# Logs only: no artifacts, no secrets, nothing from any other machine.
+on:
+  push:
+    branches: [feat/build-from-release-lock-20261227]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  nodejs-20:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PROVENANCE: distribution/releases/2026.12.27-rc1/provenance.json
+    steps:
+      - uses: actions/checkout@v4
+      - name: Signing key fingerprint, InRelease signature and the Packages entry against provenance.json
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/nodesource"
+          mkdir -p "$dir/gnupg"
+          chmod 700 "$dir/gnupg"
+          pin() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]))["vendor_packages"]["packages"]["nodejs"]
+          for key in sys.argv[2].split("."): d = d[key]
+          print(d)' "$PROVENANCE" "$1"; }
+          repository="$(pin apt_index.repository)"
+          fingerprint="$(pin apt_index.signing_key.fingerprint)"
+          curl -fsSL --proto '=https' -o "$dir/key.asc" "$(pin apt_index.signing_key.url)"
+          curl -fsSL --proto '=https' -o "$dir/InRelease" "$(pin apt_index.in_release.url)"
+          curl -fsSL --proto '=https' -o "$dir/Packages" "$repository/dists/$(pin apt_index.suite)/$(pin apt_index.packages_index.path)"
+          echo "key file sha256 $(sha256sum < "$dir/key.asc" | cut -d' ' -f1) (recorded $(pin apt_index.signing_key.sha256))"
+          gpg --batch --homedir "$dir/gnupg" --dearmor < "$dir/key.asc" > "$dir/keyring.gpg"
+          found="$(gpg --batch --homedir "$dir/gnupg" --with-colons --show-keys "$dir/keyring.gpg" | awk -F: '$1 == "fpr" {print $10; exit}')"
+          echo "primary key fingerprint $found"
+          test "$found" = "$fingerprint"
+          gpgv --keyring "$dir/keyring.gpg" --status-fd 3 --output "$dir/Release" "$dir/InRelease" 3> "$dir/status"
+          signer="$(awk '$2 == "VALIDSIG" {print $NF}' "$dir/status")"
+          echo "InRelease: good signature, primary key $signer"
+          test "$signer" = "$fingerprint"
+          python3 -I distribution/ci/build-lock/check-vendor-index.py --provenance "$PROVENANCE" --package nodejs \
+            --release-text "$dir/Release" --packages "$dir/Packages" --in-release "$dir/InRelease"
+      - name: What the runner has before the step
+        run: |
+          dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n' nodejs npm 2>/dev/null || echo 'no nodejs or npm package'
+          ls -l /usr/bin/node /usr/bin/npm 2>/dev/null || echo 'no /usr/bin/node or /usr/bin/npm'
+      - name: build.py step vendor-nodejs, for real (fetch-verified.py, apt-get install, staged file removed)
+        run: python3 -I distribution/ci/build-lock/run-vendor-step.py vendor-nodejs --i-am-a-throwaway-ci-runner
+      - name: Installed package, /usr/bin/node, npm, and what woow-release.py makes of it
+        run: |
+          set -euo pipefail
+          installed="$(dpkg-query -W -f='${Version} ${Architecture} ${db:Status-Status}' nodejs)"
+          echo "nodejs $installed"
+          test "$installed" = '20.20.2-1nodesource1 amd64 installed'
+          test "$(/usr/bin/node --version)" = v20.20.2
+          test "$(env PATH=/usr/bin:/bin npm --version)" = 10.8.2
+          test ! -e "$HOME/.cache/woow-image/downloads/nodejs_20.20.2-1nodesource1_amd64.deb"
+          python3 -I - <<'PY'
+          import importlib.util
+          spec = importlib.util.spec_from_file_location('woow_release', 'distribution/installer/woow-release.py')
+          release = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(release)
+          assert release.public_node_problem() is None, release.public_node_problem()
+          assert release.vendor_nodejs_installed() is True
+          packages = release.platform_apt_packages(release.vendor_nodejs_installed())
+          assert 'nodejs' not in packages and 'npm' not in packages, packages
+          print('woow-release.py: cloudflare entrance node check passes; platform leaves out nodejs and npm')
+          print(' '.join(packages))
+          PY
+      - name: apt keeps this nodejs when the platform step installs its Ubuntu packages (simulation only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq || echo 'apt-get update reported a problem; simulating with the lists the runner has'
+          packages="$(python3 -I -c 'import importlib.util; s = importlib.util.spec_from_file_location("r", "distribution/installer/woow-release.py"); r = importlib.util.module_from_spec(s); s.loader.exec_module(r); print(" ".join(r.platform_apt_packages(True)))')"
+          # shellcheck disable=SC2086  # one word per package
+          sudo apt-get install -s -y $packages > "$RUNNER_TEMP/platform-simulation.txt"
+          grep -E '^(Inst|Remv|Conf) nodejs ' "$RUNNER_TEMP/platform-simulation.txt" && { echo 'the platform packages would replace nodejs'; exit 1; }
+          echo 'platform packages: nodejs 20.20.2-1nodesource1 stays'
+          echo 'For comparison, with Ubuntu npm as the earlier platform list had it:'
+          sudo apt-get install -s -y npm 2>&1 | grep -E '^(Inst|Remv) (nodejs|npm) |^E: ' || true
+      - name: The pinned Cockpit public gateway starts on /usr/bin/node
+        run: |
+          set -euo pipefail
+          commit="$(python3 -I -c 'import json; print(json.load(open("distribution/releases/2026.12.27-rc1/lock.json"))["sources"]["Woow_cockpit"])')"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/gateway.mjs" \
+            "https://raw.githubusercontent.com/WOOWTECH/Woow_cockpit/$commit/pi-web-integration/gateway.mjs"
+          echo "Woow_cockpit $commit pi-web-integration/gateway.mjs sha256 $(sha256sum < "$RUNNER_TEMP/gateway.mjs" | cut -d' ' -f1)"
+          /usr/bin/node --check "$RUNNER_TEMP/gateway.mjs"
+          env PI_GATEWAY_BIND=127.0.0.1 PI_GATEWAY_HOST=127.0.0.1 PI_GATEWAY_PORT=19095 \
+            PI_GATEWAY_PUBLIC_ORIGIN=https://console.example.com \
+            /usr/bin/node "$RUNNER_TEMP/gateway.mjs" > "$RUNNER_TEMP/gateway.log" 2>&1 &
+          gateway=$!
+          for _ in $(seq 1 30); do
+            grep -q 'listening' "$RUNNER_TEMP/gateway.log" && break
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/gateway.log"
+          code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19095/ || true)"
+          echo "HTTP status from the gateway (no Cockpit or Pi Web behind it on this runner): $code"
+          kill "$gateway"
+          grep -q 'Pi Web gateway listening' "$RUNNER_TEMP/gateway.log"
+          test "$code" != 000
+
+  cli-lockfiles:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: The native installer's Node.js (version and sha256 from lib/pins.sh at the locked commit)
+        run: |
+          set -euo pipefail
+          commit="$(python3 -I -c 'import json; print(json.load(open("distribution/releases/2026.12.27-rc1/lock.json"))["sources"]["Woow_native_os_pi_agent"])')"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/pins.sh" \
+            "https://raw.githubusercontent.com/WOOWTECH/Woow_native_os_pi_agent/$commit/lib/pins.sh"
+          version="$(sed -n 's/^PIN_NODE_VERSION=\([0-9][0-9.]*\).*/\1/p' "$RUNNER_TEMP/pins.sh")"
+          sha="$(sed -n 's/^PIN_NODE_SHA256_linux_x64=\([0-9a-f]\{64\}\).*/\1/p' "$RUNNER_TEMP/pins.sh")"
+          echo "Woow_native_os_pi_agent $commit pins Node.js $version ($sha)"
+          test -n "$version" && test -n "$sha"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/node.tar.xz" "https://nodejs.org/dist/v$version/node-v$version-linux-x64.tar.xz"
+          echo "$sha  $RUNNER_TEMP/node.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/node"
+          tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$RUNNER_TEMP/node" --strip-components=1
+          echo "NATIVE_NODE=$RUNNER_TEMP/node/bin" >> "$GITHUB_ENV"
+      - name: Regenerate each lockfile from its committed package.json (public registry, no npm config)
+        run: |
+          set -euo pipefail
+          export PATH="$NATIVE_NODE:/usr/bin:/bin"
+          echo "node $(node --version), npm $(npm --version)"
+          for cli in claude codex; do
+            work="$RUNNER_TEMP/regenerate/$cli"
+            mkdir -p "$work" "$RUNNER_TEMP/home-$cli"
+            cp "distribution/releases/2026.12.27-rc1/native-clis/$cli/package.json" "$work/"
+            (cd "$work" && env HOME="$RUNNER_TEMP/home-$cli" npm_config_cache="$RUNNER_TEMP/cache-$cli" \
+              npm_config_userconfig=/dev/null npm_config_globalconfig=/dev/null \
+              npm install --package-lock-only --ignore-scripts --no-audit --no-fund)
+            for file in package.json package-lock.json; do
+              if cmp "distribution/releases/2026.12.27-rc1/native-clis/$cli/$file" "$work/$file"; then
+                echo "$cli/$file: byte-identical ($(sha256sum < "$work/$file" | cut -d' ' -f1))"
+              else
+                diff -u "distribution/releases/2026.12.27-rc1/native-clis/$cli/$file" "$work/$file" || true
+                exit 1
+              fi
+            done
+          done
+      - name: npm ci from the committed files installs the release versions; a changed integrity installs nothing
+        run: |
+          set -euo pipefail
+          export PATH="$NATIVE_NODE:/usr/bin:/bin"
+          python3 -I - "$RUNNER_TEMP" <<'PY'
+          import json, os, pathlib, shutil, subprocess, sys
+          temp = pathlib.Path(sys.argv[1])
+          release = pathlib.Path('distribution/releases/2026.12.27-rc1')
+          pins = json.loads((release / 'provenance.json').read_text())['native']['cli_pins']['packages']
+          env = {'PATH': os.environ['PATH'], 'npm_config_userconfig': '/dev/null', 'npm_config_globalconfig': '/dev/null'}
+          for name, pin in sorted(pins.items()):
+              prefix = temp / 'ci' / name
+              prefix.mkdir(parents=True)
+              for key in ('package_json', 'package_lock'):
+                  shutil.copyfile(release / pin[key]['path'], prefix / pathlib.Path(pin[key]['path']).name)
+              subprocess.run(['npm', 'ci', '--prefix', str(prefix), '--no-audit', '--no-fund'], check=True,
+                             env=dict(env, HOME=str(temp / ('home-ci-' + name)), npm_config_cache=str(temp / ('cache-ci-' + name))))
+              out = subprocess.run([str(prefix / 'node_modules/.bin' / pin['bin']), '--version'], capture_output=True,
+                                   text=True, env=env, timeout=120)
+              print(f'{name}: npm ci installed; --version: {out.stdout.strip()}')
+              assert out.returncode == 0 and pin['version'] in out.stdout, out
+              changed = temp / 'tampered' / name
+              changed.mkdir(parents=True)
+              shutil.copyfile(release / pin['package_json']['path'], changed / 'package.json')
+              lock = (release / pin['package_lock']['path']).read_text()
+              integrity = pin['integrity']
+              assert lock.count(integrity) == 1
+              flipped = integrity[:20] + ('A' if integrity[20] != 'A' else 'B') + integrity[21:]
+              (changed / 'package-lock.json').write_text(lock.replace(integrity, flipped))
+              result = subprocess.run(['npm', 'ci', '--prefix', str(changed), '--no-audit', '--no-fund'],
+                                      capture_output=True, text=True,
+                                      env=dict(env, HOME=str(temp / ('home-t-' + name)), npm_config_cache=str(temp / ('cache-t-' + name))))
+              tail = (result.stdout + result.stderr).strip().splitlines()[-3:]
+              print(f'{name}: changed integrity: exit {result.returncode}; ' + ' | '.join(tail))
+              assert result.returncode != 0 and 'EINTEGRITY' in result.stdout + result.stderr
+              assert not (changed / 'node_modules' / pin['package']).exists()
+          PY
+
+  mutation-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Undo each follow-up change in a scratch copy; its tests must fail
+        run: python3 -I distribution/ci/build-lock/mutation-check.py

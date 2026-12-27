@@ -19,7 +19,7 @@ spec.loader.exec_module(r)
 def unconfigured_profile(brand):
     """An explicit legacy/pending fixture; never depends on production pins."""
     return {'schema_version': 1, 'id': brand, 'display_name': brand,
-            'feature_profile': 'openclaw-x86_64', 'material_lock': None}
+            'feature_profile': r.brands.FEATURE_PROFILE, 'material_lock': None}
 
 
 class BrandIntegration(unittest.TestCase):
@@ -243,7 +243,11 @@ class BrandIntegration(unittest.TestCase):
                    {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com'},
                    {'mode': 'vpn', 'cockpit_origin': 'https://console.example.com', 'vpn_origin': 'https://x.example',
                     'tailnet_label': 7},
-                   ['cloudflare'], 'not json']
+                   ['cloudflare'], 'not json',
+                   # a mode that is no text is refused like an unknown one (never a TypeError)
+                   {'mode': ['vpn'], 'cockpit_origin': 'https://console.example.com'},
+                   {'mode': {'vpn': 1}, 'cockpit_origin': 'https://console.example.com'},
+                   {'mode': 7, 'cockpit_origin': 'https://console.example.com'}]
             for data in bad:
                 path.write_text(data if isinstance(data, str) else json.dumps(data))
                 with self.subTest(data=data), self.assertRaises(SystemExit):
@@ -268,6 +272,30 @@ class BrandIntegration(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     r.pwa_mode(entrance, deployed, receipt)
 
+    def test_a_broken_pwa_receipt_stops_with_a_clear_message_unless_the_device_chose_a_mode(self):
+        vpn = {'mode': 'vpn', 'cockpit_origin': 'https://c.example.com', 'vpn_origin': 'https://d.example.ts.net'}
+        with tempfile.TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / 'pi-web-mode.json'
+            broken = {'not json': '{"mode": "vpn"', 'a list': '["vpn"]', 'a text': '"vpn"',
+                      'mode is a list': json.dumps({'schema': 1, 'mode': ['vpn']}),
+                      'unknown mode': json.dumps({'schema': 1, 'mode': 'lan'}), 'no mode': '{}'}
+            for case, text in broken.items():
+                receipt.write_text(text)
+                with self.subTest(case=case):
+                    with self.assertRaises(SystemExit) as stopped:
+                        r.pwa_mode(None, None, receipt)
+                    self.assertIn('is not a PWA receipt', str(stopped.exception))
+                    self.assertIn('Nothing was changed', str(stopped.exception))
+                    # the device's own entrance decides; the receipt is not needed then
+                    self.assertEqual(r.pwa_mode(vpn, 'vpn', receipt), 'vpn')
+                    self.assertEqual(r.pwa_mode(vpn, None, receipt), 'vpn')
+            target = Path(tmp) / 'elsewhere.json'
+            target.write_text(json.dumps({'schema': 1, 'mode': 'cloudflare'}))
+            receipt.unlink()
+            receipt.symlink_to(target)
+            with self.assertRaises(SystemExit):
+                r.pwa_mode(None, None, receipt)
+
     def test_vpn_proxy_runs_on_the_locked_pwa_image_by_id(self):
         pwa = r.LOCK['containers']['woow-cockpit-pwa']
         tag = next(t for t in r.LOCK['images'][pwa['image_id']]['tags'] if '@' not in t)
@@ -282,9 +310,11 @@ class BrandIntegration(unittest.TestCase):
             self.assertEqual(re.findall(r'^Image=(.+)$', installed, re.M), [pwa['image']])
             self.assertEqual(re.findall(r'^Pull=(.+)$', installed, re.M), ['never'])
             self.assertEqual(installed.replace('Image=' + pwa['image'] + '\nPull=never', 'Image=' + tag), source.read_text())
+            # restart (which also starts a stopped proxy): a running proxy must pick up the new unit and the
+            # vpn-nginx.conf deploy.py just replaced (the container mounts that file)
             self.assertEqual([[str(a) for a in c.args[0]] for c in command.call_args_list],
                              [['systemctl', '--user', 'daemon-reload'],
-                              ['systemctl', '--user', 'start', 'woow-pi-vpn-proxy.service']])
+                              ['systemctl', '--user', 'restart', 'woow-pi-vpn-proxy.service']])
             for text in (unit.format('docker.io/library/nginx:latest'),
                          unit.format(tag).replace('ContainerName=woow-pi-vpn-proxy', 'ContainerName=other')):
                 source.write_text(text)
@@ -327,6 +357,20 @@ class BrandIntegration(unittest.TestCase):
                 status = r.pi_entrance_status()
                 self.assertEqual(status['passed'], passed, status)
         self.assertNotIn('woowtech-piweb-gateway.service', inspect.getsource(r.verify))
+
+    def test_verify_reports_a_broken_entrance_file_instead_of_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'pi-entrance.json'
+            path.write_text(json.dumps({'mode': ['vpn'], 'cockpit_origin': 'https://console.example.com'}))
+            with patch.object(r, 'PI_ENTRANCE', path), patch.object(r, 'deployed_pi_mode', return_value=None), \
+                    patch.object(r, 'unit_active', return_value=False):
+                status = r.pi_entrance_status()
+            self.assertEqual(status['passed'], False)
+            self.assertIn('is not a valid Pi entrance', status['error'])
+        for error in (TypeError('unhashable'), ValueError('bad'), OSError('io')):
+            with self.subTest(error=type(error).__name__), patch.object(r, 'pi_entrance', side_effect=error), \
+                    patch.object(r, 'unit_active', return_value=False):
+                self.assertEqual(r.pi_entrance_status(), {'passed': False, 'error': str(error)})
 
     def test_presentation_checks_reject_pwa_entrance_unit_and_brand_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -406,6 +450,10 @@ class BrandIntegration(unittest.TestCase):
                 (pwa / 'pi-web-mode.json').write_text(json.dumps({'schema': 1, 'mode': 'cloudflare'}))
                 with self.assertRaises(ValueError):
                     check()
+                for text in ('["vpn"]', '"vpn"', '{"mode": "vpn"'):  # reported (ValueError), never an AttributeError
+                    (pwa / 'pi-web-mode.json').write_text(text)
+                    with self.subTest(receipt=text), self.assertRaises(ValueError):
+                        check()
 
     def test_brand_action_runs_full_runtime_verification_and_propagates_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -506,6 +554,9 @@ class BrandIntegration(unittest.TestCase):
                     report = save.call_args.args[1]
                     self.assertEqual(report['runtime_passed'], correct_image)
                     self.assertEqual(report['passed'], correct_image and mode == 'production')
+                    # the release's Node.js is reported, never required (this fixture has none installed)
+                    self.assertEqual(report['vendor_packages'],
+                                     {'nodejs': {'version': None, 'release': r.VENDOR_NODEJS['version'], 'matches': False}})
 
 
 if __name__ == '__main__':

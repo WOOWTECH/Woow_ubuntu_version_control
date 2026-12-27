@@ -591,15 +591,42 @@ def http_status(url, timeout=15):
         return type(error).__name__
 
 
+def release_cli_pins(ctx, image):
+    """The CLI versions the release's provenance.json pins (native.cli_pins), read from the service account's
+    repository copy at the build commit; {} when the release pins none, None when it cannot be read."""
+    release, repo = image.get('release'), image.get('user_repo')
+    if not (isinstance(release, str) and re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z._-]*', release) and
+            isinstance(repo, str) and re.fullmatch(r'[0-9A-Za-z._/-]+', repo) and
+            not repo.startswith('/') and '..' not in repo.split('/')):
+        return None
+    path = ctx.home / repo / 'distribution/releases' / release / 'provenance.json'
+    try:
+        packages = lib.load_json(path).get('native', {}).get('cli_pins', {}).get('packages', {}) if path.is_file() else None
+        return None if packages is None else {name: pin['version'] for name, pin in packages.items()}
+    except (ValueError, OSError, AttributeError, KeyError, TypeError):
+        return None
+
+
 def native_cli_versions(ctx, report):
     """Claude Code and Codex on the device are the release's versions, which build.py records in image.json.
 
     The pinned native installer brings its own older pins; woow-release.py native replaces them with the
-    release versions from committed npm lockfiles, at the build and again at first boot.
+    release versions from committed npm lockfiles, at the build and again at first boot. A record that
+    is missing or differs from the release's provenance.json fails: the versions are never taken from
+    the image alone.
     """
     meta = lib.under(ctx.root, 'etc/woow-image/image.json')
-    pins = (lib.load_json(meta).get('native_clis') or {}) if meta.is_file() else {}
+    image = lib.load_json(meta) if meta.is_file() else {}
+    image = image if isinstance(image, dict) else {}
+    pins = image.get('native_clis') if isinstance(image.get('native_clis'), dict) else {}
     pins = {name: version for name, version in pins.items() if re.fullmatch(r'[a-z]+', str(name))}
+    release = release_cli_pins(ctx, image)
+    if release and pins != release:
+        listed = ', '.join(f'{name} {version}' for name, version in sorted(release.items()))
+        report.add('native-cli-versions', 'fail',
+                   f'image.json records {"other native CLI versions" if pins else "no native CLI versions"}; '
+                   f'release {image.get("release")} pins {listed}')
+        return
     if not pins:
         report.add('native-cli-versions', 'warn', 'image.json records no native CLI versions')
         return

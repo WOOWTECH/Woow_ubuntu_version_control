@@ -73,7 +73,7 @@ python3 distribution/installer/woow-release.py apply --brand apporo \
 
 installer 不覆寫既有 `schedule.json`、`retention.json`、排程 state、archives 或 keys；沒有 schedule 設定時預設關閉排程備份。既有啟用排程會由 timer 繼續檢查並依設定執行。timer 狀態已用固定來源函式與記憶體 runner 重現，未操作主機服務。這次不新增備份引擎 overlay，也不更改兩品牌的排程行為。
 
-既有 overlays 仍相容：held-package 判斷與備份 tools/order 41 已在上游，兩個補丁會直接返回；PWA 的唯一 Image 與固定 ContainerName 仍可鎖定版本鎖的 image ID／`Pull=never`。Pi 入口改由固定的 deploy.py 安裝，不再改寫 gateway unit 或替換 Node 路徑；cloudflare 模式需要設備的 `/usr/bin/node` 為 20 以上。既有資料路徑、服務 ID、Secrets 和容器映像鎖未因品牌改名。
+既有 overlays 仍相容：held-package 判斷與備份 tools/order 41 已在上游，兩個補丁會直接返回；PWA 的唯一 Image 與固定 ContainerName 仍可鎖定版本鎖的 image ID／`Pull=never`。Pi 入口改由固定的 deploy.py 安裝，不再改寫 gateway unit 或替換 Node 路徑；cloudflare 模式需要設備的 `/usr/bin/node` 為 20 以上，母片由建置步驟 `vendor-nodejs` 安裝版本鎖記錄的 NodeSource nodejs 20.20.2-1nodesource1（`provenance.json` 的 `vendor_packages`）。既有資料路徑、服務 ID、Secrets 和容器映像鎖未因品牌改名。
 
 ## 品牌切回與回退範圍
 

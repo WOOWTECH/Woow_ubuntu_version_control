@@ -976,6 +976,42 @@ class DynamicNativeCliTests(unittest.TestCase):
         write(self.root, 'etc/woow-image/image.json', json.dumps({'native_clis': {'../../bin/sh': '1.0.0'}}))
         self.assertEqual(self.checks()['native-cli-versions']['status'], 'warn')
 
+    def test_a_missing_or_other_record_fails_when_the_release_pins_cli_versions(self):
+        # The release's provenance.json in the service account's repository copy is the reference, not image.json.
+        repo = '.local/share/woow-image/repo'
+        provenance = f'home/woow/{repo}/distribution/releases/2026.12.27-rc1/provenance.json'
+        pins = {'claude': {'version': '2.1.346'}, 'codex': {'version': '0.177.4'}}
+        write(self.root, provenance, json.dumps({'native': {'cli_pins': {'packages': pins}}}))
+        image = {'release': '2026.12.27-rc1', 'user_repo': repo}
+        good = {'claude': '2.1.346', 'codex': '0.177.4'}
+        write(self.root, 'etc/woow-image/image.json', json.dumps(image))
+        check = self.checks(good)['native-cli-versions']
+        self.assertEqual((check['status'], check['detail']),
+                         ('fail', 'image.json records no native CLI versions; release 2026.12.27-rc1 pins '
+                                  'claude 2.1.346, codex 0.177.4'))
+        for recorded in ({'claude': '2.1.296', 'codex': '0.162.1'}, {'claude': '2.1.346'}, {'native_clis': 'x'}):
+            write(self.root, 'etc/woow-image/image.json', json.dumps(dict(image, native_clis=recorded)))
+            with self.subTest(recorded=recorded):
+                check = self.checks(good)['native-cli-versions']
+                self.assertEqual(check['status'], 'fail')
+                self.assertIn('release 2026.12.27-rc1 pins claude 2.1.346, codex 0.177.4', check['detail'])
+        write(self.root, 'etc/woow-image/image.json', json.dumps(dict(image, native_clis=good)))
+        check = self.checks(good)['native-cli-versions']
+        self.assertEqual((check['status'], check['detail']), ('pass', 'claude 2.1.346, codex 0.177.4'))
+        self.assertEqual(self.checks(dict(good, claude='2.1.296'))['native-cli-versions']['status'], 'fail')
+        # a release that pins no CLI keeps the installer's own: no record is only a warning then
+        write(self.root, provenance, json.dumps({'native': {}}))
+        write(self.root, 'etc/woow-image/image.json', json.dumps(image))
+        self.assertEqual(self.checks()['native-cli-versions']['status'], 'warn')
+        # the provenance path is built from image.json only with plain names: each of these would reach the
+        # same provenance.json, but is not read (no record is then only a warning, as before)
+        write(self.root, provenance, json.dumps({'native': {'cli_pins': {'packages': pins}}}))
+        for changed in ({'release': '../releases/2026.12.27-rc1'}, {'user_repo': str(self.root / 'home/woow' / repo)},
+                        {'user_repo': repo + '/../repo'}):
+            write(self.root, 'etc/woow-image/image.json', json.dumps(dict(image, **changed)))
+            with self.subTest(changed=changed):
+                self.assertEqual(self.checks()['native-cli-versions']['status'], 'warn')
+
 
 if __name__ == '__main__':
     unittest.main()

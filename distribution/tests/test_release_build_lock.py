@@ -161,7 +161,7 @@ class NativeClis(unittest.TestCase):
                         self.assertTrue(package['resolved'].startswith('https://registry.npmjs.org/'), path)
                         self.assertRegex(package['integrity'], r'^sha512-[A-Za-z0-9+/]{86}==$')
 
-    def fake_npm(self, version, musl=True, binary_version=None):
+    def fake_npm(self, version, musl=True, binary_version=None, needs_native_node=False):
         def command(args, **kwargs):
             args = [str(a) for a in args]
             self.calls.append(args)
@@ -173,7 +173,12 @@ class NativeClis(unittest.TestCase):
                     (package / 'package.json').write_text(json.dumps({'version': version}))
                     binary = prefix / 'node_modules/.bin' / pin['bin']
                     binary.parent.mkdir(parents=True)
-                    binary.write_text('#!/bin/sh\necho "' + (binary_version or version) + ' (fake)"\n')
+                    answer = 'echo "' + (binary_version or version) + ' (fake)"'
+                    if needs_native_node:  # like '#!/usr/bin/env node': only works with the native node first on PATH
+                        node = Path(args[0]).parent
+                        answer = ('case "$PATH" in "' + str(node) + ':"*) ' + answer + ';; '
+                                  '*) echo "env: node: No such file or directory" >&2; exit 127;; esac')
+                    binary.write_text('#!/bin/sh\n' + answer + '\n')
                     binary.chmod(0o755)
                     if musl:
                         (prefix / 'node_modules/@scope/pkg-linux-x64-musl').mkdir(parents=True)
@@ -194,6 +199,17 @@ class NativeClis(unittest.TestCase):
                 self.assertEqual((prefix / 'package-lock.json').read_bytes(), (release / pin['package_lock']['path']).read_bytes())
                 self.assertEqual((prefix / 'package.json').read_bytes(), (release / pin['package_json']['path']).read_bytes())
                 self.assertFalse((prefix / 'node_modules/@scope/pkg-linux-x64-musl').exists())
+                self.assertIn(f'{name} {pin["version"]} installed', log.getvalue())
+
+    def test_the_installed_cli_is_asked_for_its_version_with_the_native_node_first_on_path(self):
+        # codex starts with '#!/usr/bin/env node'; the system may have no node at all (or an older one)
+        for name, pin in r.NATIVE_CLIS.items():
+            with self.subTest(cli=name), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}):
+                root, log = Path(tmp) / 'pi-agent', io.StringIO()
+                self.calls = []
+                with patch.object(r, 'run', side_effect=self.fake_npm(pin['version'], needs_native_node=True)):
+                    r.install_native_clis(log, {name: pin}, root)
                 self.assertIn(f'{name} {pin["version"]} installed', log.getvalue())
 
     def test_a_changed_lockfile_or_a_wrong_result_stops_the_native_step(self):
@@ -241,10 +257,16 @@ class NativeClis(unittest.TestCase):
         script = DIST / 'installer/patch-native-startup.py'
         old = 'const result = await run(command, args, { env, timeoutMs: 5_000 });'
         upstream = 'const result = await run(command, args, { env, timeoutMs: probeTimeoutMs(env) });'
+        thirty = 'export const PROBE_TIMEOUT_MS = 30_000;\n'
         cases = {'0.3.31': (old, '', 'release-overlay'),
-                 '0.3.51-antigravity.0': (upstream, 'export const PROBE_TIMEOUT_MS = 30_000;\n', 'upstream-default'),
+                 '0.3.51-antigravity.0': (upstream, thirty, 'upstream-default'),
                  '0.3.52': (upstream, 'export const PROBE_TIMEOUT_MS = 5_000;\n', None),
+                 # the same two lines in a plugin nobody reviewed are refused too
+                 '0.3.53': (upstream, thirty, None),
+                 '0.3.51': (upstream, thirty, None),
                  '0.4.0': (old, '', None)}
+        # the reviewed version is the plugin the release's native installer pins
+        self.assertEqual(PROVENANCE['native']['pi_omnigent_plugin'], '0.3.51-antigravity.0')
         for version, (probe, common, source) in cases.items():
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp)
@@ -357,13 +379,75 @@ class PiEntrance(unittest.TestCase):
             for mode in ('cloudflare', 'vpn'):
                 state.write_text(json.dumps({'schema': 1, 'mode': mode, 'cockpit_origin': 'https://c.example.com'}))
                 self.assertEqual(r.deployed_pi_mode(state), mode)
-            for text in (json.dumps({'schema': 1, 'mode': 'lan'}), '[]', 'not json'):
+            for text in (json.dumps({'schema': 1, 'mode': 'lan'}), '[]', 'not json',
+                         json.dumps({'schema': 1, 'mode': ['vpn']})):  # a mode that is no text: never a TypeError
                 state.write_text(text)
                 with self.subTest(text=text), self.assertRaises(SystemExit):
                     r.deployed_pi_mode(state)
                 with self.subTest(text=text), patch.object(r, 'PI_MODE_STATE', state), \
                         patch.object(r, 'pi_entrance', return_value=None):
                     self.assertFalse(r.pi_entrance_status()['passed'])  # verify reports it, never stops
+
+
+class NodeJs20(unittest.TestCase):
+    """The release's Node.js 20 (provenance.json vendor_packages), which the golden-image build installs first."""
+
+    def test_the_installer_reads_the_release_pin(self):
+        self.assertEqual(r.VENDOR_NODEJS, PROVENANCE['vendor_packages']['packages']['nodejs'])
+        self.assertEqual(r.VENDOR_NODEJS['version'], '20.20.2-1nodesource1')
+        self.assertEqual(set(r.UBUNTU_NODE_PACKAGES), {'nodejs', 'npm'})
+        self.assertTrue(set(r.UBUNTU_NODE_PACKAGES) <= set(r.PLATFORM_APT_PACKAGES))
+
+    def dpkg(self, answer, returncode=0):
+        def command(args, **kwargs):
+            self.assertEqual(args, ['dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', 'nodejs'])
+            return subprocess.CompletedProcess(args, returncode, answer, '')
+        return command
+
+    def test_only_the_installed_release_package_counts(self):
+        cases = {'installed 20.20.2-1nodesource1': True,
+                 'installed 18.19.1+dfsg-6ubuntu5': False,     # Ubuntu's nodejs
+                 'installed 20.20.1-1nodesource1': False,      # another Node.js 20
+                 'config-files 20.20.2-1nodesource1': False,   # removed, only its configuration is left
+                 'installed ': False, '': False}
+        for answer, expected in cases.items():
+            with self.subTest(answer=answer), patch.object(r.subprocess, 'run', side_effect=self.dpkg(answer)):
+                self.assertIs(r.vendor_nodejs_installed(), expected)
+        with patch.object(r.subprocess, 'run', side_effect=self.dpkg('', returncode=1)):  # not known to dpkg
+            self.assertIs(r.vendor_nodejs_installed(), False)
+            self.assertIsNone(r.installed_version('nodejs'))
+        with patch.object(r.subprocess, 'run', side_effect=AssertionError('no pin, no query')):
+            self.assertIs(r.vendor_nodejs_installed({}), False)
+
+    def test_platform_leaves_ubuntu_nodejs_and_npm_out_only_when_the_release_node_is_installed(self):
+        for answer, pin, ubuntu_node in (('installed 20.20.2-1nodesource1', r.VENDOR_NODEJS, False),
+                                         ('installed 18.19.1+dfsg-6ubuntu5', r.VENDOR_NODEJS, True),
+                                         ('', r.VENDOR_NODEJS, True),
+                                         ('installed 20.20.2-1nodesource1', None, True)):  # a release without the pin
+            with self.subTest(answer=answer, pinned=bool(pin)), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(r, 'VENDOR_NODEJS', pin), patch.object(r, 'STATE', Path(tmp)), \
+                    patch.object(r.subprocess, 'run', side_effect=self.dpkg(answer)), \
+                    patch.object(r, 'output', return_value='service'), patch.object(r, 'run') as command, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                r.platform_install()
+                installs = [[str(a) for a in c.args[0]] for c in command.call_args_list
+                            if [str(a) for a in c.args[0][:4]] == ['sudo', 'apt-get', 'install', '-y']]
+                ubuntu = installs[0][4:]
+                self.assertEqual('nodejs' in ubuntu, ubuntu_node)
+                self.assertEqual('npm' in ubuntu, ubuntu_node)
+                self.assertEqual(set(ubuntu) | {'nodejs', 'npm'}, set(r.PLATFORM_APT_PACKAGES))
+                # the locked platform packages are installed and held as before
+                self.assertEqual(installs[1][4:], [k + '=' + v for k, v in r.LOCK['platform_packages'].items()])
+                self.assertEqual('cannot get a cloudflare Pi entrance' in out.getvalue(), bool(pin) and ubuntu_node)
+
+    def test_the_cloudflare_refusal_names_the_release_package(self):
+        with patch.object(r.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'v18.19.1\n', '')):
+            problem = r.public_node_problem()
+        self.assertIn('nodejs 20.20.2-1nodesource1 from provenance.json vendor_packages', problem)
+        self.assertIn('vendor-nodejs', problem)
+        with patch.object(r, 'VENDOR_NODEJS', None), \
+                patch.object(r.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'v18.19.1\n', '')):
+            self.assertIn('a newer nodejs package', r.public_node_problem())
 
 
 class Materials(unittest.TestCase):

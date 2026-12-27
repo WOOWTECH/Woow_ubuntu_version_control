@@ -17,11 +17,13 @@
       "host-local hand edits are never re-applied by the build: each one becomes a GitHub change or is dropped (status in each host_local_changes entry)",
       "the company commit identity on golden-image tools commit 0fb5f17 (PR #11) is accepted as is; no history rewrite",
       "EMQX in the first image stays at 937ab4b15fb7 plus the exact upstream PR #18 cleanup line (a0f1eac), which the build applies as a recorded backport (backports) until the reference machine is updated and the lock is refreshed",
-      "the Pi entrance on delivered devices uses the pinned Cockpit deploy.py modes (cloudflare or vpn), chosen per device; the legacy LAN and VPN gateway units are not installed"
+      "the Pi entrance on delivered devices uses the pinned Cockpit deploy.py modes (cloudflare or vpn), chosen per device; the legacy LAN and VPN gateway units are not installed",
+      "the image runs Node.js 20 like the reference machine: nodejs 20.20.2-1nodesource1 from the NodeSource apt repository (vendor_packages), installed by the build instead of Ubuntu's nodejs 18, so a cloudflare Pi entrance (deploy.py needs Node.js 20 or later) can be installed; a device still gets no Pi entrance until its pi-entrance.json exists"
     ],
     "open": [
       "default Cockpit brand: woowtech or apporo (both stay supported; the build takes --brand)",
-      "whether the reference machine gets Cockpit 2026.12.27.1, EMQX a28604d21cd9 and Nextcloud 284266aa33c1 before the build"
+      "whether the reference machine gets Cockpit 2026.12.27.1, EMQX a28604d21cd9 and Nextcloud 284266aa33c1 before the build",
+      "RustDesk display on delivered devices: the build wires none, so RustDesk serves the device's own desktop session; the reference machine runs it on a shared headless Xvfb display, which a device would need as a unit or drop-in (follow-up)"
     ]
   },
   "collected": "2026-12-27 (read-only, from the reference machine and public GitHub)",
@@ -37,7 +39,7 @@
       "sources_resolved": 10,
       "gaps": 9
     },
-    "note": "images, containers, platform packages, MCP labels and native assets are the generator output unchanged; the eight unresolved sources and the two MCP builds were resolved by hand as recorded here; the generator does not read RustDesk or Tailscale, so they are recorded by hand under remote_access"
+    "note": "images, containers, platform packages, MCP labels and native assets are the generator output unchanged; the eight unresolved sources and the two MCP builds were resolved by hand as recorded here; the generator does not read RustDesk or Tailscale, so they are recorded by hand under remote_access; the Node.js 20 package is recorded by hand under vendor_packages"
   },
   "proof_methods": {
     "pinned-checkout": "the installed package runs from a clean checkout whose directory name carries the commit",
@@ -56,7 +58,8 @@
     "vendor-digest": "the sha256 the vendor publishes (signed apt metadata, or the GitHub release asset digest) equals the downloaded package",
     "package-md5sums": "the md5sums list inside the vendor package equals the installed package's list, and dpkg --verify reports no changed file",
     "installed-lockfile": "the npm package.json and package-lock.json that the CLI was installed from on the reference machine, committed byte for byte; npm ci installs exactly them and checks every package tarball against its sha512 integrity",
-    "reference-file": "the file the vendor serves is byte-identical to the installed file on the reference machine"
+    "reference-file": "the file the vendor serves is byte-identical to the installed file on the reference machine",
+    "vendor-signed-index": "the size and sha256 are the ones in the vendor's apt Packages index, whose own sha256 is listed in the InRelease file that verifies (gpgv) against the recorded signing key fingerprint"
   },
   "sources": {
     "Woow_cockpit": {
@@ -376,7 +379,52 @@
           "vendor-digest",
           "package-md5sums"
         ],
-        "evidence": "dpkg reports rustdesk 1.5.1 amd64 with no apt origin (installed from the downloaded package). The sha256 is the digest GitHub publishes for the asset and equals the downloaded package. The md5sums list inside that package (95 files) equals the installed list, and dpkg --verify reports no changed file. The other 1.5.1 asset, rustdesk-unattended-wayland, is a different package and does not match."
+        "evidence": "dpkg reports rustdesk 1.5.1 amd64 with no apt origin (installed from the downloaded package). The sha256 is the digest GitHub publishes for the asset and equals the downloaded package. The md5sums list inside that package (95 files) equals the installed list, and dpkg --verify reports no changed file. The other 1.5.1 asset, rustdesk-unattended-wayland, is a different package and does not match.",
+        "display": "The build installs the package and wires no display: RustDesk serves the device's own desktop session. The reference machine runs RustDesk on a shared headless Xvfb display; whether delivered devices get one too (a unit or drop-in) is an open follow-up (decisions.open). desktop-extras installs xvfb and openbox but starts nothing."
+      }
+    }
+  },
+  "vendor_packages": {
+    "decided": "2026-12-27: the first image follows the reference machine, which runs Node.js 20 from the NodeSource apt repository; Ubuntu 24.04 ships nodejs 18 and the pinned Cockpit deploy.py needs Node.js 20 or later for a cloudflare Pi entrance",
+    "note": "Recorded here and not in lock.json platform_packages (generator output, unchanged): the release platform step installs platform packages from the Ubuntu archive with apt-get, and this one comes from a vendor. The build-plan step vendor-nodejs installs it before release-platform, which then leaves Ubuntu's nodejs and npm out (woow-release.py platform_apt_packages); woow-release.py verify reports its version without requiring it (a device installed without the build keeps Ubuntu's nodejs 18, and cockpit refuses a cloudflare Pi entrance there before any change). The image gets the package only: no NodeSource apt source or key is installed on devices (Node.js 20 is past its end of life, so that repository brings no updates).",
+    "packages": {
+      "nodejs": {
+        "version": "20.20.2-1nodesource1",
+        "architecture": "amd64",
+        "node_version": "v20.20.2",
+        "source": "vendor apt repository https://deb.nodesource.com/node_20.x nodistro main, signed by the NodeSource key 6F71F525282841EEDAF851B42F59B5F99B1BE0B4",
+        "url": "https://deb.nodesource.com/node_20.x/pool/main/n/nodejs/nodejs_20.20.2-1nodesource1_amd64.deb",
+        "size": 32213756,
+        "sha256": "7bfe593d0ec3b752215aa97f360c994a8259207694ca2f830505621dc9c19cef",
+        "apt_index": {
+          "repository": "https://deb.nodesource.com/node_20.x",
+          "suite": "nodistro",
+          "component": "main",
+          "signing_key": {
+            "url": "https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key",
+            "fingerprint": "6F71F525282841EEDAF851B42F59B5F99B1BE0B4",
+            "size": 1717,
+            "sha256": "b42e0321dabdc24e892115da705cf061167eac12a317f23d329862d0aa0a271d"
+          },
+          "in_release": {
+            "url": "https://deb.nodesource.com/node_20.x/dists/nodistro/InRelease",
+            "date": "Thu, 30 Apr 2026 12:44:54 UTC",
+            "sha256": "d5a90e87ba4d263d4c118008369c31904743e17778ec7d17359b10863ed32a23"
+          },
+          "packages_index": {
+            "path": "main/binary-amd64/Packages",
+            "size": 104373,
+            "sha256": "da14bb92729f09a4b50e4f29243df2955927cbbaff43dfec21a12708b26e3a23"
+          }
+        },
+        "provides": "/usr/bin/node and npm 10.8.2; the package also provides and conflicts with npm, so Ubuntu's npm cannot stay installed next to it",
+        "depends": "libc6 (>= 2.28), libgcc1 (>= 1:3.4), libstdc++6 (>= 5.2), python3, ca-certificates (all in Ubuntu 24.04)",
+        "proof": [
+          "dpkg-status",
+          "vendor-signed-index"
+        ],
+        "evidence": "dpkg reports nodejs 20.20.2-1nodesource1 amd64 installed on the reference machine, and no Ubuntu npm package (this package provides npm); the apt origin was not read, nothing comes from the reference machine's apt configuration. On 2026-12-27 the InRelease file above verified with gpgv against the key with this fingerprint, the Packages index had the sha256 that InRelease lists, and its nodejs 20.20.2-1nodesource1 amd64 entry names this pool file, size and sha256. The workflow build-lock-vendor-pins.yml checks the signature and the entry again on a GitHub runner, then runs the build's vendor-nodejs commands there (download checked by size and sha256, apt-get install).",
+        "end_of_life": "Node.js 20 reached its end of life on 2026-04-30 (nodejs/Release schedule.json); 20.20.2 (2026-03-24) is its last release. The second image should move to a supported Node.js line."
       }
     }
   },
@@ -474,7 +522,8 @@
           ],
           "evidence": "Public data only: npm install --package-lock-only --ignore-scripts from the committed package.json, in an empty folder named codex and against the public registry (no npm config), writes exactly this package-lock.json (byte-identical, checked 2026-12-27). It also equals the lockfile in the reference machine CLI prefix, where codex --version reports 0.177.4. On 2026-12-27 npm ci from these two files in a scratch prefix installed 0.177.4 with its linux-x64 package and --version reported 0.177.4."
         }
-      }
+      },
+      "installer_clis_stage": "install.sh keeps its default stages, so its clis stage first installs the v0.2.27 pins (2.1.296 and 0.162.1) and npm ci then replaces them: the CLIs are downloaded twice at the build and at first boot, with the older pins in place in between. install.sh run by itself (without woow-release.py native) puts the older pins back; woow-release.py verify and verify.py dynamic report that, and woow-release.py native restores the release versions. Leaving the stage out would need an explicit stage list, which would have to repeat install.sh's own choice of its optional Antigravity stage (made in its main()), so the build keeps the default run."
     }
   },
   "internal_only": {
@@ -518,13 +567,13 @@
     "brand: woowtech or apporo (default still open); pass --brand and the brand material lock distribution/brand-materials/2026.12.27-rc1-dual-brand.json",
     "authorized image materials for the 21 private images (materials.json for this release is written when they are exported)",
     "remote access: Tailscale 1.104.5 from the vendor apt repository and RustDesk 1.5.1 from its GitHub release, each checked against the sha256 in remote_access",
+    "Node.js 20: nodejs 20.20.2-1nodesource1 from the NodeSource apt repository, checked against the sha256 in vendor_packages (build-plan step vendor-nodejs)",
     "nothing for the host-local edits (EMQX cleanup line, two code-server edits, Cockpit apps page files, Pi Web LAN and VPN gateway units): decided 2026-12-27, the build never re-applies them; each one is fixed upstream or dropped (status in host_local_changes and older_components). The EMQX fix comes from upstream as a recorded backport (backports)."
   ],
   "phase_2_blockers": [
     "materials.json for this release is not written yet: woow-release.py images refuses to load the 21 private images until the authorized archives are exported and their checksums committed",
     "build-plan steps component-woowtechbot, component-mcp-edge, component-hc-watchdog, component-headscale-ngrok and component-apporo-ingress are still pending-new-lock; their 5 containers are in this lock, so woow-release.py verify reports them missing until those steps exist",
-    "the source overlays in woow-release.py (patch_images, patch_first_boot) and the smoke checks were written against the 2026.11.15-rc1 commits; the first build-machine run checks them against these commits",
-    "a cloudflare Pi entrance needs Node.js 20 or later at /usr/bin/node (deploy.py refuses older); Ubuntu 24.04 ships nodejs 18, and the reference machine runs a nodejs 20 package from another vendor that this lock does not record. A vpn entrance and devices without an entrance are not affected."
+    "the source overlays in woow-release.py (patch_images, patch_first_boot) and the smoke checks were written against the 2026.11.15-rc1 commits; the first build-machine run checks them against these commits"
   ],
   "backports": [
     {

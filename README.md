@@ -5,7 +5,7 @@
 - [新設備安裝與材料取得](distribution/README.md)
 - [架構、版本與設備邊界](distribution/docs/architecture.md)
 - [安裝後驗收、備份及還原流程](distribution/docs/acceptance.md)
-- [x86_64 預裝方案](distribution/profiles/openclaw-x86_64.json)
+- [x86_64 預裝方案](distribution/profiles/appliance-x86_64.json)
 - [2026.11.15-rc1 來源與映像版本鎖](distribution/releases/2026.11.15-rc1/lock.json)
 - [第二台 N100 的新機建置實測與限制](distribution/releases/2026.11.15-rc1/VALIDATION.md)
 - [既有設備保留資料升級](distribution/docs/existing-device-upgrades.md)
