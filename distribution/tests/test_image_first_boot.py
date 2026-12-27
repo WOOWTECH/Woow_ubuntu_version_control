@@ -555,6 +555,15 @@ class FirstBootTests(unittest.TestCase):
         self.assertIn('ConditionPathExists=|/var/lib/woow-image/handover/initial-password-shown\n', unit)
         self.assertIn('ConditionPathExists=|/' + lib.PAM_SYSTEMD_USER + '\n', unit)
 
+    def test_first_boot_on_the_build_machine_names_the_build_machine(self):
+        # checklist F11: before sealing the build machine has no seal record either; the refusal says why
+        (self.root / lib.SEAL_RECORD).unlink()
+        write(self.root, lib.BUILD_MARKER, '{}')
+        with self.assertRaises(lib.Refusal) as refused:
+            self.boot().identity()
+        self.assertIn('this is the build machine, not a flashed device', str(refused.exception))
+        self.assertEqual(self.runner.calls, [])
+
     def test_system_phases_require_root(self):
         if os.geteuid() == 0:
             self.skipTest('running as root')

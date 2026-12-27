@@ -66,6 +66,11 @@ def unsealed_problem(root, seal, states=FIRST_BOOT_STATES):
     'sealed' is a flashed device before its first boot; 'booted' is written by the
     identity phase as its first act, so a resumed first boot sees 'booted'.
     """
+    # The build machine first: before it is sealed it has no seal record either, and the refusal should
+    # say what the machine is (checklist F11), not only what it lacks.
+    for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
+        if lib.exists(lib.under(root, marker)):
+            return marker + ' exists: this is the build machine, not a flashed device'
     state = seal.get('state')
     if not seal:
         return 'no golden-image seal record (/' + lib.SEAL_RECORD + '); first boot runs only on a flashed device'
@@ -76,9 +81,6 @@ def unsealed_problem(root, seal, states=FIRST_BOOT_STATES):
         why = ': seal.py did not finish on this disk' if state == 'in-progress' else ''
         return (f'the seal record (/{lib.SEAL_RECORD}) says {state!r}, not ' + ' or '.join(map(repr, states)) + why +
                 '; first boot runs only on a flashed device made from a sealed golden image')
-    for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
-        if lib.exists(lib.under(root, marker)):
-            return marker + ' exists: this is the build machine, not a flashed device'
     return None
 
 
