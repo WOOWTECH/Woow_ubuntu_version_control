@@ -32,8 +32,16 @@ Not caught (examples; this is why the diff needs a review):
   passwords behind options whose names do not say so (redis-server --requirepass, redis-cli -a, mysql -p,
   sshpass -p, docker login -p) or given as plain arguments (htpasswd -b <file> <user> <password>);
   values under neutral keys outside environment blocks (Kubernetes-style name:/value: pairs);
+  a number from 1 to 65535 under a host-shaped key whose first label is a secret word: password.reset.app: 8080
+  reads like a site and its port, so 8080 stays (the domain rule still turns the key into <domain>);
+  a user, host or CAPTURE_REDACT name that equals one of this flow's placeholder words, written in angle
+  brackets: for a name "domain", <domain> stays and cannot be told from the placeholder;
   public addresses outside environment values; names of people, companies and products;
   files with a NUL byte, which are skipped as binary.
+Masked although harmless (accepted: masking more is the safe side):
+  under a host-shaped key whose first label is a secret word, every value other than an address or a port,
+  such as host-gateway in --add-host=auth.example.com:host-gateway or in "auth.example.com:host-gateway"
+  under extra_hosts.
 """
 import ipaddress
 import os

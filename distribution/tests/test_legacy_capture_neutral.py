@@ -9,6 +9,7 @@ cannot hide in common text. Private-range addresses, the podman subnet, the tail
 token-shaped value are assembled at run time, so this file holds no literal of those kinds for hygiene or
 secret scans to flag; they are synthetic all the same.
 """
+import ast
 import importlib.util
 import os
 from pathlib import Path
@@ -701,6 +702,30 @@ class SecretValues(unittest.TestCase):
         self.check({begin + '\n' + secrets.token_urlsafe(24) + '\n' + end: begin + '\n<redacted>\n' + end})
 
 
+# The placeholders this capture flow writes, listed here and found again in the code that writes them
+# (placeholders_in_the_code); neither comes from neutralize.OWN_PLACEHOLDERS, the list under test.
+FLOW_PLACEHOLDERS = {'redacted', 'user', 'host', 'machine-id', 'uuid', 'domain', 'email', 'tailnet-name',
+                     'private-address', 'tunnel-id'}
+
+
+def placeholders_in_the_code():
+    """The placeholders the flow writes, read from the code that writes them: each string literal of
+    neutralize.py that is one <word> (R = '<redacted>', '<domain>' ...) and each <word> outside comment lines
+    of scripts/lib/*.sh (inventory-cloudflared.sh prints <tunnel-id>). Usage texts and docstrings, which name
+    other <words>, are not written into a host folder and do not count."""
+    found = set()
+    for node in ast.walk(ast.parse((REPO / 'scripts/lib/neutralize.py').read_text())):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            whole = re.fullmatch(r'<([a-z][a-z-]*)>', node.value)
+            if whole:
+                found.add(whole.group(1))
+    for script in sorted((REPO / 'scripts/lib').glob('*.sh')):
+        for line in script.read_text().splitlines():
+            if not line.lstrip().startswith('#'):
+                found.update(re.findall(r'<([a-z][a-z-]*)>', line))
+    return found
+
+
 class ConfiguredNames(unittest.TestCase):
     def test_names_written_in_angle_brackets_are_replaced(self):
         # lowercase letters and hyphens only, like many account names: such a <name> is not a placeholder
@@ -711,14 +736,21 @@ class ConfiguredNames(unittest.TestCase):
         self.assertEqual(n.text(line), want)
         self.assertEqual(n.text(want), want)
 
+    def test_the_flow_writes_the_placeholders_listed_here(self):
+        # a placeholder added to the code fails here until it is listed above, and the next test until it is
+        # protected; the list above also keeps that test from running on nothing if the scan breaks
+        self.assertEqual(placeholders_in_the_code(), FLOW_PLACEHOLDERS)
+
     def test_names_never_break_the_placeholders_of_this_flow(self):
-        own = ' '.join('<%s>' % word for word in neutralize.OWN_PLACEHOLDERS)
-        names = set(neutralize.OWN_PLACEHOLDERS) | {part for word in neutralize.OWN_PLACEHOLDERS
-                                                    for part in word.split('-')} | {'mail', 'chine', 'nnel'}
+        words = sorted(FLOW_PLACEHOLDERS | placeholders_in_the_code())
+        text = ' '.join('<%s>' % word for word in words)
+        # every piece of every placeholder word, two characters or more, as a user, host and CAPTURE_REDACT name:
+        # users and hosts match whole words, CAPTURE_REDACT values of 4 characters or more match anywhere
+        names = {word[i:j] for word in words for i in range(len(word)) for j in range(i + 2, len(word) + 1)}
         for name in sorted(names):
             for kind in ('users', 'hosts', 'extra'):
                 with self.subTest(name=name, kind=kind):
-                    self.assertEqual(neutralize.Neutralizer(dict(EMPTY, **{kind: {name}})).text(own), own)
+                    self.assertEqual(neutralize.Neutralizer(dict(EMPTY, **{kind: {name}})).text(text), text)
 
 
 if __name__ == '__main__':

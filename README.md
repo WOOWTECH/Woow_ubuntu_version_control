@@ -65,8 +65,13 @@ rc1 基底包含 15 個來源提交、37 個映像與 47 個正式容器，另�
 - 這個遮蔽是**啟發式**的安全網，不是證明：commit 前一定要逐行檢查 `git diff`。它抓不到的例子：名稱看不出
   是密碼的參數（`redis-server --requirepass`、`redis-cli -a`、`mysql -p`、`sshpass -p`、`docker login -p`）、
   以一般參數傳入的密碼（`htpasswd -b 檔案 帳號 密碼`）、environment 區塊以外中性鍵名下的值（例如
-  Kubernetes 式的 `name:`／`value:`）、環境變數值以外的公開 IP、人名、公司與產品名稱，以及含 NUL 位元組
-  而被當成二進位略過的檔案。
+  Kubernetes 式的 `name:`／`value:`）、第一段是機密字眼（`password`、`token`、`auth` 等）而形狀像主機名稱
+  的鍵下 1 到 65535 的數字（`password.reset.app: 8080` 看起來像網站與連接埠，`8080` 保留，鍵本身仍由網域
+  規則換成 `<domain>`）、與遮蔽占位字同名的使用者、主機或 `CAPTURE_REDACT` 名稱寫在角括號裡的形式（名稱是
+  `domain` 時，`<domain>` 原樣保留，與占位字無從分辨）、環境變數值以外的公開 IP、人名、公司與產品名稱，
+  以及含 NUL 位元組而被當成二進位略過的檔案。反過來，同樣形狀的鍵下，位址與連接埠以外的值即使無害也會
+  遮蔽（`--add-host=auth.example.com:host-gateway` 與 `extra_hosts` 裡 `"auth.example.com:host-gateway"`
+  的 `host-gateway` 都換成 `<redacted>`）：多遮比少遮安全，這是刻意接受的。
 - `scripts/restore.sh` 不會用資料夾裡的副本覆蓋已安裝的 systemd unit；仍含占位字的 unit 不安裝，腳本最後
   列出它們並以**狀態 4** 結束。這個非零狀態是刻意的拒絕，不是要修掉的錯誤：還原要等這些 unit 從原主機的
   私人備份取回後才算完成。資料夾沒有 `install-list.md` 時，腳本提示後不 clone 任何 repo，繼續還原。

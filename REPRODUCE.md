@@ -20,8 +20,13 @@ export HOST=1-N100-second-host
 
 公開的 host folder 已把帳號、主機名稱、位址、網域與環境變數值換成占位字（`<user>`、`<host>`、
 `192.0.2.x`、`example.com`、`<domain>`、`<redacted>`）。這是 `scripts/lib/neutralize.py` 的啟發式遮蔽，
-不保證完整，例如抓不到 `redis-server --requirepass`、`redis-cli -a`、`mysql -p` 這類參數後的密碼（完整
-例子見 [README](README.md)）：capture 的結果要逐行檢查 `git diff` 才能 commit。`restore.sh` 不會用 repo 的
+不保證完整，例如抓不到 `redis-server --requirepass`、`redis-cli -a`、`mysql -p` 這類參數後的密碼、
+第一段是機密字眼而形狀像主機名稱的鍵下 1 到 65535 的數字（`password.reset.app: 8080` 的 `8080` 保留），
+以及與占位字同名、寫在角括號裡的使用者、主機或 `CAPTURE_REDACT` 名稱（名稱是 `domain` 時 `<domain>` 原樣
+保留，與占位字無從分辨）；同樣形狀的鍵下，位址與連接埠以外的無害值反而會多遮（例如
+`--add-host=auth.example.com:host-gateway` 與 `extra_hosts` 寫法裡的 `host-gateway` 換成 `<redacted>`），
+多遮比少遮安全，這是刻意接受的（完整例子見 [README](README.md)）：capture 的結果要逐行檢查 `git diff`
+才能 commit。`restore.sh` 不會用 repo 的
 副本覆蓋已安裝的 systemd unit（backup tar 還原的或原本就有的）；repo 中仍含占位字的 unit 不安裝，腳本最後
 列出它們並以狀態 4 結束，請從原主機的私人備份取回。狀態 4 是刻意的非零結束（拒絕把還原當成已完成），
 不是要「修好再繼續」的腳本錯誤，作法見 Step 4。
