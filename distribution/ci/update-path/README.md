@@ -1,8 +1,9 @@
 # Update path run on GitHub-hosted runners
 
-`.github/workflows/update-path-e2e.yml` runs the reference machine's next maintenance step for real on a
-throwaway GitHub-hosted Ubuntu 24.04 runner, starting from the versions the reference machine runs (release lock
-`distribution/releases/2026.12.27-rc1`, with its provenance), one step at a time:
+`.github/workflows/update-path-e2e.yml` runs the reference machine's next maintenance step for real on
+throwaway GitHub-hosted Ubuntu 24.04 runners, starting from the versions the reference machine runs (release lock
+`distribution/releases/2026.12.27-rc1`, with its provenance), one step at a time. The whole path runs as 6 samples
+(job `update-path`, at most 2 at a time), each on a fresh runner:
 
 1. **Owner sudo block** (`owner-sudo-step.sh`): pasted as one heredoc block into an interactive shell of a
    second sudo account, through a terminal. Cockpit refuses the main account, so on the reference machine the
@@ -13,8 +14,22 @@ throwaway GitHub-hosted Ubuntu 24.04 runner, starting from the versions the refe
    (6 files, no directories, no removals, no packages, brand woowtech, the backup timer stop and start), verifies,
    installs the Apporo parallel entrance again from the same checkout with its own Pi Web mode and configuration,
    and puts the 9 platform packages on hold.
-2. **EMQX**: `upgrade.sh` from a checkout of `WOOWTECH/Woow_podman_emqx` main at run time (the SHA is recorded).
-3. **Nextcloud**: `install.sh` from `maint/image-v1` at 284266aa.
+2. **EMQX**: `upgrade.sh` from a checkout of the EMQX candidate: the commit of `WOOWTECH/Woow_podman_emqx`
+   `refs/pull/24/merge` (main + the start gate of the MQTT listeners: the broker boots without them and
+   `config/listener-gate.sh`, the unit's `ExecStartPost=`, opens them once authentication and authorization are
+   ready; the unit's `ExecStop=` closes them before the broker stops).
+3. **Nextcloud**: `install.sh` from a checkout of the Nextcloud candidate: the commit of
+   `WOOWTECH/Woow_podman_nextcloud` `refs/pull/17/merge` (`maint/image-v1` + the bridge MAC pin before any restart
+   and at every gateway start, the wait until the app answers after a restart, occ calls retried with their error
+   shown).
+
+The job `candidates` (`candidates.py resolve`) resolves both merge refs once per run: commit, tree, parents and the
+git object of every product path (`scripts/`, `quadlet/`, `systemd/`, `config/`, the `Containerfile`). Every job
+tests those commits; when a merge ref has moved on meanwhile, a job fetches the recorded commit by its SHA or merges
+the same two parents again and requires the same tree (`candidates-used.json` says which). The last job,
+`aggregate`, puts every sample into one table (`aggregate.py`; at least 5 passed samples, and over all of them no
+silent `install.sh` stop, no bridge MAC change, no accepted bad login, no password in a log, no start gate error)
+and resolves the merge refs again (`candidates.py compare`): their product paths must still be the tested ones.
 
 Before state: the platform packages at the lock versions (apt still offers all nine; a missing one would be
 recorded), Cockpit add-ons 2026.12.12.2 with the two apps page files the reference machine got by hand, an Apporo
@@ -29,14 +44,29 @@ Collabora discovery, the Apporo entrance, the main Cockpit), test data intact, w
 rehearsal's prediction, the EMQX settings replay bound by the pinned Cockpit release (engine 2.0.8), both entrances
 serving the pinned release's apps page files, the 9 holds.
 
-A second job, `repro-emqx-password-log`, reproduces a finding of run 52127384081: MQTT clients that connect while
-emqx.service stops get their password written to the broker's log (EMQX 5.8.9 logs the failed authentication
-call with its arguments); the package's smoke test then fails on A8 (it searches the whole emqx.service journal),
-so `upgrade.sh` rolls the EMQX update back, again on every later attempt. The job builds the same EMQX before
-state, restarts the broker while 8 clients connect, runs the installed smoke test and then `upgrade.sh` at main
-twice.
+EMQX checks after each broker restart (step 2 and the settings save): the start gate's journal lines (every gate
+start ends with "authentication and authorization are ready: opened the MQTT listeners", no ERROR), the broker's
+hooks after the open (the authenticate hook of `emqx_authn_chains` and the authorize hook of `emqx_authz` in place,
+their deny hooks gone, an authenticator configured, `boot_modules` back to the default, `tcp:default` running), the
+MQTT and dashboard passwords counted (never shown) in every journal since the step started and in the broker's
+container log (`emqxcheck.py pwcount`), no bad login accepted (a bad-login probe runs from the probes start to the
+end: the right user with a wrong password, no credentials, an unknown user; `mqttlite.py badprobe`), and the client
+gap of the restart. Nextcloud checks of step 3: `install.sh` exits 0 at the first run and never stops without a
+message, the bridge of `nextcloud-network` keeps its MAC address (polled every 0.1 s inside the rootless network
+namespace, `bridgewatch.py`) and is fixed afterwards (`addr_assign_type` 3), `install.sh` and the gateway's start both
+log the pin, and the `status.php` downtime of each sample (`nc-step3.json`).
 
-A third job, `measure-nextcloud-stall`, measures a finding of runs 52161599630 and 52164090132: right after
+A second job, `repro-emqx-password-log`, shows a finding of run 52127384081 as a control: MQTT clients that connect
+while emqx.service stops get their password written to the broker's log (EMQX 5.8.9 logs the failed authentication
+call with its arguments); the package's smoke test then fails on A8. The job builds the same EMQX before state
+(937ab4b1), restarts the broker while 8 clients connect as fast as they can until the password appears, and runs the
+installed smoke test (A8 must fail). Then, on that machine (the password stays in its journal) and under the same
+load, the EMQX candidate: `upgrade.sh` (must pass: its A8 counts the broker run since `upgrade.sh` started and
+reports the earlier password as a warning), 5 restarts, and per broker start the start gate, the hooks, the password
+counts since the upgrade started, the bad-login probe and the client gap.
+
+Retired: the job `measure-nextcloud-stall` (removed from the workflow after run 52175936288; the phase stays in
+`run.sh`) measured a finding of runs 52161599630 and 52164090132: right after
 `install.sh` restarted `nextcloud-office` and `nextcloud-gateway`, the Nextcloud app did not answer for 38 s and 20 s,
 and in the first run `install.sh` exited 1 without a message (its next `occ` call failed in that window and its
 output goes to `/dev/null`). The job builds the same Nextcloud before state (19a76095) and runs `install.sh` 16 times,
@@ -47,22 +77,27 @@ lookups alone, every second). After each run it keeps Nextcloud's own log entrie
 stops is run once more, as the owner would. Last, the stop of run 52161599630 on purpose: the network's name server
 (`aardvark-dns`) is stopped (SIGSTOP) for 30 s as soon as `install.sh` prints its status line, an `occ status` in
 that window shows what the silent call meets, and after the name server runs again the same `install.sh` runs once
-more. The main job's step 3 records the same probes and log entries, and runs `install.sh` once more if the first
-run stops (the first exit code still decides the step). A push whose head commit message contains `[measure-only]`
-runs only this job.
+more. The main job's step 3 still records the same probes and log entries, and runs `install.sh` once more if the
+first run stops (the written procedure's safety net; the first exit code still decides the step). The cause was found
+by the Nextcloud package's own CI (PR #17): the bridge moved its MAC address when containers joined or left, which
+the package now prevents.
 
 Files:
 
 | File | What it does |
 |---|---|
-| `run.sh <phase>` | the phases of the workflow, one per step (`repro-emqx`: the reproduction job; `measure-nextcloud`: the measurement job) |
+| `run.sh <phase>` | the phases of the workflow, one per step (`repro-emqx`: the reproduction job; `measure-nextcloud`: the retired measurement job) |
+| `candidates.py` | resolves the package candidates (pull request merge commits, trees, parents, product paths) once per run; compares the merge refs' product paths with the tested ones |
+| `emqxcheck.py` | EMQX checks: start gate journal lines, the hooks after the open, password counts in the logs, bad logins, client gap per restart |
+| `bridgewatch.py` | the bridge MAC address of `nextcloud-network` around step 3 (watch inside the rootless network namespace, analyze) |
+| `aggregate.py` | one table over every sample of a run and the run's acceptance |
 | `owner-sudo-step.sh`, `.sha256` | the owner block (byte-identical to the one in the owner's instructions) |
 | `refresh-cockpit-pin.py` | moves the pins to a newer Woow_cockpit release in one command, or refuses and says what a person must read first (below) |
 | `ptypaste.py` | the terminal: pastes the block into an interactive shell of the second account like xterm.js does |
 | `dryrun_gate.py` | the procedure's "the dry run must print exactly this" rule for EMQX and Nextcloud |
 | `snapshot.py` | unit and container snapshots; what restarted between two of them |
 | `results.py` | check records, downtime windows, the summary |
-| `mqttlite.py`, `httpprobe.py` | the downtime probes and MQTT test data (stdlib only) |
+| `mqttlite.py`, `httpprobe.py` | the downtime probes, the bad-login probe and MQTT test data (stdlib only) |
 | `nctest.py`, `cockpit_checks.py` | Nextcloud WebDAV data; Cockpit helper calls, logins and pages |
 | `scrub.py` | `::add-mask::` for every generated credential, one single-line command each (a multi-line secret is masked line by line); scrubs the results before upload |
 | `emqx-hand-edit.txt` | the reference machine's hand-made EMQX unit lines (resolved upstream by PR #18) |
@@ -107,4 +142,5 @@ Runs up to commit `faa83cc` did not meet this: `scrub.py` printed the two-line E
 MQTT user line with its throwaway password, appeared once in plain text in the `emqx-before` part of each job log.
 The acceptance record lists those runs.
 
-Acceptance record of the green run: `distribution/docs/acceptance/update-path-2026-12-27.md` (and `.zh-TW.md`).
+Acceptance record: `distribution/docs/acceptance/update-path-2026-12-27.md` (and `.zh-TW.md`). Unit tests of the
+candidates run's tools: `distribution/tests/test_update_path_candidates.py`.

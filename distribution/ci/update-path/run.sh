@@ -9,9 +9,11 @@
 # Phases, in the order of .github/workflows/update-path-e2e.yml:
 #   prep platform userenv cockpit-before apporo-before emqx-before nextcloud-before office-before testdata
 #   probes-start step1 check1 step2 check2 settings-save step3 check3 final
-# Jobs of their own: repro-emqx (the EMQX password-in-log finding), measure-nextcloud (the Nextcloud app stall after
-# install.sh restarts nextcloud-office and nextcloud-gateway: install.sh run many times, probes inside the app, and
-# the silent stop forced once by stopping the network's name server, then install.sh again).
+# EMQX and Nextcloud are the package candidates of this run: the commits of two pull request merge refs that the
+# workflow's job 'candidates' resolves once (candidates.py; see CANDIDATE_* below), so that every sample tests the
+# same commits. Jobs of their own: repro-emqx (the EMQX password-in-log finding: reproduced with the installed
+# 937ab4b1, then the EMQX candidate's upgrade and restarts under the same load), measure-nextcloud (retired: it
+# measured the Nextcloud app stall of the package before its fix; its last results are those of run 52175936288).
 #
 # The before state is what the release lock 2026.12.27-rc1 (and its provenance) records for the reference machine.
 # The steps are the commands of the written procedure (rehearse apply-plan.md and owner-sudo-step.md), with the
@@ -56,7 +58,16 @@ NODE_VERSION=20.20.2
 NODE_SHA256=df770b2a6f130ed8627c9782c988fda9669fa23898329a61a871e32f965e007d # official SHASUMS256.txt, linux-x64.tar.xz
 EMQX_BEFORE=937ab4b15fb7d33ce89befa988cde3d1db4741b8
 NC_BEFORE=19a76095e00f80167453856295c0b26b4f38beae
+# maint/image-v1 before the restart fix (the step-3 target of the runs up to 52175936288); only the retired
+# measurement phase uses it.
 NC_AFTER=284266aa33c1e56ba569f82ee1e0e83afcee1c22
+# The package candidates: EMQX = the commit of Woow_podman_emqx refs/pull/24/merge (main + the start gate of the MQTT
+# listeners, PR #24), Nextcloud = the commit of Woow_podman_nextcloud refs/pull/17/merge (maint/image-v1 + the wait
+# after restarts and the bridge MAC pin, PR #17). The workflow passes CANDIDATE_<APP>_SHA, _TREE and _PARENTS from
+# its job 'candidates'; a run by hand resolves them once per job (candidates_load).
+EMQX_PR=24
+NC_PR=17
+EMQX_CAND='' EMQX_CAND_TREE='' EMQX_CAND_PARENTS='' NC_CAND='' NC_CAND_TREE='' NC_CAND_PARENTS=''
 EMQX_REPO=https://github.com/WOOWTECH/Woow_podman_emqx.git
 NC_REPO=https://github.com/WOOWTECH/Woow_podman_nextcloud.git
 COCKPIT_REPO=https://github.com/WOOWTECH/Woow_cockpit.git
@@ -370,6 +381,132 @@ aardvark_pids() { # the process ids of rootless podman's network name server (it
   local p
   p=$(pgrep -u "$(id -u)" -x aardvark-dns | paste -sd, - || true)
   printf '%s\n' "${p:-none}"
+}
+
+# ---- the package candidates (pull request merge commits) ---------------------------------------------------------
+candidates_load() { # sets EMQX_CAND*, NC_CAND* from the job's environment, else resolves them once per job
+  local f=$WORK/candidates.json
+  if [[ -n ${CANDIDATE_EMQX_SHA:-} && -n ${CANDIDATE_NC_SHA:-} ]]; then
+    EMQX_CAND=$CANDIDATE_EMQX_SHA EMQX_CAND_TREE=${CANDIDATE_EMQX_TREE:?} EMQX_CAND_PARENTS=${CANDIDATE_EMQX_PARENTS:?}
+    NC_CAND=$CANDIDATE_NC_SHA NC_CAND_TREE=${CANDIDATE_NC_TREE:?} NC_CAND_PARENTS=${CANDIDATE_NC_PARENTS:?}
+  else
+    [[ -s $f ]] || python3 "$HERE/candidates.py" resolve --out "$f" >/dev/null
+    read -r EMQX_CAND EMQX_CAND_TREE EMQX_CAND_PARENTS NC_CAND NC_CAND_TREE NC_CAND_PARENTS < <(python3 -I -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(" ".join(d[n]["sha"] + " " + d[n]["tree"] + " " + ",".join(d[n]["parents"]) for n in ("emqx", "nextcloud")))' "$f")
+    EMQX_CAND_PARENTS=${EMQX_CAND_PARENTS//,/ } NC_CAND_PARENTS=${NC_CAND_PARENTS//,/ }
+  fi
+  [[ $EMQX_CAND =~ ^[0-9a-f]{40}$ && $NC_CAND =~ ^[0-9a-f]{40}$ ]] || { echo 'candidates: no commit resolved' >&2; return 1; }
+}
+candidate_checkout() { # candidate_checkout <label> <repo> <pr> <sha> <tree> <parents> <dir>
+  # The merge ref itself when it still names the candidate; else the candidate fetched by its SHA; else (the merge ref
+  # moved on and the earlier commit is gone) the same two parents merged again here: the tree must then be the same.
+  local label=$1 repo=$2 pr=$3 sha=$4 tree=$5 parents=$6 dir=$7 method p1 p2
+  git clone --quiet "$repo" "$dir"
+  if git -C "$dir" fetch --quiet origin "+refs/pull/$pr/merge:refs/remotes/candidate/merge" 2>/dev/null &&
+    [[ $(git -C "$dir" rev-parse refs/remotes/candidate/merge) == "$sha" ]]; then
+    method="refs/pull/$pr/merge"
+  elif git -C "$dir" fetch --quiet origin "$sha" 2>/dev/null && [[ $(git -C "$dir" cat-file -t "$sha" 2>/dev/null) == commit ]]; then
+    method="fetched by its SHA (refs/pull/$pr/merge has moved on)"
+  else
+    method="the same parents merged again (refs/pull/$pr/merge has moved on)"
+  fi
+  if [[ $method == 'the same parents'* ]]; then
+    read -r p1 p2 <<<"$parents"
+    git -C "$dir" fetch --quiet origin "$p1" "$p2"
+    git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach "$p1"
+    git -C "$dir" -c user.name=ci -c user.email=ci merge --quiet --no-ff --no-edit "$p2"
+  else
+    git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach "$sha"
+  fi
+  python3 -I - "$RES/candidates-used.json" "$label" "$sha" "$tree" "$(git -C "$dir" rev-parse HEAD)" \
+    "$(git -C "$dir" rev-parse 'HEAD^{tree}')" "$method" <<'PY'
+import json, os, sys
+path, label, sha, tree, head, head_tree, method = sys.argv[1:8]
+data = json.load(open(path)) if os.path.exists(path) else {}
+data[label] = {'candidate': sha, 'candidate_tree': tree, 'head': head, 'head_tree': head_tree, 'method': method}
+json.dump(data, open(path, 'w'), indent=1, sort_keys=True)
+PY
+}
+candidate_is() { # candidate_is <label> <dir> <sha> <tree>: HEAD is the candidate, or a merge of its parents with its tree
+  local head tree method
+  head=$(git -C "$2" rev-parse HEAD) tree=$(git -C "$2" rev-parse 'HEAD^{tree}')
+  method=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["method"])' "$RES/candidates-used.json" "$1")
+  printf 'HEAD %s tree %s (candidate %s tree %s; %s)\n' "$head" "$tree" "$3" "$4" "$method"
+  [[ $tree == "$4" && ( $head == "$3" || $method == 'the same parents'* ) ]]
+}
+
+# ---- EMQX: the start gate, the hooks, passwords in the logs, bad logins ----------------------------------------
+EMQX_DASH_PW_FILE=$PRIV/emqx-dashboard-password
+write_emqx_dashboard_password() { # the generated dashboard password into a 0600 file of the job (never printed)
+  python3 -I - "$EMQX_DASH_PW_FILE" <<'PY'
+import os, subprocess, sys
+value = subprocess.run(['podman', 'secret', 'inspect', '--showsecret', '--format', '{{.SecretData}}',
+                        'woow-emqx-dashboard-password'], check=True, capture_output=True, text=True).stdout.strip()
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+os.write(fd, value.encode())
+os.close(fd)
+PY
+}
+# One Erlang call: the hooks the start gate waits for (the same calls as config/listener-gate.sh), whether an MQTT
+# authenticator exists, boot_modules, the gate's mark and the listeners that run.
+read -r -d '' HOOKS_EVAL <<'ERL' || true
+Actions = fun(Hook) -> [emqx_hooks:callback_action(Cb) || Cb <- emqx_hooks:lookup(Hook)] end,
+Has = fun(Mod, Fun, Acts) -> lists:any(fun({M0, F0, _}) -> M0 =:= Mod andalso F0 =:= Fun; (_) -> false end, Acts) end,
+An = Actions('client.authenticate'),
+Az = Actions('client.authorize'),
+Authenticators = lists:any(fun(Chain) -> element(3, Chain) =/= [] end, ets:tab2list(emqx_authn_chains)),
+{woow_hooks, Has(emqx_authn_chains, authenticate, An), Has(emqx_authn_chains, authenticate_deny, An),
+ Has(emqx_authz, authorize, Az), Has(emqx_authz, authorize_deny, Az), Authenticators,
+ application:get_env(emqx, boot_modules), persistent_term:get(woow_listener_gate, false),
+ [Id || {Id, #{running := true}} <- emqx_listeners:list()]}.
+ERL
+emqx_hooks_ok() { # emqx_hooks_ok <label>: the broker's answer to HOOKS_EVAL, judged by emqxcheck.py hooks
+  timeout --kill-after=5 30 podman exec woow-emqx /opt/emqx/bin/emqx eval "$HOOKS_EVAL" >"$RES/emqx-hooks-$1.txt" 2>&1 || true
+  python3 "$HERE/emqxcheck.py" hooks --answer "$RES/emqx-hooks-$1.txt" --json "$RES/emqx-hooks-$1.json"
+}
+emqx_gate_journal() { # emqx_gate_journal <since epoch> <out>: emqx.service's own lines since then (the gate is its ExecStartPost=)
+  sudo journalctl --no-pager -o short-unix --since "@$1" SYSLOG_IDENTIFIER=emqx + _SYSTEMD_USER_UNIT=emqx.service \
+    2>/dev/null | grep -F 'listener-gate: ' >"$2" || true
+}
+emqx_pw_none() { # emqx_pw_none <label> [since epoch]: no MQTT or dashboard password in any journal or the container log
+  python3 "$HERE/emqxcheck.py" pwcount --secret "mqtt=$PRIV/mqtt-password" --secret "dashboard=$EMQX_DASH_PW_FILE" \
+    ${2:+--since "$2"} --container woow-emqx --json "$RES/emqx-pw-$1.json"
+}
+emqx_step_checks() { # emqx_step_checks <phase> <step>: the EMQX checks of the broker restart(s) in one step window
+  local phase=$1 step=$2 t0
+  t0=$(cat "$WORK/$step.t0")
+  emqx_gate_journal "$t0" "$RES/emqx-gate-$step.log"
+  check "$phase" "the start gate opened the MQTT listeners at every broker start of $step, only once authentication and authorization were ready (journal)" \
+    python3 "$HERE/emqxcheck.py" gate --journal "$RES/emqx-gate-$step.log" --json "$RES/emqx-gate-$step.json"
+  check "$phase" "the authenticate and authorize hooks are in place, their deny hooks gone, the listeners open ($step)" \
+    emqx_hooks_ok "$step"
+  check "$phase" "no MQTT or dashboard password in any journal since $step started, nor in the broker's container log (counts only)" \
+    emqx_pw_none "$step" "$t0"
+  check "$phase" "no bad login accepted around $step (the right user with a wrong password, no credentials, an unknown user)" \
+    python3 "$HERE/emqxcheck.py" badlogins --res "$RES" --step "$step" --settle "$SETTLE" --json "$RES/emqx-badlogins-$step.json"
+  info "$phase" "client gap of the broker restart in $step (MQTT connect probe, steady client)" \
+    "$(python3 "$HERE/emqxcheck.py" gaps --res "$RES" --steps "$step" 2>&1)"
+}
+
+# ---- the bridge of nextcloud-network (its MAC address must not change in step 3) -------------------------------
+nc_bridge_name() { podman network inspect --format '{{.NetworkInterface}}' nextcloud-network 2>/dev/null || true; }
+nc_netns_pid() { # nc_netns_pid <bridge>: a process inside the rootless network namespace that holds the bridge
+  local pid
+  for pid in $(pgrep -u "$(id -u)" -x aardvark-dns || true) $(pgrep -u "$(id -u)" -x rootlessport || true); do
+    if sudo nsenter -t "$pid" -n ip link show dev "$1" >/dev/null 2>&1; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+  done
+  return 1
+}
+nc_assign_type() { # nc_assign_type <netns pid> <bridge>: addr_assign_type, 1 = left to the kernel, 3 = set (kept)
+  [[ -n $1 && -n $2 ]] || { echo unknown; return 0; }
+  # shellcheck disable=SC2016 # expanded by the inner sh
+  sudo nsenter -t "$1" -n unshare -m sh -c 'mount -t sysfs sysfs /sys && cat "/sys/class/net/$1/addr_assign_type"' sh "$2" \
+    2>/dev/null || echo unknown
 }
 
 # ---- phases --------------------------------------------------------------------------------------------------
@@ -871,6 +1008,7 @@ phase_testdata() {
   local payload sha
   say 'test data: MQTT retained message and persistent session, Nextcloud user with a file'
   write_mqtt_password
+  write_emqx_dashboard_password # counted (never shown) in the logs after each EMQX restart
   payload="retained-$(newtoken)"
   sha=$(printf '%s' "$payload" | sha256sum | cut -d' ' -f1)
   printf '%s\n' "$sha" >"$WORK/retained.sha256"
@@ -910,6 +1048,10 @@ phase_probes_start() {
     --out "$RES/probe-apporo-entrance.jsonl" --stop-file "$stop" --interval 0.25 >"$WORK/probe-apporo.log" 2>&1 &
   setsid nohup python3 "$HERE/httpprobe.py" --url https://127.0.0.1:9090/ --insecure --expect-substring '<html' \
     --out "$RES/probe-cockpit-main.jsonl" --stop-file "$stop" --interval 0.5 >"$WORK/probe-cockpit.log" 2>&1 &
+  # Logins the broker must refuse (the right user with a wrong password, no credentials, an unknown user), all the
+  # time: an accepted one, for example while the broker starts, is a failure of the EMQX checks.
+  setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
+    --timeout 2 badprobe --out "$RES/probe-mqtt-badlogin.jsonl" --stop-file "$stop" --interval 0.25 >"$WORK/probe-bad.log" 2>&1 &
   sleep 15
   check probes 'MQTT connect probe succeeds before the steps' probe_baseline_ok "$RES/probe-mqtt-connect.jsonl"
   check probes 'EMQX dashboard probe succeeds before the steps' probe_baseline_ok "$RES/probe-emqx-dashboard.jsonl"
@@ -918,6 +1060,8 @@ phase_probes_start() {
   check probes 'Apporo entrance probe succeeds before the steps' probe_baseline_ok "$RES/probe-apporo-entrance.jsonl"
   check probes 'main Cockpit probe succeeds before the steps' probe_baseline_ok "$RES/probe-cockpit-main.jsonl"
   check probes 'steady MQTT client connected' steady_connected
+  check probes 'bad-login probe: every bad login refused before the steps (937ab4b1)' \
+    python3 "$HERE/emqxcheck.py" badlogins --res "$RES" --all --json "$RES/emqx-badlogins-baseline.json"
   gate probes
 }
 
@@ -1090,22 +1234,24 @@ phase_check1() {
 }
 
 phase_step2() {
-  local sha dir rc
+  local dir rc
+  candidates_load
+  date +%s.%6N >"$WORK/step2.t0"
   rec marker --step step2 --event start
   python3 "$HERE/snapshot.py" take "$WORK/snap-step2-before.json"
-  sha=$(git ls-remote "$EMQX_REPO" refs/heads/main | cut -f1)
-  printf '%s\n' "$sha" >"$WORK/emqx-main.sha"
-  fact emqx_main_sha "$sha"
-  dir=$HOME/woow-emqx-${sha:0:12}
-  say "step 2: EMQX main HEAD at run time = $sha"
-  git clone --quiet "$EMQX_REPO" "$dir"
-  git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach "$sha"
-  git -C "$dir" log --oneline -4 | tee "$RES/emqx-main-log.txt"
-  check step2 "rev-parse HEAD prints $sha" head_is "$dir" "$sha"
+  fact emqx_candidate "refs/pull/$EMQX_PR/merge $EMQX_CAND tree $EMQX_CAND_TREE parents $EMQX_CAND_PARENTS"
+  fact emqx_main_sha "$(git ls-remote "$EMQX_REPO" refs/heads/main | cut -f1)"
+  dir=$HOME/woow-emqx-${EMQX_CAND:0:12}
+  say "step 2: the EMQX candidate = refs/pull/$EMQX_PR/merge $EMQX_CAND (tree $EMQX_CAND_TREE)"
+  candidate_checkout emqx "$EMQX_REPO" "$EMQX_PR" "$EMQX_CAND" "$EMQX_CAND_TREE" "$EMQX_CAND_PARENTS" "$dir"
+  git -C "$dir" log --oneline -4 | tee "$RES/emqx-candidate-log.txt"
+  check step2 "the checkout is the EMQX candidate (refs/pull/$EMQX_PR/merge ${EMQX_CAND:0:12}, tree ${EMQX_CAND_TREE:0:12})" \
+    candidate_is emqx "$dir" "$EMQX_CAND" "$EMQX_CAND_TREE"
   check step2 'git status --porcelain is empty' tree_clean "$dir"
   (cd "$dir" && scripts/install.sh --dry-run) >"$RES/emqx-dryrun-before.log" 2>&1 || true # judged by the gate
   cat "$RES/emqx-dryrun-before.log"
-  check step2 'the dry run matches the rehearsal exactly' python3 "$HERE/dryrun_gate.py" emqx-before-upgrade "$RES/emqx-dryrun-before.log"
+  check step2 'the dry run prints exactly the predicted lines (emqx.container and the new gate script change)' \
+    python3 "$HERE/dryrun_gate.py" emqx-before-upgrade "$RES/emqx-dryrun-before.log"
   if ! gate step2; then
     rec marker --step step2 --event end
     return 1 # anything else in the dry run: stop
@@ -1119,9 +1265,9 @@ phase_step2() {
 }
 
 phase_check2() {
-  local sha dir unit=$QDIR/emqx.container hand='ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance'
-  sha=$(cat "$WORK/emqx-main.sha")
-  dir=$HOME/woow-emqx-${sha:0:12}
+  local dir unit=$QDIR/emqx.container hand='ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance'
+  candidates_load
+  dir=$HOME/woow-emqx-${EMQX_CAND:0:12}
   sleep "$SETTLE"
   rec downtime --step step2 --settle "$SETTLE"
   check check2 'upgrade.sh exited 0' same_value 0 "$(cat "$WORK/step2.rc")"
@@ -1129,6 +1275,8 @@ phase_check2() {
   check check2 'smoke test: no FAIL line' no_fail_lines "$RES/emqx-upgrade.log"
   check check2 'full smoke test summary before upgrade complete: 0 failed (the quick one after a rollback does not count)' \
     full_smoke_summary_ok "$RES/emqx-upgrade.log"
+  check check2 "the smoke test's A8 passed (no secret in the journal since upgrade.sh started, nor in the container log)" \
+    log_has "$RES/emqx-upgrade.log" 'PASS A8 no secret in'
   check check2 'the hand-made line is gone from emqx.container' file_lacks_line "$unit" "$hand"
   check check2 'the packaged cleanup line replaces it' file_has_line "$unit" "$hand woow-emqx-ngrok"
   check check2 'HealthCmd is the curl on 127.0.0.1:18093/status' file_has_line "$unit" \
@@ -1150,6 +1298,16 @@ phase_check2() {
   check check2 'units restarted = the prediction (emqx.service, emqx-entrance.service; nothing else)' \
     restarts_are "$WORK/snap-step2-before.json" "$WORK/snap-step2-after.json" \
     'emqx.service emqx-entrance.service' 'woow-emqx woow-emqx-entrance'
+  # The start gate of the candidate (config/listener-gate.sh, run by the unit as ExecStartPost=).
+  check check2 'the start gate script is the checkout one (~/.config/emqx/listener-gate.sh)' \
+    cmp "$HOME/.config/emqx/listener-gate.sh" "$dir/config/listener-gate.sh"
+  check check2 'emqx.container boots the broker without its MQTT listeners (ERL_AFLAGS boot_modules [broker])' \
+    bash -c "grep -F 'ERL_AFLAGS=-emqx boot_modules [broker]' '$unit'"
+  check check2 'emqx.container opens them with the start gate (ExecStartPost=)' \
+    bash -c "grep -F 'ExecStartPost=/usr/bin/bash %h/.config/emqx/listener-gate.sh' '$unit'"
+  check check2 'emqx.container stops them first when the broker stops (ExecStop=)' \
+    bash -c "grep -F 'ExecStop=-/usr/bin/timeout --kill-after=5 20 /usr/bin/podman exec woow-emqx /opt/emqx/bin/emqx eval' '$unit'"
+  emqx_step_checks check2 step2
   local get
   get=$(helper_call settings-get "$HELPER" "$OWNER" emqx.service)
   check check2 "Cockpit $COCKPIT_AFTER_VERSION reads the EMQX settings: engine 2.0.8" json_ok "$get" \
@@ -1180,6 +1338,7 @@ phase_check2() {
 phase_settings_save() {
   local out run_id
   python3 "$HERE/snapshot.py" take "$WORK/snap-settings-before.json"
+  date +%s.%6N >"$WORK/settings-save.t0"
   rec marker --step settings-save --event start
   say 'an EMQX setting saved through the Cockpit settings backend (log level warning -> notice)'
   out=$(helper_call settings-apply "$HELPER" "$OWNER" emqx.service '{"set": {"log_level": "notice"}}')
@@ -1195,6 +1354,8 @@ phase_settings_save() {
   check settings-save 'log level notice in the env file, the running broker and the settings page' emqx_log_level_is notice
   info settings-save 'what restarted for the saved setting' "$(python3 "$HERE/snapshot.py" diff "$WORK/snap-settings-before.json" "$WORK/snap-settings-after.json")"
   check settings-save 'woow-emqx healthy' wait_healthy woow-emqx 120
+  emqx_step_checks settings-save settings-save
+  check settings-save 'emqx.service NRestarts=0 (no failed start gate)' same_value 0 "$(systemctl --user show -p NRestarts --value emqx.service)"
   check settings-save 'MQTT retained message intact' retained_intact
   check settings-save 'MQTT persistent session re-created for step 3' \
     mq session-create --client-id woow-ci-persist --topic woow/ci/queue
@@ -1206,40 +1367,59 @@ phase_settings_save() {
 }
 
 phase_step3() {
-  local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} rc again='' t0
+  local dir rc again='' t0 br ns
+  candidates_load
+  dir=$HOME/woow-nextcloud-${NC_CAND:0:12}
   check step3-pre 'gateway answers before step 3 (200 200 302 401 401 403)' gateway_codes 200 200 302 401 401 403
   check step3-pre "the app image $NC_APP_IMAGE is in local storage (install.sh calls build-app.sh: a no-op only then)" \
     podman image exists "$NC_APP_IMAGE"
   python3 "$HERE/snapshot.py" take "$WORK/snap-step3-before.json"
-  # Diagnosis of the app stall after the restart (runs 52161599630, 52164090132): probes inside the app container
-  # (database and Redis by name, by address, name lookups only) and the process ids of the network name server.
+  # Probes inside the app container (database and Redis by name, by address, name lookups only) and the process ids
+  # of the network name server: they showed the app stall of the earlier runs (the bridge moved its MAC address).
   fact step3_aardvark_dns_before "$(aardvark_pids)"
   ncprobe_start 900
+  # The bridge of nextcloud-network: its MAC address, polled inside the rootless network namespace through the step,
+  # and whether it is left to the kernel (addr_assign_type 1) or fixed (3) before and after.
+  br=$(nc_bridge_name)
+  ns=$(nc_netns_pid "$br" || true)
+  printf '%s %s\n' "${br:-none}" "${ns:-none}" >"$WORK/step3.bridge"
+  nc_assign_type "$ns" "$br" >"$WORK/step3.assign-before"
+  rm -f "$WORK/bridgewatch.stop"
+  if [[ -n $br && -n $ns ]]; then
+    setsid nohup sudo nsenter -t "$ns" -n python3 -I "$HERE/bridgewatch.py" watch --dev "$br" \
+      --out "$RES/nc-bridge-step3.jsonl" --stop "$WORK/bridgewatch.stop" --interval 0.1 >"$WORK/bridgewatch.log" 2>&1 &
+    sleep 1
+  fi
   t0=$(date +%s.%N)
   printf '%s\n' "$t0" >"$WORK/step3.t0"
   rec marker --step step3 --event start
-  say "step 3: Nextcloud maint/image-v1 $NC_AFTER"
-  git clone --quiet --branch maint/image-v1 "$NC_REPO" "$dir"
-  git -C "$dir" -c advice.detachedHead=false checkout --quiet --detach "$NC_AFTER"
-  check step3 "rev-parse HEAD prints $NC_AFTER" head_is "$dir" "$NC_AFTER"
+  say "step 3: the Nextcloud candidate = refs/pull/$NC_PR/merge $NC_CAND (tree $NC_CAND_TREE)"
+  fact nextcloud_candidate "refs/pull/$NC_PR/merge $NC_CAND tree $NC_CAND_TREE parents $NC_CAND_PARENTS"
+  candidate_checkout nextcloud "$NC_REPO" "$NC_PR" "$NC_CAND" "$NC_CAND_TREE" "$NC_CAND_PARENTS" "$dir"
+  git -C "$dir" log --oneline -4 | tee "$RES/nextcloud-candidate-log.txt"
+  check step3 "the checkout is the Nextcloud candidate (refs/pull/$NC_PR/merge ${NC_CAND:0:12}, tree ${NC_CAND_TREE:0:12})" \
+    candidate_is nextcloud "$dir" "$NC_CAND" "$NC_CAND_TREE"
   check step3 'git status --porcelain is empty' tree_clean "$dir"
   (cd "$dir" && scripts/install.sh --dry-run) >"$RES/nextcloud-dryrun-before.log" 2>&1 || true # judged by the gate
   cat "$RES/nextcloud-dryrun-before.log"
-  check step3 'the dry run matches the rehearsal exactly' python3 "$HERE/dryrun_gate.py" nextcloud-before-install "$RES/nextcloud-dryrun-before.log"
+  check step3 'the dry run prints exactly the predicted lines (the office and the gateway unit change)' \
+    python3 "$HERE/dryrun_gate.py" nextcloud-before-install "$RES/nextcloud-dryrun-before.log"
   if ! gate step3; then
     rec marker --step step3 --event end
     return 1
   fi
   if (cd "$dir" && scripts/install.sh) >"$RES/nextcloud-install.log" 2>&1; then rc=0; else rc=$?; fi
   if [[ $rc != 0 ]]; then
-    # install.sh stops without a message when an occ call after its status check fails (that call's output goes to
-    # /dev/null). Run the same install.sh once more, as the owner would: it restarts nothing that already restarted
-    # and repeats the idempotent configuration and the smoke test. The first exit code still decides the check
-    # 'install.sh exited 0'; the second run is recorded.
+    # The written procedure's safety net (decided: the package fix first, one retry kept): when install.sh stops,
+    # run the same install.sh once more: it restarts nothing that already restarted and repeats the idempotent
+    # configuration and the smoke test. The first exit code still decides the check 'install.sh exited 0'; the
+    # second run is recorded.
     if (cd "$dir" && scripts/install.sh) >"$RES/nextcloud-install-again.log" 2>&1; then again=0; else again=$?; fi
     printf '%s\n' "$again" >"$WORK/step3-again.rc"
   fi
   rec marker --step step3 --event end
+  read -r br ns <"$WORK/step3.bridge"
+  nc_assign_type "$ns" "$br" >"$WORK/step3.assign-after"
   # Diagnosis only (nothing is repaired here): Nextcloud's own log entries of the step, kept as a result file and
   # scrubbed like every other one (secrets, access tokens); check3 prints a shortened summary.
   nclog_since "$t0" "$RES/nextcloud-log-step3.jsonl"
@@ -1255,9 +1435,35 @@ phase_step3() {
 }
 
 phase_check3() {
-  local dir=$HOME/woow-nextcloud-${NC_AFTER:0:12} app_before app_after last_log=$RES/nextcloud-install.log
+  local dir app_before app_after last_log=$RES/nextcloud-install.log start end br ns mac
+  candidates_load
+  dir=$HOME/woow-nextcloud-${NC_CAND:0:12}
   sleep "$SETTLE"
+  touch "$WORK/bridgewatch.stop"
   rec downtime --step step3 --settle "$SETTLE"
+  sleep 1
+  [[ ! -e $RES/nc-bridge-step3.jsonl ]] || sudo chown "$(id -u):$(id -g)" "$RES/nc-bridge-step3.jsonl"
+  read -r start end < <(python3 -I -c '
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+s = [r["t"] for r in rows if r.get("step") == "step3" and r["event"] == "start"]
+e = [r["t"] for r in rows if r.get("step") == "step3" and r["event"] == "end"]
+print(s[0] if s else 0, (e[-1] if e else 0) + float(sys.argv[2]))' "$RES/markers.jsonl" "$SETTLE")
+  read -r br ns <"$WORK/step3.bridge"
+  # The bridge MAC address (the package fix: install.sh fixes it before it restarts anything, the gateway at its start)
+  check check3 'the bridge of nextcloud-network kept its MAC address through step 3 (polled every 0.1 s inside the rootless network namespace)' \
+    python3 "$HERE/bridgewatch.py" analyze --file "$RES/nc-bridge-step3.jsonl" --start "$start" --end "$end" \
+    --json "$RES/nc-bridge-step3.json"
+  info check3 'bridge address before step 3 (addr_assign_type: 1 = left to the kernel, 3 = fixed)' \
+    "bridge ${br:-none}: addr_assign_type $(cat "$WORK/step3.assign-before")"
+  check check3 'the bridge address is fixed after step 3 (addr_assign_type 3)' same_value 3 "$(cat "$WORK/step3.assign-after")"
+  check check3 'install.sh fixed the bridge address before it restarted anything' \
+    log_has "$RES/nextcloud-install.log" 'keeps the MAC address'
+  mac=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("mac_at_start") or "none")' "$RES/nc-bridge-step3.json" 2>/dev/null || echo none)
+  check check3 "the gateway's start (ExecStartPre=) fixed the same address ($mac)" bash -c \
+    "sudo journalctl --no-pager -o cat --since '@$(cut -c1-17 "$WORK/step3.t0")' SYSLOG_IDENTIFIER=nextcloud-gateway | grep -F 'keeps the MAC address $mac'"
+  check check3 'nextcloud-gateway.container carries the bridge MAC pin (ExecStartPre=)' \
+    bash -c "grep -F 'pin-bridge-mac' '$QDIR/nextcloud-gateway.container'"
   info check3 'the Nextcloud app around the restart: status.php through the gateway, database and Redis from inside the app container, Nextcloud log' \
     "$(python3 "$HERE/ncstall.py" window --res "$RES" --step step3 --settle "$SETTLE" \
       --log "$RES/nextcloud-log-step3.jsonl" --json "$RES/nextcloud-step3-stall.json" 2>&1 || true)"
@@ -1275,7 +1481,7 @@ phase_check3() {
     "grep -F '$NC_APP_IMAGE is cached' '$RES/nextcloud-install.log' && ! grep -F 'building $NC_APP_IMAGE' '$RES/nextcloud-install.log'"
   check check3 'nextcloud-office.container pins hexify_embedded_urls=false' bash -c \
     "grep -F -- '--o:hexify_embedded_urls=false' '$QDIR/nextcloud-office.container'"
-  check check3 'gateway.conf is the one of 284266a' cmp "$HOME/.config/nextcloud/gateway.conf" "$dir/config/gateway.conf"
+  check check3 'gateway.conf is the one of the candidate' cmp "$HOME/.config/nextcloud/gateway.conf" "$dir/config/gateway.conf"
   (cd "$dir" && scripts/install.sh --dry-run) >"$RES/nextcloud-dryrun-after.log" 2>&1 || true # judged by the gate
   check check3 'a second dry run of the same checkout has nothing left to change' \
     python3 "$HERE/dryrun_gate.py" nextcloud-after-install "$RES/nextcloud-dryrun-after.log"
@@ -1317,7 +1523,49 @@ phase_check3() {
   rec expect --phase check3 --step step3 --probe cockpit-main --none
   rec expect --phase check3 --step step3 --probe apporo-entrance --none
   ncprobe_stop
+  nc_step3_record
+  info check3 'step 3 in numbers (install.sh exit, silent stop, occ retries, the wait after the restart, bridge)' \
+    "$(cat "$RES/nc-step3.json" 2>&1)"
+  check check3 'install.sh did not stop without a message (silent stop)' json_ok "$(cat "$RES/nc-step3.json" 2>/dev/null || echo '{}')" \
+    "d.get('silent_stop') is False"
+  # The EMQX checks over the whole run (the broker was not restarted in step 3).
+  check check3 'no bad login accepted during the whole run (from the probes start to here)' \
+    python3 "$HERE/emqxcheck.py" badlogins --res "$RES" --all --json "$RES/emqx-badlogins-all.json"
+  check check3 'no MQTT or dashboard password anywhere in the journal of the whole run, nor in the container log (counts only)' \
+    emqx_pw_none final
   gate check3
+}
+
+nc_step3_record() { # nc-step3.json: install.sh's exit codes, a silent stop, occ retries, the wait, the bridge facts
+  python3 -I - "$RES" "$WORK" <<'PY'
+import json, os, re, sys
+res, work = sys.argv[1:3]
+def read(path, default=None):
+    try:
+        return open(path, encoding='utf-8', errors='replace').read().strip()
+    except OSError:
+        return default
+log = read(os.path.join(res, 'nextcloud-install.log'), '')
+rc = read(os.path.join(work, 'step3.rc'))
+again = read(os.path.join(work, 'step3-again.rc'))
+errors = [l for l in log.splitlines() if ': ERROR: ' in l]
+waited = [l for l in log.splitlines() if 'occ status runs (two checks in a row' in l]
+bridge = None
+try:
+    bridge = json.load(open(os.path.join(res, 'nc-bridge-step3.json')))
+except (OSError, ValueError):
+    pass
+rc_i = int(rc) if rc and rc.lstrip('-').isdigit() else None
+record = {'install_rc': rc_i, 'again_rc': int(again) if again and again.lstrip('-').isdigit() else None,
+          'silent_stop': rc_i is None or (rc_i != 0 and not errors), 'error_lines': [l[:300] for l in errors[:5]],
+          'occ_retries': sum(1 for l in log.splitlines() if 'trying again for up to' in l),
+          'occ_succeeded_after_retry': sum(1 for l in log.splitlines() if re.search(r'succeeded at attempt \d+', l)),
+          'waited_for_the_app': [l.split('install.sh: ', 1)[-1][:200] for l in waited],
+          'pinned_by_install_sh': any('keeps the MAC address' in l for l in log.splitlines()),
+          'assign_type_before': read(os.path.join(work, 'step3.assign-before')),
+          'assign_type_after': read(os.path.join(work, 'step3.assign-after')), 'bridge': bridge}
+json.dump(record, open(os.path.join(res, 'nc-step3.json'), 'w'), indent=1, sort_keys=True)
+PY
 }
 
 # ---- reproduction of the EMQX finding of run 52127384081 (a job of its own) ----------------------------------
@@ -1339,18 +1587,36 @@ for line in hits[:2]:
 print(f"{len(hits)} line(s)")' "$PRIV/mqtt-password"
 }
 
+repro_clients_start() { # 8 clients that connect as fast as they can (the first one is the connect probe of the downtime
+  # analysis), a steady client and the bad-login probe; all stop when $WORK/repro.stop exists
+  local i out
+  rm -f "$WORK/repro.stop"
+  for i in 1 2 3 4 5 6 7 8; do
+    out=$RES/repro-$1-connect-$i.jsonl
+    ((i > 1)) || out=$RES/probe-mqtt-connect.jsonl
+    setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
+      --timeout 2 probe --out "$out" --stop-file "$WORK/repro.stop" --interval 0.01 >/dev/null 2>&1 &
+  done
+  setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
+    --timeout 2 steady --out "$RES/probe-mqtt-steady.jsonl" --stop-file "$WORK/repro.stop" --interval 0.25 >/dev/null 2>&1 &
+  setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
+    --timeout 2 badprobe --out "$RES/probe-mqtt-badlogin.jsonl" --stop-file "$WORK/repro.stop" --interval 0.1 >/dev/null 2>&1 &
+  sleep 3
+}
+repro_clients_stop() { touch "$WORK/repro.stop"; sleep 3; }
+
 phase_repro_emqx() {
-  local old=$HOME/woow-emqx-${EMQX_BEFORE:0:12} stop=$WORK/repro.stop sha new n=0 found=0 i rc
+  local old=$HOME/woow-emqx-${EMQX_BEFORE:0:12} new n=0 found=0 i rc t0 steps='repro-upgrade'
+  candidates_load
   say 'reproduction: MQTT clients keep connecting (as real devices do) while emqx.service restarts'
   write_mqtt_password
+  write_emqx_dashboard_password
   mask
   check repro 'before: the MQTT password is neither in the emqx.service journal nor in the container log' mqtt_pw_absent
-  rm -f "$stop"
-  for i in 1 2 3 4 5 6 7 8; do
-    setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
-      --timeout 2 probe --out "$RES/repro-connect-$i.jsonl" --stop-file "$stop" --interval 0.01 >/dev/null 2>&1 &
-  done
-  sleep 3
+  # 1. The finding, as a positive control: the installed 937ab4b1 (EMQX 5.8.9 without the listener stop) logs a
+  # connecting client's password when it stops.
+  repro_clients_start control
+  rec marker --step repro-control --event start
   while ((n < 5)); do
     n=$((n + 1))
     say "restart $n of emqx.service (the restart install.sh and upgrade.sh do) while 8 clients connect"
@@ -1358,26 +1624,66 @@ phase_repro_emqx() {
     wait_healthy woow-emqx 180 || true
     if mqtt_pw_present >/dev/null; then found=$n; break; fi
   done
-  touch "$stop"
-  sleep 3
+  rec marker --step repro-control --event end
+  repro_clients_stop
   fact repro_restarts_until_leak "$found"
-  check repro "EMQX wrote a connecting client's password to its log during a restart (restart $n of at most 5)" mqtt_pw_present
-  info repro 'the logged line, the password replaced by ***' "$(mqtt_pw_lines_masked)"
+  check repro "control: EMQX 937ab4b1 wrote a connecting client's password to its log during a restart (restart $n of at most 5)" mqtt_pw_present
+  info repro 'control: the logged line, the password replaced by ***' "$(mqtt_pw_lines_masked)"
   (cd "$old" && tests/smoke.sh) >"$RES/repro-smoke-937ab4b.log" 2>&1 || true
-  check repro "the installed package's own smoke test (937ab4b1) now fails on A8" \
+  check repro "control: the installed package's own smoke test (937ab4b1) now fails on A8" \
     log_has "$RES/repro-smoke-937ab4b.log" 'FAIL A8 the MQTT password appears'
-  sha=$(git ls-remote "$EMQX_REPO" refs/heads/main | cut -f1)
-  new=$HOME/woow-emqx-${sha:0:12}
-  fact emqx_main_sha "$sha"
-  git clone --quiet "$EMQX_REPO" "$new"
-  git -C "$new" -c advice.detachedHead=false checkout --quiet --detach "$sha"
-  for i in 1 2; do
-    if (cd "$new" && scripts/upgrade.sh) >"$RES/repro-upgrade-$i.log" 2>&1; then rc=0; else rc=$?; fi
-    mask
-    check repro "step 2 on such a machine, attempt $i: upgrade.sh at main ${sha:0:12} fails its smoke test on A8 and rolls back" \
-      bash -c "test $rc != 0 && grep -F 'FAIL A8 the MQTT password appears' '$RES/repro-upgrade-$i.log' && grep -F 'upgrade failed and was rolled back' '$RES/repro-upgrade-$i.log'"
+  info repro 'control: bad logins during the restarts of 937ab4b1 (its listeners open while the broker boots, before authentication is ready)' \
+    "$(python3 "$HERE/emqxcheck.py" badlogins --res "$RES" --step repro-control --settle 0 --json "$RES/emqx-badlogins-control.json" 2>&1)"
+  # 2. The EMQX candidate on that machine (the password of the control stays in the journal), under the same load:
+  # upgrade.sh, then 5 restarts. Nothing may log a password, every start must open the listeners only through the
+  # start gate, and no bad login may get in.
+  new=$HOME/woow-emqx-${EMQX_CAND:0:12}
+  fact emqx_candidate "refs/pull/$EMQX_PR/merge $EMQX_CAND tree $EMQX_CAND_TREE parents $EMQX_CAND_PARENTS"
+  candidate_checkout emqx "$EMQX_REPO" "$EMQX_PR" "$EMQX_CAND" "$EMQX_CAND_TREE" "$EMQX_CAND_PARENTS" "$new"
+  check repro "the checkout is the EMQX candidate (refs/pull/$EMQX_PR/merge ${EMQX_CAND:0:12}, tree ${EMQX_CAND_TREE:0:12})" \
+    candidate_is emqx "$new" "$EMQX_CAND" "$EMQX_CAND_TREE"
+  repro_clients_start candidate
+  t0=$(date +%s.%6N)
+  printf '%s\n' "$t0" >"$WORK/repro-candidate.t0"
+  rec marker --step repro-candidate --event start
+  rec marker --step repro-upgrade --event start
+  if (cd "$new" && scripts/upgrade.sh) >"$RES/repro-upgrade.log" 2>&1; then rc=0; else rc=$?; fi
+  rec marker --step repro-upgrade --event end
+  mask
+  check repro "upgrade.sh of the EMQX candidate succeeds there while the 8 clients keep connecting (exit $rc)" bash -c \
+    "test $rc = 0 && grep -F 'upgrade complete (unit snapshot:' '$RES/repro-upgrade.log'"
+  check repro 'its full smoke test: 0 failed (the A8 of the candidate counts the broker run since upgrade.sh started)' \
+    full_smoke_summary_ok "$RES/repro-upgrade.log"
+  info repro "the candidate's A8 lines (the control's password is reported as one of an earlier broker run, not counted)" \
+    "$(grep -E '^(PASS|WARN|FAIL) A8' "$RES/repro-upgrade.log" 2>&1)"
+  sleep 10
+  for i in 1 2 3 4 5; do
+    say "restart $i of 5 of emqx.service with the candidate while 8 clients connect"
+    rec marker --step "repro-r$i" --event start
+    systemctl --user restart emqx.service || true # returns once the start gate opened the listeners (ExecStartPost=)
+    wait_healthy woow-emqx 180 || true
+    rec marker --step "repro-r$i" --event end
+    steps="$steps,repro-r$i"
+    sleep 10
   done
-  check repro 'after the rollbacks the previous broker is healthy' wait_healthy woow-emqx 180
+  rec marker --step repro-candidate --event end
+  repro_clients_stop
+  for i in ${steps//,/ }; do rec downtime --step "$i" --settle 10 >/dev/null; done
+  emqx_gate_journal "$t0" "$RES/emqx-gate-repro.log"
+  check repro 'the start gate opened the MQTT listeners at all 6 broker starts (the upgrade and 5 restarts), only once authentication and authorization were ready' \
+    python3 "$HERE/emqxcheck.py" gate --journal "$RES/emqx-gate-repro.log" --at-least 6 --json "$RES/emqx-gate-repro.json"
+  check repro 'the authenticate and authorize hooks are in place, their deny hooks gone, the listeners open' emqx_hooks_ok repro
+  check repro "no MQTT or dashboard password in any journal since the candidate's upgrade started, nor in the container log (counts only)" \
+    emqx_pw_none repro "$t0"
+  check repro "no bad login accepted since the candidate's upgrade started (the right user with a wrong password, no credentials, an unknown user)" \
+    python3 "$HERE/emqxcheck.py" badlogins --res "$RES" --step repro-candidate --settle 0 --json "$RES/emqx-badlogins-repro.json"
+  check repro 'emqx.service NRestarts=0 (no failed start gate)' same_value 0 "$(systemctl --user show -p NRestarts --value emqx.service)"
+  info repro 'client gap per broker start (the upgrade, then 5 restarts): MQTT connect probe and steady client' \
+    "$(python3 "$HERE/emqxcheck.py" gaps --res "$RES" --steps "$steps" --json "$RES/emqx-gaps-repro.json" 2>&1)"
+  (cd "$new" && tests/smoke.sh) >"$RES/repro-smoke-candidate.log" 2>&1 || true
+  check repro "the candidate's smoke test at the end: 0 failed" bash -c \
+    "grep -E '^[0-9]+ passed, 0 failed, [0-9]+ warnings$' '$RES/repro-smoke-candidate.log'"
+  check repro 'the broker is healthy at the end' wait_healthy woow-emqx 120
   gate repro
 }
 
@@ -1524,7 +1830,7 @@ phase_measure_nextcloud() {
 
 phase_final() {
   mkdir -p "$RES" "$PRIV"
-  touch "$WORK/probes.stop" "$WORK/measure.stop"
+  touch "$WORK/probes.stop" "$WORK/measure.stop" "$WORK/bridgewatch.stop" "$WORK/repro.stop"
   ncprobe_stop
   sleep 2
   say 'collect (results are scrubbed of every generated credential before upload)'

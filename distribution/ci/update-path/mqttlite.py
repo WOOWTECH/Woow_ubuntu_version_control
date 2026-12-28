@@ -4,6 +4,8 @@
 CI only: it runs on a throwaway GitHub-hosted runner against the EMQX broker the run installed there.
 
   probe           connect/CONNACK/disconnect in a loop, one JSON line per attempt (downtime measurement)
+  badprobe        logins that must be refused, in a loop: the right user with a wrong password, no credentials at
+                  all, an unknown user; one JSON line per attempt (result accepted, refused or error)
   steady          one long-lived connection with PINGREQ; JSON lines for connected/disconnected events
   retain-set      publish a retained QoS 1 message
   retain-get      subscribe with a new clean session and report the retained message
@@ -17,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
 import socket
 import struct
 import sys
@@ -238,6 +241,53 @@ def cmd_probe(args):
     return 0
 
 
+BAD_KINDS = ('wrong-password', 'anonymous', 'unknown-user')
+
+
+def bad_credentials(kind, user, real):
+    """(user, password) of one bad login: never the real password (a fresh random one is drawn until it differs)."""
+    if kind == 'anonymous':
+        return None, None
+    password = secrets.token_urlsafe(18)
+    while password == real:
+        password = secrets.token_urlsafe(18)
+    if kind == 'unknown-user':
+        return f'woow-ci-nobody-{secrets.token_hex(4)}', password
+    return user, password
+
+
+def cmd_badprobe(args):
+    """Logins that the broker must refuse; an accepted one is recorded as such (and disconnected at once)."""
+    real = read_secret(args.password_file)
+    n = 0
+    with open(args.out, 'a', encoding='utf-8', buffering=1) as out:
+        while not stopped(args):
+            kind = BAD_KINDS[n % len(BAD_KINDS)]
+            user, password = bad_credentials(kind, args.user, real)
+            started, result, code, err = time.time(), 'error', None, ''
+            try:
+                conn = Conn(args.host, args.port, args.timeout)
+                try:
+                    conn.send(connect_packet(f'woow-ci-bad-{os.getpid()}-{n}', user, password, True, 10))
+                    ptype, _, body = conn.read_packet(args.timeout)
+                    if ptype == CONNACK:
+                        code = parse_connack(body)[1]
+                        result = 'accepted' if code == 0 else 'refused'
+                        if code == 0:
+                            conn.send(packet(DISCONNECT))
+                    else:
+                        err = f'unexpected answer type {ptype}'
+                finally:
+                    conn.close()
+            except (OSError, MqttError, ValueError) as error:
+                err = f'{type(error).__name__}: {str(error)[:120]}'
+            out.write(json.dumps({'t': round(started, 3), 'kind': kind, 'result': result, 'code': code,
+                                  'ms': round((time.time() - started) * 1000), 'err': err}) + '\n')
+            n += 1
+            time.sleep(max(0.0, args.interval - (time.time() - started)))
+    return 0
+
+
 def cmd_steady(args):
     """A client that stays connected (like a real device); records when it loses and regains the broker."""
     with open(args.out, 'a', encoding='utf-8', buffering=1) as out:
@@ -352,7 +402,7 @@ def main(argv=None):
     parser.add_argument('--password-file', required=True)
     parser.add_argument('--timeout', type=float, default=3.0)
     sub = parser.add_subparsers(dest='command', required=True)
-    for name in ('probe', 'steady'):
+    for name in ('probe', 'steady', 'badprobe'):
         p = sub.add_parser(name)
         p.add_argument('--out', required=True)
         p.add_argument('--stop-file', required=True)
@@ -379,7 +429,7 @@ def main(argv=None):
     p.add_argument('--wait', type=float, default=5.0)
     args = parser.parse_args(argv)
     args.stop_file = getattr(args, 'stop_file', '')
-    commands = {'probe': cmd_probe, 'steady': cmd_steady, 'retain-set': cmd_retain_set,
+    commands = {'probe': cmd_probe, 'steady': cmd_steady, 'badprobe': cmd_badprobe, 'retain-set': cmd_retain_set,
                 'retain-get': cmd_retain_get, 'session-create': cmd_session_create,
                 'session-publish': cmd_session_publish, 'session-check': cmd_session_check}
     try:
