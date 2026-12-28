@@ -85,7 +85,8 @@ def build_tree(root):
     os.symlink('/usr/lib/systemd/system/ssh.socket', Path(root) / 'etc/systemd/system/sockets.target.wants/ssh.socket')
     write(root, 'etc/sudoers.d/woow-image-build', 'woow ALL=(ALL) NOPASSWD: ALL\n')
     write(root, 'etc/gdm3/custom.conf', '[daemon]\nAutomaticLoginEnable=true\nAutomaticLogin=woow\n')
-    write(root, 'etc/woow-image/image.json', json.dumps({'release': 'test-release', 'repo_commit': 'c' * 40, 'lock_sha256': 'd' * 64}))
+    write(root, 'etc/woow-image/image.json', json.dumps({'release': 'test-release', 'repo_commit': 'c' * 40, 'lock_sha256': 'd' * 64,
+                                                        'user_repo': USER_REPO}))
     write(root, 'etc/systemd/system/woowtech-piweb-gateway.service', '[Service]\nExecStart=/bin/true\n')
     # what build.py install-first-boot puts on the build machine
     for unit in ('woow-first-boot-identity.service', 'woow-first-boot.service', 'woow-first-login-check.timer'):
@@ -138,6 +139,8 @@ def build_tree(root):
     return home
 
 
+# build.py's repository copy at the build commit (image.json user_repo), which seal keeps
+USER_REPO = '.local/share/woow-image/repo'
 COMPONENT_UNITS = {
     'woow-mcp-edge.container': '[Container]\nContainerName=woow-mcp-edge\nImage=localhost/woow-release/nextcloud-gateway:696695300a3c\n'
                                'Pull=never\nVolume=%h/.config/woow-mcp-edge/nginx.conf:/etc/nginx/nginx.conf:ro,Z\n',
@@ -149,12 +152,21 @@ COMPONENT_UNITS = {
 }
 
 
+def locked_images():
+    """The lock's image reference of each component container, as the units in COMPONENT_UNITS name it."""
+    return {re.search('^ContainerName=(.+)$', text, re.M)[1]: re.search('^Image=(.+)$', text, re.M)[1]
+            for text in COMPONENT_UNITS.values()}
+
+
 def build_components(root, home, steps=None):
     """What the five component steps leave on the build machine (woowtechbot left out: not in the materials), and
     build.py's build record naming them done."""
     units = home + '/.config/systemd/user'
     for name, text in COMPONENT_UNITS.items():
         write(root, home + '/.config/containers/systemd/' + name, text)
+    # the release lock in the repository copy: verify.py static compares the component units with it
+    write(root, f'{home}/{USER_REPO}/distribution/releases/test-release/lock.json',
+          json.dumps({'containers': {name: {'image': image, 'image_id': 'e' * 64} for name, image in locked_images().items()}}))
     for unit in ('podman-hc-watchdog.service', 'podman-hc-watchdog.timer', 'podman-hc-watchdog.path'):
         write(root, units + '/' + unit, '[Unit]\n')
     for unit, target in verify.WATCHDOG_UNITS.items():
@@ -163,7 +175,14 @@ def build_components(root, home, steps=None):
     write(root, home + '/' + verify.WATCHDOG_PROGRAM, '#!/usr/bin/python3\n')
     write(root, home + '/.config/woow-mcp-edge/nginx.conf', 'events {}\n')  # rendered per device: seal removes it
     write(root, home + '/.config/woow-mcp-edge/woow-mcp-edge.env', 'EDGE_REMOTE_PEERS=\n')
-    write(root, home + '/.local/state/podman-hc-watchdog/incidents/20261228-0101/processes.txt', 'build processes\n')
+    # what the watchdog keeps in its state folder after its runs during the build (seal empties the folder)
+    watchdog = home + '/.local/state/podman-hc-watchdog/'
+    write(root, watchdog + 'incidents/20261228-0101/processes.txt', 'build processes\n')
+    write(root, watchdog + 'backup/20261228-0100/podman-hc-watchdog.timer', '[Timer]\n')
+    write(root, watchdog + 'status.json', '{"orphans": [], "containers": ["app"]}\n')
+    write(root, watchdog + 'actions.log', '2026-12-28T01:01:00 app: healthcheck timer created (every 30s)\n')
+    write(root, watchdog + 'lock', '')
+    write(root, watchdog + 'reexec-times', '1798416000.0\n')
     write(root, home + '/.local/state/woow-release/test-release/components.json',
           json.dumps({'mcp-edge': {'state': 'running'}, 'hc-watchdog': {'state': 'enabled'},
                       'headscale-ngrok': {'state': 'account-gated', 'image': 'present'},
@@ -267,9 +286,10 @@ class SealTests(unittest.TestCase):
     def test_seal_removes_the_components_per_machine_state_and_verify_checks_them(self):
         self.sealer().run()
         h = self.root / self.home
-        for gone in ('.local/state/podman-hc-watchdog/incidents', '.config/woow-mcp-edge/nginx.conf',
-                     '.config/woow-mcp-edge/woow-mcp-edge.env'):
+        for gone in ('.config/woow-mcp-edge/nginx.conf', '.config/woow-mcp-edge/woow-mcp-edge.env'):
             self.assertFalse(lib.exists(h / gone), gone)
+        # everything the watchdog wrote during the build (status, actions log, lock, incidents, backups); the folder stays
+        self.assertEqual(list((h / '.local/state/podman-hc-watchdog').iterdir()), [])
         for kept in COMPONENT_UNITS:
             self.assertTrue((h / '.config/containers/systemd' / kept).is_file(), kept)
         self.assertTrue((h / '.config/systemd/user/timers.target.wants/podman-hc-watchdog.timer').is_symlink())
@@ -285,6 +305,31 @@ class SealTests(unittest.TestCase):
                      'mcp-path-token-record', 'removed:component-build-state'):
             self.assertEqual(checks[name]['status'], 'pass', (name, checks[name]['detail']))
         self.assertIn('not in this image', checks['component-woowtechbot']['detail'])
+        # a watchdog record of the build machine left in the image fails
+        write(self.root, self.home + '/.local/state/podman-hc-watchdog/status.json', '{}\n')
+        checks = {c['name']: c for c in verify.static_checks(verify.Context(self.root, user='woow', home=self.home))['checks']}
+        self.assertEqual(checks['removed:component-build-state']['status'], 'fail')
+
+    def test_verify_static_needs_the_mcp_path_token_record_of_this_seal(self):
+        self.sealer().run()
+        sealed = self.root / lib.SEAL_RECORD
+        record = json.loads(sealed.read_text())
+
+        def check():
+            return {c['name']: c for c in verify.static_checks(
+                verify.Context(self.root, user='woow', home=self.home))['checks']}['mcp-path-token-record']
+        self.assertEqual(check()['status'], 'pass')
+        for tokens in (None, {}, {'salt': ''}, {'salt': 'not-hex' * 5}, {'salt': '7' * 31}, 'salt'):
+            with self.subTest(tokens=tokens):
+                changed = dict(record)
+                if tokens is None:
+                    del changed['mcp_path_tokens']
+                else:
+                    changed['mcp_path_tokens'] = tokens
+                sealed.write_text(json.dumps(changed))
+                found = check()
+                self.assertEqual(found['status'], 'fail')
+                self.assertIn('no MCP path token salt', found['detail'])
 
     def test_verify_static_fails_each_missing_component_piece(self):
         self.sealer().run()
@@ -300,7 +345,24 @@ class SealTests(unittest.TestCase):
         edge = h / '.config/containers/systemd/woow-mcp-edge.container'
         edge.write_text(edge.read_text().replace('Pull=never\n', ''))
         self.assertEqual(status('component-mcp-edge'), 'fail')
+        # pinned, but not to the image the lock records
+        edge.write_text(COMPONENT_UNITS['woow-mcp-edge.container'].replace(
+            'Image=localhost/woow-release/nextcloud-gateway:696695300a3c', 'Image=docker.io/nginxinc/nginx-unprivileged:1.29.3'))
+        self.assertEqual(status('component-mcp-edge'), 'fail')
         edge.write_text(COMPONENT_UNITS['woow-mcp-edge.container'])
+        tunnel = h / '.config/containers/systemd/apporo-cockpit-tunnel.container'
+        tunnel.write_text(COMPONENT_UNITS['apporo-cockpit-tunnel.container'].replace(':d01b1c14c9b1', ':latest'))
+        self.assertEqual(status('component-account-gated'), 'fail')
+        tunnel.write_text(COMPONENT_UNITS['apporo-cockpit-tunnel.container'])
+        # without the release lock in the repository copy the images cannot be compared
+        lock = h / USER_REPO / 'distribution/releases/test-release/lock.json'
+        saved = lock.read_text()
+        lock.unlink()
+        checks = {c['name']: c for c in verify.static_checks(context())['checks']}
+        for name in ('component-mcp-edge', 'component-account-gated'):
+            self.assertEqual(checks[name]['status'], 'fail', name)
+            self.assertIn('the release lock in the repository copy cannot be read', checks[name]['detail'])
+        lock.write_text(saved)
         gate = h / '.config/systemd/user/apporo-cockpit-tunnel.service.d' / lib.ACCOUNT_DROPIN
         text = gate.read_text()
         gate.write_text('[Unit]\n')
@@ -1332,6 +1394,12 @@ class DynamicComponentTests(unittest.TestCase):
                           for name, token in self.tokens.items()}}))
         self.units = {'podman-hc-watchdog.timer': ('active', 'yes'), 'podman-hc-watchdog.path': ('active', 'yes'),
                       'headscale-ngrok.service': ('inactive', 'no'), 'apporo-cockpit-tunnel.service': ('inactive', 'no')}
+        # systemctl show besides ActiveState and ConditionResult: LoadState (default loaded), ConditionTimestampMonotonic
+        # (default: evaluated on this boot; '0': never) and DropInPaths (a gated unit carries its account gate)
+        self.loads, self.stamps = {}, {}
+        self.dropins = {unit: ['/usr/lib/systemd/user/service.d/10-timeout-abort.conf',
+                               str(self.home / '.config/systemd/user' / (unit + '.d') / lib.ACCOUNT_DROPIN)]
+                        for unit in ('headscale-ngrok.service', 'apporo-cockpit-tunnel.service')}
 
     def checks(self, plan=None):
         test = self
@@ -1340,8 +1408,13 @@ class DynamicComponentTests(unittest.TestCase):
             def run(self, args, **kw):
                 args = [str(a) for a in args]
                 if args[:3] == ['systemctl', '--user', 'show']:
-                    active, condition = test.units.get(args[-1], ('inactive', ''))
-                    return subprocess.CompletedProcess(args, 0, f'ActiveState={active}\nConditionResult={condition}\n', '')
+                    unit = args[-1]
+                    active, condition = test.units.get(unit, ('inactive', ''))
+                    shown = {'LoadState': test.loads.get(unit, 'loaded'), 'ActiveState': active,
+                             'ConditionResult': condition, 'ConditionTimestampMonotonic': test.stamps.get(unit, '8123456'),
+                             'DropInPaths': ' '.join(test.dropins.get(unit, []))}
+                    asked = [a.removeprefix('--property=') for a in args if a.startswith('--property=')]
+                    return subprocess.CompletedProcess(args, 0, ''.join(f'{k}={shown[k]}\n' for k in asked), '')
                 if args[:2] == ['podman', 'exec']:
                     token = test.tokens.get(args[2])
                     if token is None:
@@ -1362,7 +1435,8 @@ class DynamicComponentTests(unittest.TestCase):
         for step in verify.COMPONENT_STEPS:
             self.assertNotIn('build-step:' + step, checks)
         gated = checks['component-account-gated']['detail']
-        self.assertIn('headscale-ngrok.service inactive (condition no): waits for', gated)
+        self.assertIn('headscale-ngrok.service inactive, its account gate loaded; skipped by its account gate on this '
+                      'boot (condition no); waits for', gated)
         self.assertIn('create ~/.config/woow-image/accounts/apporo-tunnel.ready', gated)
         self.assertIn('2 MCP products, each with its own token', checks['component-mcp-edge-tokens']['detail'])
         self.assertNotIn('e' * 64, json.dumps(checks))
@@ -1392,6 +1466,33 @@ class DynamicComponentTests(unittest.TestCase):
         self.assertEqual(self.checks()['component-account-gated']['status'], 'pass')
         self.units['headscale-ngrok.service'] = ('failed', 'yes')
         self.assertIn('its account is set up', self.checks()['component-account-gated']['detail'])
+
+    def test_a_gated_unit_systemd_never_tried_to_start_is_named_so_and_its_gate_must_be_loaded(self):
+        # ConditionResult=no with ConditionTimestampMonotonic=0: systemd never evaluated the condition (CI stage 2:
+        # headscale-ngrok's Network=headscale.network has no network unit without Headscale, so nothing starts it)
+        self.stamps['headscale-ngrok.service'] = '0'
+        check = self.checks()['component-account-gated']
+        self.assertEqual(check['status'], 'pass', check['detail'])
+        self.assertIn('headscale-ngrok.service inactive, its account gate loaded; not attempted on this boot: systemd '
+                      'never evaluated its condition', check['detail'])
+        self.assertNotIn('headscale-ngrok.service inactive, its account gate loaded; skipped', check['detail'])
+        self.assertIn('apporo-cockpit-tunnel.service inactive, its account gate loaded; skipped by its account gate',
+                      check['detail'])
+        # the loaded unit must carry the account gate, whether or not systemd tried to start it
+        self.dropins['headscale-ngrok.service'] = self.dropins['headscale-ngrok.service'][:1]
+        check = self.checks()['component-account-gated']
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('headscale-ngrok.service: the loaded unit does not carry its account gate', check['detail'])
+        self.dropins['headscale-ngrok.service'] = []
+        self.assertEqual(self.checks()['component-account-gated']['status'], 'fail')
+        self.dropins['headscale-ngrok.service'] = [str(self.home / '.config/systemd/user/headscale-ngrok.service.d'
+                                                       / lib.ACCOUNT_DROPIN)]
+        self.assertEqual(self.checks()['component-account-gated']['status'], 'pass')
+        # a Quadlet the generator did not turn into a unit
+        self.loads['apporo-cockpit-tunnel.service'] = 'not-found'
+        check = self.checks()['component-account-gated']
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('apporo-cockpit-tunnel.service is not-found', check['detail'])
 
     def test_woowtechbot_is_on_the_device_exactly_when_the_image_says_so(self):
         write(self.root, 'etc/woow-image/image.json', json.dumps({'release': 'test-release',

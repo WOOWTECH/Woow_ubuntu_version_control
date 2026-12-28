@@ -139,7 +139,8 @@ class PinnedSources(unittest.TestCase):
     def test_the_component_steps_fit_the_sources_the_selected_lock_pins(self):
         """woow-release.py components on the pinned MCP edge, watchdog and Headscale package: patch_images pins the
         units it installs, the package's own renderer renders the optional ngrok unit from its example settings
-        (CI has no Headscale), and the installers take the options the steps pass."""
+        (CI has no Headscale), the installers take the options the steps pass, and woow-release.py mcp installs each
+        MCP product on the port the edge passes that product's token URLs to."""
         release = load('woow_release_pinned_components', DIST / 'installer/woow-release.py')
         sources = Path(self.tmp.name) / 'sources'
         for repo in ('Woow_podman_mcp_edge', 'Woow_podman_hc_watchdog', 'Woow_podman_vpn_headscale_package'):
@@ -151,6 +152,13 @@ class PinnedSources(unittest.TestCase):
         self.assertEqual(self.snapshot(sources), first)
         edge = (sources / 'Woow_podman_mcp_edge/quadlet/woow-mcp-edge.container').read_text()
         self.assertIsNone(release.pinned_unit_problem(edge, 'woow-mcp-edge'))
+        # the edge's own fixed product -> MCP admin port map: /<product>/private_<token>/mcp goes to 127.0.0.1:<port>
+        conf = (sources / 'Woow_podman_mcp_edge/config/nginx.conf').read_text()
+        block = re.search(r'map \$mcp_product \$mcp_port \{(.*?)\}', conf, re.S)
+        self.assertIsNotNone(block, 'the pinned edge has no product -> MCP admin port map')
+        ports = {product: int(port) for product, port in re.findall(r'(?m)^\s*([a-z0-9-]+)\s+(\d+);', block[1])}
+        self.assertEqual(ports, dict(release.MCP_PRODUCTS),
+                         'woow-release.py MCP_PRODUCTS must install each MCP product on the port the pinned edge maps it to')
         package = sources / 'Woow_podman_vpn_headscale_package'
         out = Path(self.tmp.name) / 'ngrok'
         rendered = subprocess.run(['bash', str(release.HEADSCALE_NGROK_RENDER), str(package),

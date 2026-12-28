@@ -76,9 +76,12 @@ def gate_rows(boot, stage=1):
                'gate_condition_names_marker': True, 'load_state': 'not-found', 'active_state': 'inactive',
                'stand_in': False, 'fragment_path': None, 'drop_in_paths': [], 'marker_present': False}
         if stage == 2 and unit in STAGE2_GATED:
+            # as in run 52215080695: systemd skips apporo-cockpit-tunnel by its condition at boot; it never tries
+            # headscale-ngrok (its Network=headscale.network has no network unit without Headscale)
             row.update(load_state='loaded', fragment_path=f'/run/user/1000/systemd/generator/{unit}',
                        drop_in_paths=[f'/home/woow/.config/systemd/user/{unit}.d/10-woow-account-gate.conf'],
-                       at_boot={'condition': 'no', 'active': 'inactive', 'condition_checked': False,
+                       at_boot={'condition': 'no', 'active': 'inactive',
+                                'condition_checked': unit == 'apporo-cockpit-tunnel.service',
                                 'unit_file_state': 'generated'})
         if unit in STAND_INS:
             folder = ('/home/woow/.config/systemd/user/' if scope == 'user' else '/etc/systemd/system/') + unit + '.d/'
@@ -835,6 +838,30 @@ class ComponentRowsTest(unittest.TestCase):
             self.assertIn('account-gated units installed in stage 2: apporo-cockpit-tunnel.service, '
                           'headscale-ngrok.service', rows['F12']['detail'])
             self.assertEqual(rows['F7']['result'], 'partial')
+            # B13: what the boots did with the unit, and where this run proves the same gate
+            self.assertIn('headscale-ngrok.service boot 1: not attempted (systemd never evaluated its condition), boot 2: '
+                          'not attempted', rows['B13']['detail'])
+            self.assertIn('this run does not exercise its gate (verify.py checks that the loaded unit carries it); the '
+                          'same account gate is proven on apporo-cockpit-tunnel.service (skipped by its condition at boot) '
+                          'and the F12 stand-ins cockpit-apporo-pi-public.service, woow-pi-vpn-proxy.service',
+                          rows['B13']['detail'])
+            self.assertIn('apporo-cockpit-tunnel.service boot 1: skipped by its account gate, boot 2: skipped by its '
+                          'account gate', rows['B14']['detail'])
+            self.assertNotIn('does not exercise', rows['B14']['detail'])
+            self.assertIn('woow-mcp-edge up and healthy on both boots', rows['H15']['detail'])
+            self.assertIn('component-mcp-edge-tokens: boot 1 pass, boot 2 pass', rows['H15']['detail'])
+
+    def test_h15_says_where_the_edge_was_down(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot2/device.json'
+            data = json.loads(path.read_text())
+            data['facts']['containers'] = [c for c in data['facts']['containers'] if c['name'] != 'woow-mcp-edge']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['H15']['result'], 'fail')
+            self.assertIn('woow-mcp-edge not up and healthy on boot 2', rows['H15']['detail'])
+            self.assertNotIn('healthy on both boots', rows['H15']['detail'])
 
     def test_a_component_problem_fails_its_row(self):
         def failed(name, boot):

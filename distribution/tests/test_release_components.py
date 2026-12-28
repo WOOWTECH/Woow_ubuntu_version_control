@@ -305,6 +305,23 @@ class Installers(Home):
         with first, second, third, open(os.devnull, 'w') as log, self.assertRaises(SystemExit):
             r.component_apporo_ingress(log)
 
+    def test_an_apporo_overlay_without_exactly_one_image_placeholder_is_refused_before_anything_is_installed(self):
+        reviewed = r.APPORO_TUNNEL_UNIT.read_text()
+        self.assertEqual(reviewed.count('Image=@@IMAGE@@\n'), 1)
+        overlay = Path(self.tmp.name) / 'apporo-cockpit-tunnel.container'
+        for name, text in (('the image written in', reviewed.replace('Image=@@IMAGE@@', 'Image=' + TUNNEL['image'])),
+                           ('two placeholders', reviewed.replace('Image=@@IMAGE@@', 'Image=@@IMAGE@@\nImage=@@IMAGE@@')),
+                           ('no Image= line', reviewed.replace('Image=@@IMAGE@@\n', ''))):
+            overlay.write_text(text)
+            first, second, third = self.image()
+            with self.subTest(name), patch.object(r, 'APPORO_TUNNEL_UNIT', overlay), first, second, third, \
+                    open(os.devnull, 'w') as log, self.assertRaises(SystemExit) as refused:
+                r.component_apporo_ingress(log)
+            self.assertIn('the overlay must carry Image=@@IMAGE@@ once', str(refused.exception))
+            self.assertFalse((r.QDIR / 'apporo-cockpit-tunnel.container').exists())
+            self.assertFalse(r.APPORO_TUNNEL_DIR.exists())
+            self.assertFalse((r.USER_UNITS / 'apporo-cockpit-tunnel.service.d').exists())
+
     def test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt(self):
         # a receipt folder and file left open by an earlier install: the step makes them private
         receipt = Path(self.tmp.name) / '.local/state/woow-quadlet/woowtechbot/verified-images' / BOT['image_id']
@@ -337,6 +354,54 @@ class Installers(Home):
         runs = [c for c in self.commands if c[0] in ('bash', 'sudo')]
         self.assertEqual(runs, [['bash', str(repo / 'scripts/install.sh'), '--accept-defaults'],
                                 ['sudo', 'bash', str(repo / 'scripts/cockpit-page.sh'), 'install', '--owner', 'woow']])
+
+    def test_the_woowtechbot_receipt_needs_one_base_image_a_plain_version_and_a_content_id(self):
+        repo = Path(self.tmp.name) / 'wtb'
+        (repo / 'scripts').mkdir(parents=True)
+        base = 'WTB_BASE_IMAGE=sha256:' + 'd' * 64 + '\n'
+        folder = Path(self.tmp.name) / '.local/state/woow-quadlet/woowtechbot/verified-images'
+        cases = {'no base image': ('BASE=x\n', '0.1.7-rc.31-2\n', BOT['image_id']),
+                 'two base images': (base + base, '0.1.7-rc.31-2\n', BOT['image_id']),
+                 'a base image by tag': ('WTB_BASE_IMAGE=docker.io/library/node:22\n', '0.1.7-rc.31-2\n', BOT['image_id']),
+                 'a version with a space': (base, '0.1.7 rc\n', BOT['image_id']),
+                 'a version with a slash': (base, '../0.1.7\n', BOT['image_id']),
+                 'no content ID': (base, '0.1.7-rc.31-2\n', 'woowtechbot:latest')}
+        for name, (common, version, ident) in cases.items():
+            (repo / 'scripts/common.sh').write_text(common)
+            (repo / 'VERSION').write_text(version)
+            with self.subTest(name), patch.object(r.Path, 'home', return_value=Path(self.tmp.name)), \
+                    self.assertRaises(SystemExit) as refused:
+                r.woowtechbot_receipt(repo, ident)
+            self.assertIn('does not name its base image and version', str(refused.exception))
+            self.assertFalse(folder.exists())
+        (repo / 'scripts/common.sh').write_text(base)
+        (repo / 'VERSION').write_text('0.1.7-rc.31-2\n')
+        with patch.object(r.Path, 'home', return_value=Path(self.tmp.name)):
+            receipt = r.woowtechbot_receipt(repo, BOT['image_id'])
+        self.assertEqual(receipt, folder / BOT['image_id'])
+
+    def test_a_failing_woowtechbot_cockpit_page_stops_the_step_and_records_nothing(self):
+        repo = r.SOURCES / 'Woow_podman_woowtechbot'
+        (repo / 'scripts').mkdir(parents=True)
+        (repo / 'scripts/install.sh').write_text(WTB_INSTALL)
+        (repo / 'scripts/common.sh').write_text('WTB_BASE_IMAGE=sha256:' + 'd' * 64 + '\n')
+        (repo / 'VERSION').write_text('0.1.7-rc.31-2\n')
+
+        def run(args, **kwargs):
+            args = [str(a) for a in args]
+            self.commands.append(args)
+            if args[:3] == ['podman', 'image', 'inspect']:
+                return subprocess.CompletedProcess(args, 0, 'sha256:' + BOT['image_id'] + '\n', '')
+            return subprocess.CompletedProcess(args, 4 if args[0] == 'sudo' else 0, '', '')
+        with patch.object(r, 'image_exists', return_value=True), patch.object(r.subprocess, 'run', side_effect=run), \
+                patch.object(r, 'output', return_value='woow'), patch.object(r, 'patch_images'), \
+                patch.object(r.Path, 'home', return_value=Path(self.tmp.name)), \
+                contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as failed:
+            r.install_components(['woowtechbot'])
+        self.assertIn('component woowtechbot: the Cockpit page failed (exit 4)', str(failed.exception))
+        self.assertEqual([c[:2] for c in self.commands if c[0] in ('bash', 'sudo')], [['bash', str(repo / 'scripts/install.sh')],
+                                                                                    ['sudo', 'bash']])
+        self.assertEqual(r.components_record(), {})  # the step records nothing, so no INTERNAL-ONLY mark either
 
     def test_the_woowtechbot_overlay_refuses_a_source_it_does_not_fit_and_applies_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -398,6 +463,38 @@ class Verify(Home):
                           ({'running': True, 'image_matches': True, 'health': 'unhealthy'}, False),
                           ({'running': True, 'image_matches': False, 'health': 'healthy'}, False)):
             self.assertEqual(r.container_passes(c), passes, c)
+
+    def test_a_component_installed_without_its_image_passes_only_on_a_ci_scoped_device(self):
+        record = {name: {'state': 'running'} for name in r.COMPONENTS}
+        record['woowtechbot'] = {'state': 'not-in-materials', 'internal_only': False}
+        record['apporo-ingress'] = {'state': 'account-gated', 'image': 'not-in-this-build'}
+        image = Path(self.tmp.name) / 'image.json'
+        image.write_text(json.dumps({'release': r.RELEASE}))  # a shippable image: no CI scope
+        for files in ((Path(self.tmp.name) / 'build-machine.json', image), (image.parent / 'none', image.parent / 'none2')):
+            with self.subTest(image_json=files[1].name), patch.object(r, 'IMAGE_BUILD_FILES', files), \
+                    patch.object(r, 'unit_active', return_value=True):
+                self.assertIsNone(r.device_ci_scope())
+                absent = r.component_absence('apporo-cockpit-tunnel', record)
+                self.assertEqual(absent['status'], 'image-not-in-this-build')
+                self.assertIn('--public-images-only is for CI-scoped images only', absent['detail'])
+                self.assertFalse(r.container_passes(absent))
+                status = r.components_status(record)
+                self.assertFalse(status['passed'])
+                self.assertFalse(status['components']['apporo-ingress']['passed'])
+                self.assertIn('installed without its locked image', status['components']['apporo-ingress']['problem'])
+        image.write_text(json.dumps({'release': r.RELEASE, 'ci_scope': 'stage2'}))
+        with patch.object(r, 'IMAGE_BUILD_FILES', (Path(self.tmp.name) / 'build-machine.json', image)), \
+                patch.object(r, 'unit_active', return_value=True):
+            self.assertEqual(r.device_ci_scope(), 'stage2')
+            absent = r.component_absence('apporo-cockpit-tunnel', record)
+            self.assertEqual(absent['status'], 'account-gated')
+            self.assertIn('its locked image is private material, not in this CI-scoped image', absent['detail'])
+            self.assertTrue(r.container_passes(absent))
+            self.assertTrue(r.components_status(record)['passed'])
+        for text in ('not json', json.dumps(['ci_scope']), json.dumps({'ci_scope': ''}), json.dumps({'ci_scope': 7})):
+            image.write_text(text)
+            with self.subTest(text=text):
+                self.assertIsNone(r.device_ci_scope(image))
 
     def test_every_component_must_be_recorded_and_the_watchdog_units_active(self):
         everything = {name: {'state': 'running'} for name in r.COMPONENTS}

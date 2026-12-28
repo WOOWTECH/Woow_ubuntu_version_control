@@ -84,7 +84,10 @@ APPS = {
     'woow-cf-tunnel': ('Woow_cloudflare_tunnel_webgui', ['--image', LOCK['images'][LOCK['containers']['woow-cf-tunnel']['image_id']]['tags'][0]]),
 }
 MCP_REPO = 'Woow_podman__mcp_server'
-MCP_PRODUCTS = [('headscale', 18509), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504),
+# Product -> MCP admin port on 127.0.0.1. The MCP edge (build component mcp-edge) passes /<product>/private_<token>/mcp
+# to these ports by its own fixed map (config/nginx.conf, map $mcp_product $mcp_port), so they must be the same:
+# test_pinned_sources.py compares them with the edge the lock pins.
+MCP_PRODUCTS = [('headscale', 18500), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504),
                 ('litellm', 18505), ('nextcloud', 18506), ('opendesign', 18507), ('k8s', 18508)]
 # Pi entrance in Cockpit: the pinned Cockpit installs exactly one, with pi-web-integration/deploy.py,
 # in mode cloudflare (public gateway unit) or vpn (the woow-pi-vpn-proxy container behind the device's
@@ -123,9 +126,10 @@ FIRST_BOOT_PLAN = json.loads((ROOT / 'image/first-boot-plan.json').read_text())
 #                origin and Pi entrance: distribution/installer/parallel-ingress.py)
 #   internal_only, optional: the image is private material that is installed only when the authorized materials
 #                include it; an image or device that has it is INTERNAL-ONLY (provenance.json internal_only)
-#   first_boot   first boot runs the component again (seal.py removed per-device files it needs)
+# First boot runs every component again (first-boot-plan.json step components; each step is idempotent): mcp-edge
+# renders the nginx.conf and settings seal.py removed, woowtechbot gets new settings and a new data volume.
 COMPONENTS = {
-    'mcp-edge': {'repo': 'Woow_podman_mcp_edge', 'containers': ('woow-mcp-edge',), 'first_boot': True,
+    'mcp-edge': {'repo': 'Woow_podman_mcp_edge', 'containers': ('woow-mcp-edge',),
                  'summary': 'public MCP edge (token URLs only); the path tokens are each MCP product\'s own, '
                             'issued on the device'},
     'hc-watchdog': {'repo': 'Woow_podman_hc_watchdog', 'containers': (),
@@ -139,7 +143,7 @@ COMPONENTS = {
                        'gated': ('apporo-cockpit-tunnel.service',), 'per_device': ('apporo-cockpit-pwa',),
                        'summary': 'Apporo ingress: the tunnel connector, account-gated; the Apporo PWA per device'},
     'woowtechbot': {'repo': 'Woow_podman_woowtechbot', 'containers': ('woowtechbot',), 'internal_only': True,
-                    'optional': True, 'first_boot': True,
+                    'optional': True,
                     'summary': 'woowtechbot and its Cockpit page when the materials include its image; '
                                'INTERNAL-ONLY (Google Antigravity terms)'},
 }
@@ -1406,6 +1410,29 @@ def gate_marker(unit):
     return ACCOUNT_MARKERS / (ACCOUNT_GATES[unit]['id'] + '.ready')
 
 
+def device_ci_scope(path=None):
+    """The CI scope of the image this device was made from (image.json ci_scope: build.py --ci-scope, throwaway CI
+    virtual machines only), or None: a shippable image, or a device installed by apply."""
+    path = IMAGE_BUILD_FILES[1] if path is None else Path(path)
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except (ValueError, OSError):
+        data = {}
+    scope = data.get('ci_scope') if isinstance(data, dict) else None
+    return scope if isinstance(scope, str) and scope else None
+
+
+def image_left_out(state):
+    """Why a component installed without its locked image is not acceptable here, or None.
+
+    components records image 'not-in-this-build' only with --public-images-only, which build.py passes to CI-scoped
+    builds: a device of a CI-scoped image accepts it (named, never asked for); any other device fails it."""
+    if (state or {}).get('image') != 'not-in-this-build' or device_ci_scope() is not None:
+        return None
+    return ('installed without its locked image (--public-images-only is for CI-scoped images only): load the image '
+            'with the images step and run the components step again')
+
+
 def component_absence(container, record=None):
     """Why a lock container of a build component is not running, when that is its expected state; else None.
 
@@ -1416,10 +1443,15 @@ def component_absence(container, record=None):
         state = record.get(name) if isinstance(record.get(name), dict) else {}
         if container in spec['containers'] and spec.get('gated') and state.get('state') == 'account-gated':
             unit = spec['gated'][spec['containers'].index(container)]
+            left_out = image_left_out(state)
+            if left_out:
+                return {'status': 'image-not-in-this-build', 'unit': unit, 'detail': left_out}
             if not gate_marker(unit).exists():
                 return {'status': 'account-gated', 'unit': unit, 'gate': ACCOUNT_GATES[unit]['id'],
                         'detail': f"waits for {ACCOUNT_GATES[unit]['account']}: create {gate_marker(unit).name} "
-                                  'after configuring it, then start the unit'}
+                                  'after configuring it, then start the unit' +
+                                  ('; its locked image is private material, not in this CI-scoped image'
+                                   if state.get('image') == 'not-in-this-build' else '')}
         if container in spec.get('per_device', ()) and name in record:
             return {'status': 'per-device', 'detail': 'each device installs it itself (parallel-ingress.py) once it has '
                                                       'its own Apporo public origin and Pi entrance'}
@@ -1441,7 +1473,8 @@ def components_status(record=None):
     """verify's components entry: what each build component's step recorded, and the watchdog's units active.
 
     A component the step never installed fails (apply installs every one; a golden image runs the steps); a
-    component left out because its internal-only image was not in the materials passes and says so."""
+    component left out because its internal-only image was not in the materials passes and says so. A component
+    installed without its locked image (--public-images-only) fails unless the device's image is CI-scoped."""
     record = components_record() if record is None else record
     status = {}
     for name in lock_components():
@@ -1451,7 +1484,10 @@ def components_status(record=None):
                  'internal_only': bool(state and state.get('internal_only'))}
         if spec.get('units'):
             entry['units'] = {unit: unit_active(unit, user=True) for unit in spec['units']}
-        entry['passed'] = state is not None and all(entry.get('units', {}).values())
+        left_out = image_left_out(state)
+        if left_out:
+            entry['problem'] = left_out
+        entry['passed'] = state is not None and all(entry.get('units', {}).values()) and not left_out
         status[name] = entry
     return {'components': status, 'passed': all(e['passed'] for e in status.values()),
             'internal_only': sorted(n for n, e in status.items() if e['internal_only'])}
@@ -1550,7 +1586,8 @@ def main():
     p.add_argument('--public-images-only', action='store_true',
                    help='CI scopes only (build.py --ci-scope): images loads no private image material and '
                         'components installs an account-gated unit whose locked image is private without that '
-                        'image; never for a device')
+                        'image; never for a device (verify fails such a component unless image.json names a CI '
+                        'scope)')
     p.add_argument('--brand', choices=brands.BRANDS, help='Presentation only; defaults to installed brand, otherwise woowtech')
     p.add_argument('--brand-lock', type=Path, help='Committed material lock inside distribution/brand-materials')
     p.add_argument('--development', action='store_true', help='Allow a local Cockpit commit for plan/brand only; never release eligible')

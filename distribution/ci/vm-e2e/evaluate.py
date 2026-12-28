@@ -50,6 +50,8 @@ COMPONENT_ROWS = {
                        'the tunnel image is private material; the PWA needs a public origin and a Pi entrance'),
     'woowtechbot': ('B15', 'woowtechbot component (internal only)', None),
 }
+# the account-gated unit of each gated component (verify.py GATED_COMPONENTS)
+COMPONENT_GATED_UNITS = {'headscale-ngrok': 'headscale-ngrok.service', 'apporo-ingress': 'apporo-cockpit-tunnel.service'}
 # stage 2 (build.py --ci-scope stage2): packages whose images are all public, with their checklist row
 STAGE_PACKAGES = {
     2: {'emqx': ('H3', 'EMQX', ('woow-emqx', 'woow-emqx-entrance'),
@@ -1010,17 +1012,56 @@ def component_rows(c, stage, record, static, dyn1, dyn2, boot1, boot2):
                     down.append(boot)
         good = step == 'done' and not bad and not down
         result = 'fail' if not good else ('partial' if beyond else 'pass')
+        gated = COMPONENT_GATED_UNITS.get(component)
         detail = (f"build step {step}; " + ', '.join(f'{k} {v}' for k, v in seen.items()) +
                   (f"; woow-mcp-edge not up and healthy on {', '.join(down)}" if down else '') +
+                  (f'; {gate_evidence(gated, boot1, boot2)}' if gated else '') +
                   (f'; not checked here: {beyond}' if beyond else ''))
         c.add(ident, title, result, 'device', detail)
         if component == 'mcp-edge':
-            c.add('H15', 'MCP edge', result, 'device', 'healthy on both boots, path tokens checked by verify.py '
-                  f"(component-mcp-edge-tokens: boot 1 {status_of(dyn1, 'component-mcp-edge-tokens')}); {beyond}")
+            health = (f"woow-mcp-edge not up and healthy on {', '.join(down)}" if down else
+                      'woow-mcp-edge up and healthy on both boots')
+            c.add('H15', 'MCP edge', result, 'device', f'{health}; path tokens checked by verify.py '
+                  f"(component-mcp-edge-tokens: boot 1 {status_of(dyn1, 'component-mcp-edge-tokens')}, "
+                  f"boot 2 {status_of(dyn2, 'component-mcp-edge-tokens')}); {beyond}")
         if component == 'hc-watchdog':
             c.add('H20', 'Health-check watchdog', result, 'device',
                   f"podman-hc-watchdog.timer and .path active: boot 1 {status_of(dyn1, 'component-hc-watchdog')}, "
                   f"boot 2 {status_of(dyn2, 'component-hc-watchdog')}")
+
+
+def boot_gates(report):
+    """{unit: gate row} of one boot's account-gate facts (woow-ci-facts gate_tests)."""
+    return {g.get('unit'): g for g in ((report or {}).get('gates') or {}).get('gates') or [] if isinstance(g, dict)}
+
+
+def gate_at_boot(row):
+    """What one boot did with a gated unit: systemd skipped it by its condition, or never tried to start it."""
+    at = (row or {}).get('at_boot') or {}
+    if not at:
+        return 'not loaded'
+    if not at.get('condition_checked'):
+        return 'not attempted (systemd never evaluated its condition)'
+    return 'skipped by its account gate' if at.get('condition') == 'no' else f"condition {at.get('condition')}"
+
+
+def gate_evidence(unit, boot1, boot2):
+    """What the boots show of a gated component unit's account gate, and where this run proves that gate when the
+    unit itself was never attempted (headscale-ngrok in stage 2: its Network=headscale.network has no network unit
+    without Headscale, so nothing starts it): on the real gated units systemd skipped by their condition at boot, and
+    on the F12 stand-ins (refused without the marker, started with it)."""
+    boots = [(n, boot_gates(b)) for n, b in ((1, boot1), (2, boot2))]
+    seen = [f'boot {n}: {gate_at_boot(rows.get(unit))}' for n, rows in boots]
+    text = f"{unit} {', '.join(seen)}"
+    if any('not attempted' in s for s in seen):
+        skipped = sorted({u for _, rows in boots for u, g in rows.items() if u != unit and not g.get('stand_in')
+                          and gate_at_boot(g) == 'skipped by its account gate'})
+        stand_ins = sorted({u for _, rows in boots for u, g in rows.items() if g.get('stand_in')})
+        proof = [f"{', '.join(skipped)} (skipped by its condition at boot)"] if skipped else []
+        proof += [f"the F12 stand-ins {', '.join(stand_ins)}"] if stand_ins else []
+        text += ('; this run does not exercise its gate (verify.py checks that the loaded unit carries it); the same '
+                 'account gate is proven on ' + (' and '.join(proof) if proof else 'no unit of this run'))
+    return text
 
 
 def container_healthy(container):

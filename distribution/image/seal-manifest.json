@@ -327,11 +327,10 @@
       "id": "component-build-state",
       "category": "service-secret",
       "paths": [
-        "~/.local/state/podman-hc-watchdog/incidents",
-        "~/.local/state/podman-hc-watchdog/backup"
+        "~/.local/state/podman-hc-watchdog"
       ],
-      "action": "remove",
-      "reason": "Per-machine state the build components made during the build: the health-check watchdog's incident snapshots (who was running at a socket repair, with process command lines) and its copies of replaced files. The MCP edge's rendered nginx.conf and settings, the ngrok and Apporo tunnel folders and woowtechbot's settings are removed by app-env-files and tunnels; their account services never ran."
+      "action": "remove-contents",
+      "reason": "Per-machine state the build components made during the build: everything the health-check watchdog keeps in its state folder (status.json of its last run, actions.log with the container names it acted on, its lock and re-exec times, incident snapshots with process command lines, copies of replaced files). Its timer runs during the build; the folder stays (mode 0700) and each device starts it empty. The MCP edge's rendered nginx.conf and settings, the ngrok and Apporo tunnel folders and woowtechbot's settings are removed by app-env-files and tunnels; their account services never ran."
     },
     {
       "id": "backup-keys-and-archives",

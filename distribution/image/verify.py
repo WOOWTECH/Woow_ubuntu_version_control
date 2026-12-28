@@ -473,9 +473,21 @@ def unit_text(path):
         return None
 
 
-def pinned(text):
-    """True for a Quadlet text with exactly one Image= and Pull=never."""
-    return bool(text) and len(re.findall(r'^Image=.+$', text, re.M)) == 1 and re.findall(r'^Pull=(.+)$', text, re.M) == ['never']
+def pinned(text, image):
+    """True for a Quadlet text whose only Image= is image (the lock's reference) and that has Pull=never."""
+    return bool(text) and bool(image) and re.findall(r'^Image=(.+)$', text, re.M) == [image] and \
+        re.findall(r'^Pull=(.+)$', text, re.M) == ['never']
+
+
+def release_lock_images(ctx):
+    """{container: image reference} of the release lock in the service account's repository copy at the build commit
+    (the file build.py built from), or None when it cannot be read."""
+    path = release_repo_file(ctx, image_record(ctx), 'lock.json')
+    try:
+        containers = lib.load_json(path).get('containers') if path is not None and path.is_file() else None
+        return {name: rec['image'] for name, rec in containers.items()} if isinstance(containers, dict) else None
+    except (ValueError, OSError, AttributeError, KeyError, TypeError):
+        return None
 
 
 def component_checks_static(ctx, report):
@@ -486,9 +498,18 @@ def component_checks_static(ctx, report):
     scoped = bool(image_record(ctx).get('ci_scope') or ctx.seal.get('ci_scope'))
     qdir = ctx.home / '.config/containers/systemd'
     units = ctx.home / '.config/systemd/user'
+    locked = release_lock_images(ctx) or {}
     for step, state in steps.items():
         if state != 'done' and not (scoped and state == 'outside-ci-scope'):
             report.add('build-step:' + step, 'fail', f'the build record says {state!r}: the image lacks this build component')
+
+    def unpinned(unit, container):
+        """Why a component's Quadlet does not run the locked image with Pull=never, or None."""
+        if not locked:
+            return f'{unit}: the release lock in the repository copy cannot be read, so its image cannot be compared'
+        if not pinned(unit_text(qdir / unit), locked.get(container)):
+            return f'{unit} missing, or not Image={locked.get(container)} with Pull=never'
+        return None
     if steps['component-hc-watchdog'] == 'done':
         missing = [ctx.rel(units / unit) for unit in (*WATCHDOG_UNITS, 'podman-hc-watchdog.service')
                    if not (units / unit).is_file()]
@@ -498,23 +519,25 @@ def component_checks_static(ctx, report):
                   ('missing ' + ', '.join(missing) + '; ' if missing else '') +
                   ('not enabled: ' + ', '.join(disabled) if disabled else 'timer and path unit enabled, never gated'))
     if steps['component-mcp-edge'] == 'done':
-        text = unit_text(qdir / lib.MCP_EDGE_UNIT)
-        report.ok('component-mcp-edge', pinned(text),
-                  'the edge runs its locked image (Pull=never); seal removed its rendered nginx.conf and settings, first '
-                  'boot renders them again' if pinned(text) else f'{lib.MCP_EDGE_UNIT} missing or not pinned (Pull=never)')
+        problem = unpinned(lib.MCP_EDGE_UNIT, 'woow-mcp-edge')
+        report.ok('component-mcp-edge', not problem, problem or
+                  'the edge runs its locked image (the lock\'s reference, Pull=never); seal removed its rendered '
+                  'nginx.conf and settings, first boot renders them again')
     gated = [(step, unit, gate) for step, unit, gate in GATED_COMPONENTS if steps[step] == 'done']
     if gated:
         problems = []
         for step, unit, gate in gated:
             service = unit.removesuffix('.container') + '.service'
             dropin = units / (service + '.d') / lib.ACCOUNT_DROPIN
-            if not pinned(unit_text(qdir / unit)):
-                problems.append(f'{unit} missing or not pinned (Pull=never)')
+            problem = unpinned(unit, unit.removesuffix('.container'))
+            if problem:
+                problems.append(problem)
             if gate + '.ready' not in (unit_text(dropin) or ''):
                 problems.append(f'{service}: no account gate naming {gate}.ready')
         report.ok('component-account-gated', not problems, '; '.join(problems) if problems else
                   ', '.join(f"{unit.removesuffix('.container')}.service (gate {gate})" for _, unit, gate in gated) +
-                  ': installed, account-gated; they start only on a device with its own account and .ready marker')
+                  ': installed on their locked images (Pull=never), account-gated; they start only on a device with '
+                  'its own account and .ready marker')
     if steps['component-woowtechbot'] == 'done':
         marked = 'woowtechbot' in (image_record(ctx).get('internal_only_components') or [])
         sealed = 'woowtechbot' in (ctx.seal.get('internal_only_components') or [])
@@ -763,15 +786,23 @@ def http_status(url, timeout=15):
         return type(error).__name__
 
 
-def release_cli_pins(ctx, image):
-    """The CLI versions the release's provenance.json pins (native.cli_pins), read from the service account's
-    repository copy at the build commit; {} when the release pins none, None when it cannot be read."""
+def release_repo_file(ctx, image, name):
+    """distribution/releases/<release>/<name> in the service account's repository copy at the build commit, from
+    image.json's release and user_repo (plain relative names only), or None."""
     release, repo = image.get('release'), image.get('user_repo')
     if not (isinstance(release, str) and re.fullmatch(r'[0-9A-Za-z][0-9A-Za-z._-]*', release) and
             isinstance(repo, str) and re.fullmatch(r'[0-9A-Za-z._/-]+', repo) and
             not repo.startswith('/') and '..' not in repo.split('/')):
         return None
-    path = ctx.home / repo / 'distribution/releases' / release / 'provenance.json'
+    return ctx.home / repo / 'distribution/releases' / release / name
+
+
+def release_cli_pins(ctx, image):
+    """The CLI versions the release's provenance.json pins (native.cli_pins), read from the service account's
+    repository copy at the build commit; {} when the release pins none, None when it cannot be read."""
+    path = release_repo_file(ctx, image, 'provenance.json')
+    if path is None:
+        return None
     try:
         packages = lib.load_json(path).get('native', {}).get('cli_pins', {}).get('packages', {}) if path.is_file() else None
         return None if packages is None else {name: pin['version'] for name, pin in packages.items()}
@@ -863,11 +894,29 @@ def ci_scope_check(ctx, report, scope):
                    'and the first-boot plan do not name the same one: every check applies')
 
 
+UNIT_STATE_PROPERTIES = ('LoadState', 'ActiveState', 'ConditionResult', 'ConditionTimestampMonotonic', 'DropInPaths')
+
+
 def user_unit_state(ctx, unit):
-    """(ActiveState, ConditionResult) of a user unit of the service account."""
-    shown = ctx.as_user(['systemctl', '--user', 'show', '--property=ActiveState', '--property=ConditionResult', unit])
+    """What the service account's user manager shows of a unit: load and active state, the last condition result,
+    whether this boot evaluated the conditions at all (ConditionResult=no is also what systemd shows for a unit it
+    never tried to start: ConditionTimestampMonotonic stays 0 then), and the drop-ins the loaded unit carries."""
+    shown = ctx.as_user(['systemctl', '--user', 'show', *(f'--property={name}' for name in UNIT_STATE_PROPERTIES), unit])
     values = dict(line.partition('=')[::2] for line in (shown.stdout or '').splitlines() if '=' in line)
-    return values.get('ActiveState', ''), values.get('ConditionResult', '')
+    stamp = values.get('ConditionTimestampMonotonic', '').strip()
+    return {'load': values.get('LoadState', ''), 'active': values.get('ActiveState', ''),
+            'condition': values.get('ConditionResult', ''), 'attempted': stamp not in ('', '0'),
+            'dropins': values.get('DropInPaths', '').split()}
+
+
+def gate_detail(state):
+    """How a gated unit without its account came to be off on this boot."""
+    if not state['attempted']:
+        return ('not attempted on this boot: systemd never evaluated its condition (nothing started it), so this '
+                'boot did not exercise its account gate')
+    if state['condition'] == 'no':
+        return 'skipped by its account gate on this boot (condition no)'
+    return f"its last condition check gave {state['condition'] or 'nothing'}"
 
 
 def mcp_tokens_now(ctx):
@@ -895,7 +944,7 @@ def component_checks_dynamic(ctx, report, scope):
         report.add('build-components', 'pass', f'not installed by CI scope {scope[0]}: ' + ', '.join(left_out),
                    outside_ci_scope=left_out)
     if steps['component-hc-watchdog'] == 'done':
-        states = {unit: user_unit_state(ctx, unit)[0] for unit in WATCHDOG_UNITS}
+        states = {unit: user_unit_state(ctx, unit)['active'] for unit in WATCHDOG_UNITS}
         report.ok('component-hc-watchdog', all(s == 'active' for s in states.values()),
                   ', '.join(f'{unit} {state or "unknown"}' for unit, state in states.items()))
     if steps['component-mcp-edge'] == 'done':
@@ -942,17 +991,24 @@ def component_checks_dynamic(ctx, report, scope):
             service = unit.removesuffix('.container') + '.service'
             entry = next((g for g in ctx.plan.get('account_gated', []) if g.get('id') == gate), {})
             ready = (ctx.home / lib.ACCOUNT_MARKERS / (gate + '.ready')).is_file()
-            active, condition = user_unit_state(ctx, service)
+            state = user_unit_state(ctx, service)
+            active = state['active']
+            gate_loaded = any(path.endswith(f'/{service}.d/{lib.ACCOUNT_DROPIN}') for path in state['dropins'])
             if not (qdir / unit).is_file():
                 problems.append(f'{unit} is not installed')
+            elif state['load'] != 'loaded':
+                problems.append(f"{service} is {state['load'] or 'not loaded'}: its Quadlet gave no unit")
+            elif not gate_loaded:
+                problems.append(f'{service}: the loaded unit does not carry its account gate ({lib.ACCOUNT_DROPIN})')
             elif ready and active != 'active':
                 problems.append(f'{service}: its account is set up ({gate}.ready) but it is {active or "unknown"}')
             elif not ready and active in ('active', 'activating'):
                 problems.append(f'{service} runs without its account ({gate}.ready is missing)')
             else:
                 details.append(f'{service} {active or "unknown"}' + ('' if ready else
-                               f" (condition {condition or 'not checked'}): waits for {entry.get('account', 'its account')}; "
-                               f'create ~/{lib.ACCOUNT_MARKERS}/{gate}.ready after configuring it, then start it'))
+                               f", its account gate loaded; {gate_detail(state)}; waits for "
+                               f"{entry.get('account', 'its account')}; create ~/{lib.ACCOUNT_MARKERS}/{gate}.ready after "
+                               'configuring it, then start it'))
             component = step.removeprefix('component-')
             if (record.get(component) or {}).get('image') == 'not-in-this-build':
                 outside.append(f'{unit.removesuffix(".container")} image (private material)')
