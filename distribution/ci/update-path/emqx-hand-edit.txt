@@ -1,0 +1,5 @@
+# Remove only this stack's stopped namespace joiner before replacing its owner.
+# A leftover woow-emqx-entrance (Network=container:woow-emqx) blocks "podman run
+# --replace" of woow-emqx with exit 125, which kept EMQX down after the 2026-12-01
+# reboot. PartOf/After stop the entrance first; no volumes are removed.
+ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance

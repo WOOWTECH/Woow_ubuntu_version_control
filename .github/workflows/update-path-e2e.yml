@@ -1,0 +1,235 @@
+name: Update path run (Cockpit, EMQX, Nextcloud)
+# The reference machine's next maintenance step, really run on throwaway GitHub-hosted Ubuntu 24.04 runners:
+# rootless Podman + Quadlet under systemd --user with linger, the before state the release lock 2026.12.27-rc1
+# records (Cockpit add-ons 2026.12.12.2 with an Apporo parallel entrance, EMQX 937ab4b1 plus its hand-made unit
+# line, Nextcloud 19a76095), then the written procedure one step at a time: the owner sudo block pasted from a second
+# sudo account (the Cockpit release it pins, the Apporo entrance installed again, the 9 package holds), EMQX, then
+# Nextcloud. EMQX and Nextcloud are the package candidates: the commits of two pull request merge refs (EMQX
+# refs/pull/24/merge: main + the start gate of the MQTT listeners; Nextcloud refs/pull/17/merge: maint/image-v1 + the
+# wait after restarts and the bridge MAC pin), or the base branch head once a pull request is merged (EMQX PR #24 was
+# merged on 2026-12-28: EMQX = main), resolved once by the job 'candidates' so that every job tests the same commits.
+# The whole path runs as N samples (dispatch input 'samples', default 2, also on push; a full acceptance run uses 6,
+# as run 52207324200 did), at most 2 at a time; downtime probes, a bad-login probe and a bridge watcher (with a
+# heartbeat) run the whole time. The
+# reproduction job shows the EMQX password-in-log finding with the installed 937ab4b1 (control, also the positive
+# control of the password count), then runs the EMQX candidate's upgrade and 5 restarts under the same client load.
+# The last job puts every sample and the reproduction job into one table (both required) and checks that the
+# candidates' product paths are still the tested ones. Public sources only (repos at pinned commits, images by
+# digest, Node.js by checksum); generated throwaway credentials are masked; artifacts hold logs and JSON results only.
+# See distribution/ci/update-path/README.md.
+# Final trigger: a push to main that changes this workflow, its harness or the release lock (2 samples), or a manual dispatch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/update-path-e2e.yml'
+      - 'distribution/ci/update-path/**'
+      - 'distribution/releases/2026.12.27-rc1/**'
+  workflow_dispatch:
+    inputs:
+      samples:
+        description: 'Number of samples (1 to 6; default 2; a full acceptance run uses 6)'
+        required: false
+        default: '2'
+permissions:
+  contents: read
+concurrency:
+  group: update-path-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  candidates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      emqx_sha: ${{ steps.resolve.outputs.emqx_sha }}
+      emqx_tree: ${{ steps.resolve.outputs.emqx_tree }}
+      emqx_parents: ${{ steps.resolve.outputs.emqx_parents }}
+      nextcloud_sha: ${{ steps.resolve.outputs.nextcloud_sha }}
+      nextcloud_tree: ${{ steps.resolve.outputs.nextcloud_tree }}
+      nextcloud_parents: ${{ steps.resolve.outputs.nextcloud_parents }}
+      emqx_ref: ${{ steps.resolve.outputs.emqx_ref }}
+      nextcloud_ref: ${{ steps.resolve.outputs.nextcloud_ref }}
+      samples: ${{ steps.samples.outputs.samples }}
+      sample_count: ${{ steps.samples.outputs.count }}
+    steps:
+      - name: Sample list (dispatch input 'samples', default 2)
+        id: samples
+        env:
+          SAMPLES: ${{ inputs.samples || '2' }}
+        run: |
+          case "$SAMPLES" in [1-6]) ;; *) echo "::error::samples must be 1 to 6"; exit 1 ;; esac
+          echo "count=$SAMPLES" >> "$GITHUB_OUTPUT"
+          echo "samples=$(seq -s, 1 "$SAMPLES" | sed 's/^/[/; s/$/]/')" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the package candidates once (pull request merge commits, trees, parents, product paths)
+        id: resolve
+        run: |
+          mkdir -p "$RUNNER_TEMP/candidates"
+          python3 distribution/ci/update-path/candidates.py resolve --out "$RUNNER_TEMP/candidates/candidates.json" \
+            --github-output "$GITHUB_OUTPUT"
+      - name: Keep the candidates
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: candidates
+          path: ${{ runner.temp }}/candidates/
+          retention-days: 7
+
+  update-path:
+    needs: candidates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        sample: ${{ fromJSON(needs.candidates.outputs.samples) }}
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      CANDIDATE_EMQX_SHA: ${{ needs.candidates.outputs.emqx_sha }}
+      CANDIDATE_EMQX_TREE: ${{ needs.candidates.outputs.emqx_tree }}
+      CANDIDATE_EMQX_PARENTS: ${{ needs.candidates.outputs.emqx_parents }}
+      CANDIDATE_NC_SHA: ${{ needs.candidates.outputs.nextcloud_sha }}
+      CANDIDATE_NC_TREE: ${{ needs.candidates.outputs.nextcloud_tree }}
+      CANDIDATE_NC_PARENTS: ${{ needs.candidates.outputs.nextcloud_parents }}
+      CANDIDATE_EMQX_REF: ${{ needs.candidates.outputs.emqx_ref }}
+      CANDIDATE_NC_REF: ${{ needs.candidates.outputs.nextcloud_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch directory of the run
+        run: echo "UPDATE_PATH_WORK=$RUNNER_TEMP/update-path" >> "$GITHUB_ENV"
+      - name: Prepare the runner (second sudo account, owner home 0750, LAN-like address, disk)
+        run: bash distribution/ci/update-path/run.sh prep
+      - name: Platform packages at the lock versions, Node.js for the Pi gateways
+        run: bash distribution/ci/update-path/run.sh platform
+      - name: Rootless Podman + systemd --user with linger
+        run: bash distribution/ci/update-path/run.sh userenv
+      - name: Before state - Cockpit add-ons 2026.12.12.2 (and the hand-copied apps page files)
+        run: bash distribution/ci/update-path/run.sh cockpit-before
+      - name: Before state - Apporo parallel entrance (like the reference machine's)
+        run: bash distribution/ci/update-path/run.sh apporo-before
+      - name: Before state - EMQX 937ab4b1 plus the hand-made unit line
+        run: bash distribution/ci/update-path/run.sh emqx-before
+      - name: Before state - Nextcloud 19a76095
+        timeout-minutes: 60
+        run: bash distribution/ci/update-path/run.sh nextcloud-before
+      - name: Before state - Office baseline (the package's own browser test)
+        timeout-minutes: 30
+        run: bash distribution/ci/update-path/run.sh office-before
+      - name: Test data (MQTT retained message and persistent session, Nextcloud user and file)
+        run: bash distribution/ci/update-path/run.sh testdata
+      - name: Start the downtime probes and the bad-login probe
+        run: bash distribution/ci/update-path/run.sh probes-start
+      - name: Step 1 - the owner sudo block from the second sudo account (Cockpit, Apporo, holds)
+        timeout-minutes: 20
+        run: bash distribution/ci/update-path/run.sh step1
+      - name: Checks after step 1
+        run: bash distribution/ci/update-path/run.sh check1
+      - name: Step 2 - the EMQX candidate (upgrade.sh)
+        timeout-minutes: 20
+        run: bash distribution/ci/update-path/run.sh step2
+      - name: Checks after step 2 (start gate, hooks, passwords in the logs, bad logins)
+        run: bash distribution/ci/update-path/run.sh check2
+      - name: An EMQX setting saved through the Cockpit settings backend
+        timeout-minutes: 15
+        run: bash distribution/ci/update-path/run.sh settings-save
+      - name: Step 3 - the Nextcloud candidate (install.sh)
+        timeout-minutes: 30
+        run: bash distribution/ci/update-path/run.sh step3
+      - name: Checks after step 3 (silent stop, status.php downtime, bridge MAC)
+        timeout-minutes: 30
+        run: bash distribution/ci/update-path/run.sh check3
+      - name: Collect, scrub and summarize
+        if: always()
+        run: bash distribution/ci/update-path/run.sh final
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-path-results-${{ matrix.sample }}
+          path: ${{ runner.temp }}/update-path/results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  # The finding of run 52127384081, as a control: MQTT clients that connect while emqx.service stops get their password
+  # written to the broker's log (EMQX 5.8.9 under the installed 937ab4b1 units), after which that package's smoke test
+  # fails on A8. Then, on that machine and under the same load, the EMQX candidate: upgrade.sh and 5 restarts.
+  repro-emqx-password-log:
+    needs: candidates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      CANDIDATE_EMQX_SHA: ${{ needs.candidates.outputs.emqx_sha }}
+      CANDIDATE_EMQX_TREE: ${{ needs.candidates.outputs.emqx_tree }}
+      CANDIDATE_EMQX_PARENTS: ${{ needs.candidates.outputs.emqx_parents }}
+      CANDIDATE_NC_SHA: ${{ needs.candidates.outputs.nextcloud_sha }}
+      CANDIDATE_NC_TREE: ${{ needs.candidates.outputs.nextcloud_tree }}
+      CANDIDATE_NC_PARENTS: ${{ needs.candidates.outputs.nextcloud_parents }}
+      CANDIDATE_EMQX_REF: ${{ needs.candidates.outputs.emqx_ref }}
+      CANDIDATE_NC_REF: ${{ needs.candidates.outputs.nextcloud_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scratch directory of the run
+        run: echo "UPDATE_PATH_WORK=$RUNNER_TEMP/update-path" >> "$GITHUB_ENV"
+      - name: Prepare the runner (LAN-like address)
+        run: bash distribution/ci/update-path/run.sh prep
+      - name: Platform packages at the lock versions
+        run: bash distribution/ci/update-path/run.sh platform
+      - name: Rootless Podman + systemd --user with linger
+        run: bash distribution/ci/update-path/run.sh userenv
+      - name: Before state - EMQX 937ab4b1 plus the hand-made unit line
+        run: bash distribution/ci/update-path/run.sh emqx-before
+      - name: Control with 937ab4b1, then the EMQX candidate's upgrade and 5 restarts while 8 clients connect
+        timeout-minutes: 35
+        run: bash distribution/ci/update-path/run.sh repro-emqx
+      - name: Collect, scrub and summarize
+        if: always()
+        run: bash distribution/ci/update-path/run.sh final
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: repro-emqx-password-log
+          path: ${{ runner.temp }}/update-path/results/
+          retention-days: 7
+          if-no-files-found: warn
+
+  aggregate:
+    needs: [candidates, update-path, repro-emqx-password-log]
+    if: ${{ always() && needs.candidates.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the results of every job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/all
+      - name: One table over every sample and the reproduction job (every sample must pass)
+        env:
+          MIN_SAMPLES: ${{ needs.candidates.outputs.sample_count }}
+        run: |
+          python3 distribution/ci/update-path/aggregate.py "$RUNNER_TEMP/all" --out "$RUNNER_TEMP/aggregate" \
+            --step-summary "$GITHUB_STEP_SUMMARY" --min-samples "$MIN_SAMPLES"
+      - name: The candidates now - product paths still the tested ones?
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/aggregate"
+          python3 distribution/ci/update-path/candidates.py compare --tested "$RUNNER_TEMP/all/candidates/candidates.json" \
+            --json "$RUNNER_TEMP/aggregate/candidates-now.json"
+      - name: Keep the table
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-path-aggregate
+          path: ${{ runner.temp }}/aggregate/
+          retention-days: 7
+          if-no-files-found: warn
