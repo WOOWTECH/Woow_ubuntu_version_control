@@ -8,7 +8,8 @@ name: Golden image VM end-to-end
 # The mutation check undoes each change of the component steps in a scratch copy: its tests must fail.
 on:
   push:
-    branches: [feat/component-steps-20261228]
+    branches: [main]
+    paths: ['distribution/image/**', 'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']
   workflow_dispatch:
 permissions:
   contents: read

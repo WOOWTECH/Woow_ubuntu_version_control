@@ -20,7 +20,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / 'distribution/ci/vm-e2e'
 WORKFLOW = ROOT / '.github/workflows/golden-image-vm-e2e.yml'
-BRANCH = 'feat/component-steps-20261228'
+# The VM workflow runs on main, for changes of the image tools, the harness or the workflow (and by hand)
+BRANCH = 'main'
+PATHS = "['distribution/image/**', 'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']"
 
 
 def load(name, path):
@@ -1643,7 +1645,8 @@ class WorkflowRulesTest(unittest.TestCase):
         self.text = WORKFLOW.read_text()
 
     def test_triggers_only_on_this_branch(self):
-        self.assertRegex(self.text, r'on:\n  push:\n    branches: \[' + re.escape(BRANCH) + r'\]\n  workflow_dispatch:\n')
+        self.assertRegex(self.text, r'on:\n  push:\n    branches: \[' + re.escape(BRANCH) + r'\]\n    paths: ' +
+                         re.escape(PATHS) + r'\n  workflow_dispatch:\n')
         self.assertNotIn('pull_request', self.text)
 
     def test_every_job_has_a_time_limit_and_concurrency_cancels(self):
