@@ -1,0 +1,443 @@
+{
+  "schema_version": 1,
+  "release": "2026.12.27-rc1",
+  "lock_sha256": "035e9653dfea9443a2823ee3a6ef2270010819fe7cb910f25173cd04099259c3",
+  "decided": "2026-12-27",
+  "rule": "First image = exactly what the reference machine runs now; newer upstream versions go into the second image.",
+  "decisions": {
+    "decided": "2026-12-27",
+    "note": "design decisions; they change no production machine",
+    "items": [
+      "login password: option A (a random initial password per device, shown on the login screen, changed at the first login)",
+      "delivered devices have no SSH; they are maintained through the Cockpit terminal, RustDesk or Tailscale",
+      "account services start when their .ready marker exists",
+      "the first image is what the reference machine runs (this lock); newer upstream versions go into the second image",
+      "first boot may use the network (LAN address, the production Cockpit brand from GitHub, downloads when a cache is incomplete)",
+      "native CLIs in the image keep Claude Code 2.1.346 and Codex 0.177.4; the build overrides the v0.2.27 installer pins 2.1.296 and 0.162.1",
+      "host-local hand edits are never re-applied by the build: each one becomes a GitHub change or is dropped (status in each host_local_changes entry)",
+      "the company commit identity on golden-image tools commit 0fb5f17 (PR #11) is accepted as is; no history rewrite"
+    ],
+    "open": [
+      "default Cockpit brand: woowtech or apporo (both stay supported; the build takes --brand)",
+      "whether the reference machine gets Cockpit 2026.12.27.1, EMQX a28604d21cd9 and Nextcloud 284266aa33c1 before the build"
+    ]
+  },
+  "collected": "2026-12-27 (read-only, from the reference machine and public GitHub)",
+  "rechecked": "2026-12-27 after review: all 52 containers still run the locked image IDs and no newer native upgrade was made",
+  "generator": {
+    "tool": "distribution/image/lock-from-host.py --online",
+    "tool_commit": "df59089b5cb30ccc17a30cdfdcfe95e19ad8027f",
+    "candidate": {
+      "containers": 52,
+      "images": 39,
+      "private_images": 21,
+      "image_bytes": 45743119121,
+      "sources_resolved": 10,
+      "gaps": 9
+    },
+    "note": "images, containers, platform packages, MCP labels and native assets are the generator output unchanged; the eight unresolved sources and the two MCP builds were resolved by hand as recorded here; the generator does not read RustDesk or Tailscale, so they are recorded by hand under remote_access"
+  },
+  "proof_methods": {
+    "pinned-checkout": "the installed package runs from a clean checkout whose directory name carries the commit",
+    "package-dir": "the package's installed pointer names that checkout",
+    "image-label": "a label of the running image (org.opencontainers.image.revision or a version/brand label) names the commit or tag",
+    "image-tag": "the running image tag equals the release tag",
+    "byte-match": "git blob ids of the deployed files were searched in every commit of the repository (all branches, tags and pull request heads)",
+    "template-match": "deployed unit files equal the templates of the commit once the installer placeholders are filled (no values compared or recorded)",
+    "release-tag": "the installed version equals a release tag; the tag is peeled to its commit",
+    "installed-artifact-manifest": "the native artifact's own manifest names the version",
+    "upgrade-record": "the native upgrade record lists the installed versions",
+    "deployment-record": "a deployment record committed in the package's repository names the running image ID",
+    "merged-pr": "the pull request whose head matches was merged; the merge commit has the same tree as the head",
+    "packaged-from-reference": "the repository was created from the reference machine's hand-installed files; the differences are listed",
+    "dpkg-status": "the package database names the installed version and architecture, and the apt origin when there is one",
+    "vendor-digest": "the sha256 the vendor publishes (signed apt metadata, or the GitHub release asset digest) equals the downloaded package",
+    "package-md5sums": "the md5sums list inside the vendor package equals the installed package's list, and dpkg --verify reports no changed file"
+  },
+  "sources": {
+    "Woow_cockpit": {
+      "commit": "457111554ef10b6ded26b2e901394637082fb87f",
+      "ref": "release/2026.12.12.2 (release commit of Cockpit 2026.12.12.2; merged into main as 6cb2ca08b58e2d4d27f44c7518c0da51796421b4 with the same tree)",
+      "proof": [
+        "byte-match"
+      ],
+      "evidence": "The installed backup engine reports VERSION 2026.12.12.2. Searched every commit of the repository for the exact bytes of the deployed files: the 51 backup engine modules and VERSION, the backup and services pages (4 of 4 each), the services helper, the backup helper, the backup schedule units, 28 branding files and 11 of 13 apps page files are byte-identical at this commit.",
+      "host_local_changes": [
+        {
+          "what": "apps page: app-settings.js and apps.css",
+          "commit": "29befbc9117357f179affaa36475e9b4204d6f07",
+          "detail": "Copied in on 2026-12-18 from main after PR #46 (Bot concurrency setting); byte-identical to that commit. Not part of a Cockpit release; the services helper on the reference machine still matches the pinned commit and not this one.",
+          "status": "pending: GitHub change or drop"
+        }
+      ],
+      "older_components": [
+        {
+          "what": "Pi Web gateway program (woowtech-piweb-gateway.mjs)",
+          "matches_commits": "93c975789041ab7a513053a2be4203eb8b2fde7d .. 98647b082d37d53ce88264d2cb51888eaa0c2006 (2026-11-13 to 2026-11-15)",
+          "detail": "Installed 2026-11-13 and not refreshed by later Cockpit installs; the pinned commit ships a newer gateway (dual-brand and VPN changes)."
+        },
+        {
+          "what": "Pi Web gateway system units: woowtech-piweb-gateway.service (LAN), woowtech-piweb-gateway-vpn.service (VPN) and woowtech-piweb-gateway-public.service (public)",
+          "matches_commits": "93c975789041ab7a513053a2be4203eb8b2fde7d .. 98647b082d37d53ce88264d2cb51888eaa0c2006 (2026-11-13 to 2026-11-15): what pi-web-integration/install.sh of these commits renders",
+          "templates": {
+            "pi-web-integration/woowtech-piweb-gateway.service": "a4fb047ef2483272f17cb8c7f60755873b7f9f86 (rendered twice: the LAN unit and the VPN unit)",
+            "pi-web-integration/woowtech-piweb-gateway-public.service": "563cdff06120ba57b5dd838b1d8b9cd5944eefe9"
+          },
+          "detail": "Installed 2026-11-13 together with the program above. Each unit equals its template once the installer fills __GATEWAY_HOST__ and __GATEWAY_PORT__ (LAN and VPN units) or __PUBLIC_ORIGIN__ (public unit); those are Environment lines and their values are not recorded, so no unit is byte-identical to a commit. Both template blobs are unchanged up to the pinned commit, but the pinned commit no longer writes the LAN and VPN units: its pi-web-integration/deploy.py calls them legacy listeners and refuses to apply while they are active, and installs the public gateway (cloudflare mode) or a VPN proxy container (vpn mode) instead.",
+          "status": "pending: GitHub change or drop for the LAN and VPN units (host-local: the pinned Cockpit no longer writes them); the public unit stays with the pinned Cockpit templates"
+        }
+      ],
+      "device_generated": [
+        "Pi Web page app.js and manifest.json (they carry the device origins)",
+        "branding brand.json (rendered from the brand profile)"
+      ],
+      "not_in_git": [
+        "five bitmap brand assets left by an earlier install (the pinned installer ships SVG logos)",
+        "opt-in preview screenshots and capture files (locally captured runtime evidence; never part of an image)"
+      ]
+    },
+    "Woow_native_os_pi_agent": {
+      "commit": "0dc491446c116898696684cdb551e685ff593a45",
+      "ref": "tag v0.2.27 (annotated tag object 1fb8c3e4aaa89179ebf60d4b7a4d54843f8f65a0)",
+      "proof": [
+        "release-tag",
+        "installed-artifact-manifest",
+        "upgrade-record"
+      ],
+      "evidence": "Installed artifact manifest: version 0.2.27, Pi Web 0.25.0 built from ref 167d493f94a52682f70fe63bbc918cd8792886b7 (the PIN_PI_WEB_REF of v0.2.27). Upgraded to v0.2.27 on 2026-12-27; the upgrade record (15:39 +08) lists the versions below. The Pi Web asset sha256 equals the digest GitHub publishes for the v0.2.27 release asset."
+    },
+    "Woow_podman_homeassistant": {
+      "commit": "b0de2182682763294f1f3cf90165c667c68751cf",
+      "ref": "main (squash merge of PR #7, merged 2026-12-27; tree identical to the PR head 75cd5778198d8137a7aef8b4a2c9fee1aa5f6f48)",
+      "proof": [
+        "image-label",
+        "template-match",
+        "merged-pr"
+      ],
+      "evidence": "Image labels io.woowtech.brand=2026.9.1-r7, io.woowtech.ha-core.commit=0db2b04cac91632aa34a22f9610197ee7e22546f and io.woowtech.rebrand.commit=5c2e82e6a65c7eafa4958e95b9612c825ea15de9 equal image/Containerfile and image/sources.lock.json at this commit; the image ID is unchanged since 2026.11.15-rc1. All 6 deployed unit files equal the templates at this commit (2 byte-identical, 4 with installer placeholders filled)."
+    },
+    "Woow_podman_emqx": {
+      "commit": "937ab4b15fb7d33ce89befa988cde3d1db4741b8",
+      "ref": "main (same commit as 2026.11.15-rc1)",
+      "proof": [
+        "byte-match",
+        "template-match"
+      ],
+      "evidence": "7 deployed files (entrance unit, network, two volumes, acl.conf, base.hocon, entrance.conf) are byte-identical at this commit; emqx.container equals the template plus one hand-added cleanup line (below). The image ID is unchanged since 2026.11.15-rc1.",
+      "host_local_changes": [
+        {
+          "what": "emqx.container: ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance (with a 4-line comment)",
+          "detail": "Added by hand after a reboot left a stale entrance container (exit 125). PR #18 packages the same cleanup (it also removes woow-emqx-ngrok) and was merged on 2026-12-27 as a28604d21cd9633e581b8f13f26dd46ec9816205, but on top of a newer main that also carries package changes the reference machine does not run (settings engine 2.0.5 to 2.0.8, ngrok hardening, N100 startup fixes).",
+          "status": "resolved upstream by Woow_podman_emqx #18 (a28604d21cd9); it arrives with the planned EMQX swap, never re-applied by hand"
+        }
+      ]
+    },
+    "Woow_podman_litellm": {
+      "commit": "a8e6d748b2aec0edab33f49190b7dac9e0b951c6",
+      "ref": "tag package-2026-12-25.2",
+      "proof": [
+        "pinned-checkout",
+        "package-dir",
+        "template-match"
+      ],
+      "evidence": "The installed package points at a clean pinned checkout whose directory name carries this commit; all 5 deployed unit files equal the templates at this commit."
+    },
+    "Woow_podman_hermes": {
+      "commit": "4fb676c932853d44f76bc1ec671dc0c16ac3901a",
+      "ref": "tag v0.23.6-quadlet.1",
+      "proof": [
+        "pinned-checkout",
+        "package-dir",
+        "image-label",
+        "template-match"
+      ],
+      "evidence": "Clean pinned checkout named after this commit; the hermes-agent image label org.opencontainers.image.revision is this commit; all 8 deployed unit files equal the templates."
+    },
+    "Woow_podman_n8n": {
+      "commit": "0c8ac412d0aafeb4a161723ccb03a680b8f936fe",
+      "ref": "main",
+      "proof": [
+        "pinned-checkout",
+        "package-dir",
+        "template-match"
+      ],
+      "evidence": "Clean pinned checkout named after this commit; all 11 deployed unit files equal the templates at this commit (n8n.container also carries the queue-mode fragment quadlet/queue/n8n-main.fragment of the same commit)."
+    },
+    "Woow_podman_nextcloud": {
+      "commit": "19a76095e00f80167453856295c0b26b4f38beae",
+      "ref": "maint/image-v1: the commit just before the PR #13 merge (first parent of 284266aa33c1e56ba569f82ee1e0e83afcee1c22), so it stays reachable from that branch",
+      "proof": [
+        "byte-match",
+        "template-match"
+      ],
+      "evidence": "All 9 deployed files (6 units, cron service and timer, gateway.conf) equal this commit: 4 byte-identical, 5 with installer placeholders filled. No other commit matches all of them; the deployed gateway.conf is the one of this commit, not the one of 284266aa33c1 or of main. Images unchanged since 2026.11.15-rc1.",
+      "stays_pinned": "This commit is also the head of open draft PR #7, which targets main. Main is 13 commits past their common base, with changes the reference machine does not run (settings engine 2.0.8, N100 startup fixes, rootless config backup, its own Office gateway hardening). A merge of PR #7 into main would therefore not equal the reference machine: never swap to it.",
+      "pending": [
+        {
+          "change": "PR #13 (Office gateway no longer serves the Collabora admin console)",
+          "swap_to": "284266aa33c1e56ba569f82ee1e0e83afcee1c22",
+          "status": "approved exception; merged into maint/image-v1 on 2026-12-27; not yet on the reference machine. Nextcloud stays pinned to 19a76095e00f, what the reference machine runs, until the reference machine is updated; this is then the only planned swap for this source.",
+          "files": [
+            "config/gateway.conf",
+            "quadlet/nextcloud-office.container"
+          ]
+        }
+      ]
+    },
+    "Woow_podman_odoo": {
+      "commit": "c578b8ab9d7d16652e8b20637f012842e8e1cc90",
+      "ref": "main (same commit as 2026.11.15-rc1)",
+      "proof": [
+        "template-match"
+      ],
+      "evidence": "All 6 deployed unit files equal the templates at this commit (2 byte-identical, 4 with placeholders filled). Main produces the same files from a6b63fdf959d to 138d10cd2d76 (2026-11-10 to 2026-11-16); the install manifest dates from 2026-11-10. The daily backup timer (odoo18-backup) is written by scripts/backup-schedule.sh of this commit and carries a device path, so it is not compared byte for byte. Images unchanged since 2026.11.15-rc1.",
+      "not_in_release": [
+        "odoo18.service, odoo18-health.service and odoo18-health.timer: disabled leftovers of the pre-Quadlet deployment (the repository keeps them only under archive/)"
+      ],
+      "also_matches": [
+        "a6b63fdf959d",
+        "138d10cd2d76"
+      ]
+    },
+    "Woow_podman_omnigent_package": {
+      "commit": "fa10bbb585e2150f9758fd20a884e579e27df017",
+      "ref": "tag 0.21.0-5",
+      "proof": [
+        "package-dir",
+        "image-tag",
+        "template-match"
+      ],
+      "evidence": "The installed package points at a clean checkout of main at this commit (tag 0.21.0-5, also the omnigent-runner image tag); all 9 deployed unit files equal the templates."
+    },
+    "Woow_podman_opendesign": {
+      "commit": "ba19a59e73a866f7a4d13bc7f1eb3216009f8e3f",
+      "ref": "main",
+      "proof": [
+        "package-dir",
+        "image-label",
+        "template-match"
+      ],
+      "evidence": "The installed package points at a clean checkout at this commit; the open-design image label org.opencontainers.image.revision is ba19a59 (expanded to this commit); all 8 deployed unit files equal the templates."
+    },
+    "Woow_podman_vpn_headscale_package": {
+      "commit": "f580cf123a0fdbb56ca7b80c8e24ee3d9b086255",
+      "ref": "main",
+      "proof": [
+        "pinned-checkout",
+        "package-dir",
+        "template-match"
+      ],
+      "evidence": "Clean pinned checkout named after this commit; all 8 deployed unit files equal the templates (headscale-ngrok included)."
+    },
+    "Woow_podman_code_server_package": {
+      "commit": "e7dbbea1a184dc61289f89af29d3228d3dae9fe1",
+      "ref": "tag 4.139.1-8",
+      "proof": [
+        "image-label",
+        "byte-match",
+        "template-match"
+      ],
+      "evidence": "Image label org.opencontainers.image.version=4.139.1-8 equals the tag; the image ID is unchanged since 2026.11.15-rc1 (whose commit 6239f83a4193 differs from this tag only in PARITY_CONTRACT.md). 5 deployed files are byte-identical; code-server.container equals the template plus the two hand edits below.",
+      "host_local_changes": [
+        {
+          "what": "code-server.container: one extra Environment line that sets WOOW_CONNECTOR_DATA_DIR, as the first line of [Container] (value not recorded)",
+          "detail": "hand edit, not in any commit",
+          "status": "pending: GitHub change or drop"
+        },
+        {
+          "what": "code-server.container: Image= the GHCR image by digest instead of the locally built tag",
+          "detail": "same image ID; the release installer pins images by ID anyway",
+          "status": "pending: GitHub change or drop"
+        }
+      ]
+    },
+    "Woow_cloudflare_tunnel_webgui": {
+      "commit": "e6226c53db2c3684a9cfd39efb1aa7d45f75faf9",
+      "ref": "main",
+      "proof": [
+        "image-label",
+        "template-match"
+      ],
+      "evidence": "The image used by woow-cf-tunnel and apporo-cockpit-tunnel (tag 1.2.1-e6226c53db2c) has org.opencontainers.image.revision equal to this commit; both deployed unit files equal the templates."
+    },
+    "Woow_podman__mcp_server": {
+      "commit": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e",
+      "ref": "main",
+      "proof": [
+        "image-label",
+        "template-match"
+      ],
+      "evidence": "8 of the 9 MCP admin images carry org.opencontainers.image.revision equal to this commit (release builds local-a63ba8574a8d-20261118T04*). The ninth image, odoo-mcp-admin, was rebuilt from b17fa3d7e4b4695bc72a2303e959de62b1142411 (a later main commit). Both builds are recorded as they are in mcp_provenance. All 17 deployed MCP unit files are what the installer renders at both commits: 12 equal the templates with placeholders filled, and 5 also carry the backend network line that products/deploy/manage.sh adds.",
+      "second_build": {
+        "commit": "b17fa3d7e4b4695bc72a2303e959de62b1142411",
+        "containers": [
+          "odoo-mcp-admin"
+        ],
+        "release_build": "local-b17fa3d7e4b4-20261203T021506Z"
+      }
+    },
+    "Woow_podman_woowtechbot": {
+      "commit": "74aea20ac0301042566ccd0ebc314510711fe0ad",
+      "ref": "main (merge of PR #27)",
+      "proof": [
+        "deployment-record",
+        "template-match",
+        "byte-match"
+      ],
+      "evidence": "docs/validation/podman-rc31-2-deployed-20261206.json at this commit records the running image ID d7a4b1a4ed6d63beaa548cc964177e428f3d2bc80dac7ff06feadc8060a02a1d, built from f21145faf40846fff070afed5466158bda880e9e (part of PR #27); VERSION is 0.1.7-rc.31-2. At this commit the 5 Cockpit page files, the Cockpit helper and the 3 mail-settings files are byte-identical, and the 3 unit files equal the templates (2 byte-identical, 1 with placeholders filled)."
+    },
+    "Woow_podman_mcp_edge": {
+      "commit": "988662a51e66468558e99a7db1b56c87d23cdb0a",
+      "ref": "main (merge of PR #1, merged 2026-12-27; tree identical to the PR head aaa87414b450ac4b5497299757aa84b7d66adcb2)",
+      "proof": [
+        "merged-pr",
+        "packaged-from-reference"
+      ],
+      "evidence": "The repository packages the edge that the reference machine runs (hand-installed 2026-11-17/18, same nginx image digest). The unit file differs only by comments, a Documentation link and SuccessExitStatus=143; nginx.conf is rendered per device (path tokens) and is not compared byte for byte."
+    },
+    "Woow_podman_hc_watchdog": {
+      "commit": "f232c9fe6d15df524cf4c3e938f4fe393cb36f33",
+      "ref": "main (merge of PR #1, merged 2026-12-27; tree identical to the PR head 17d28472d276367db64735e2691b55ff4932779d)",
+      "proof": [
+        "merged-pr",
+        "byte-match",
+        "packaged-from-reference"
+      ],
+      "evidence": "The repository packages the watchdog that the reference machine runs (hand-installed 2026-11-16). The timer and path units are byte-identical; the program and service differ by comments, test hooks and a configurable extra-store list (the reference copy hard-codes one lab store)."
+    }
+  },
+  "excluded_containers": {
+    "containers": [
+      "portable-db",
+      "portable-mcp",
+      "portable-odoo"
+    ],
+    "rule": "EXCLUDE in distribution/image/lock-from-host.py: names that start with portable-, lab1227-, ha3- or tri-, names with test, soak or rollback as a word, and immich",
+    "detail": "A separate portable Odoo stack (database, Odoo and MCP) that also runs on the reference machine. The generator drops it with the lab and side stacks, so it is not part of this release; the product's Odoo is the odoo18 stack of Woow_podman_odoo."
+  },
+  "remote_access": {
+    "decided": "2026-12-27: delivered devices are maintained through the Cockpit terminal, RustDesk or Tailscale, and keep no SSH",
+    "note": "Recorded here and not in platform_packages: the release platform step runs apt-get install for every platform package, and these two need vendor sources (build-plan steps remote-tailscale and remote-rustdesk). The image carries no RustDesk ID or keys and no Tailscale login: they are created per device.",
+    "packages": {
+      "tailscale": {
+        "version": "1.104.5",
+        "architecture": "amd64",
+        "source": "vendor apt repository https://pkgs.tailscale.com/stable/ubuntu noble main (signed by the Tailscale archive keyring)",
+        "url": "https://pkgs.tailscale.com/stable/ubuntu/pool/tailscale_1.104.5_amd64.deb",
+        "size": 40768068,
+        "sha256": "1f972f2c3e1343042e62eb203310d12970014d7823a081ef16550a4553b5f876",
+        "proof": [
+          "dpkg-status",
+          "vendor-digest",
+          "package-md5sums"
+        ],
+        "evidence": "dpkg reports tailscale 1.104.5 amd64 from the vendor repository. The sha256 is the one in the vendor apt metadata and equals the downloaded package. The md5sums list inside that package (6 files) equals the installed list, and dpkg --verify reports no changed file.",
+        "newer_upstream": "1.106.6 was available on 2026-12-27 (second image)"
+      },
+      "rustdesk": {
+        "version": "1.5.1",
+        "architecture": "amd64",
+        "source": "GitHub release rustdesk/rustdesk 1.5.1 (tag commit 23e5bb471a040d62f0a6ad52591fb30784265b73), asset rustdesk-1.5.1-x86_64.deb",
+        "url": "https://github.com/rustdesk/rustdesk/releases/download/1.5.1/rustdesk-1.5.1-x86_64.deb",
+        "size": 25337156,
+        "sha256": "b5d682ad90cb7571ecbdbf26eef58d3c4514e726a74ef6d08ce3f0b114ef0bd9",
+        "proof": [
+          "dpkg-status",
+          "vendor-digest",
+          "package-md5sums"
+        ],
+        "evidence": "dpkg reports rustdesk 1.5.1 amd64 with no apt origin (installed from the downloaded package). The sha256 is the digest GitHub publishes for the asset and equals the downloaded package. The md5sums list inside that package (95 files) equals the installed list, and dpkg --verify reports no changed file. The other 1.5.1 asset, rustdesk-unattended-wayland, is a different package and does not match."
+      }
+    }
+  },
+  "mcp_builds": [
+    {
+      "commit": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e",
+      "containers": [
+        "emqx-mcp-admin",
+        "headscale-mcp-admin",
+        "hermes-mcp-admin",
+        "k8s-mcp-admin",
+        "litellm-mcp-admin",
+        "n8n-mcp-admin",
+        "nextcloud-mcp-admin",
+        "opendesign-mcp-admin"
+      ]
+    },
+    {
+      "commit": "b17fa3d7e4b4695bc72a2303e959de62b1142411",
+      "containers": [
+        "odoo-mcp-admin"
+      ]
+    }
+  ],
+  "native": {
+    "release": "v0.2.27",
+    "commit": "0dc491446c116898696684cdb551e685ff593a45",
+    "installed": "2026-12-27 15:39 (+08)",
+    "pi_coding_agent": "1.11.0",
+    "pi_web": "0.25.0",
+    "omnigent": "0.23.0",
+    "node": "v22.23.4",
+    "pi_omnigent_plugin": "0.3.51-antigravity.0",
+    "pi_paseo_plugin": "0.1.34-antigravity.0",
+    "shared_runtime": "0.1.7-antigravity.1",
+    "claude_code": "2.1.346",
+    "codex": "0.177.4",
+    "antigravity_cli": "1.5.25",
+    "note": "v0.2.27 pins Claude Code 2.1.296 and Codex 0.162.1 (lib/pins.sh); the reference machine keeps the newer 2.1.346 and 0.177.4 (the upgrade left them unchanged). Antigravity CLI 1.5.25 equals the v0.2.27 pin.",
+    "piweb_asset": {
+      "url": "https://github.com/WOOWTECH/Woow_native_os_pi_agent/releases/download/v0.2.27/piweb-0.25.0-linux-x64.tar.gz",
+      "sha256": "7deeedcded8191584122eb9f3c759b986425c94b30cab0a23775b4d02559f264"
+    }
+  },
+  "internal_only": {
+    "authorizations": [
+      "google-antigravity",
+      "woowtechbot-internal-only"
+    ],
+    "images": [
+      "woowtechbot (localhost/woowtechbot-podman:0.1.7-rc.31-2, image ID d7a4b1a4ed6d)"
+    ],
+    "detail": "The woowtechbot image is a private, locally built image (anonymous registry access is refused, checked 2026-12-27) that contains the Google Antigravity runtime. An image built from this lock is for internal use only until Google agrees otherwise; never publish it or hand it to customers."
+  },
+  "pending_changes": [
+    {
+      "repo": "Woow_podman_nextcloud",
+      "change": "PR #13 (merged into maint/image-v1)",
+      "swap_to": "284266aa33c1e56ba569f82ee1e0e83afcee1c22",
+      "status": "approved exception, not yet on the reference machine. Nextcloud stays pinned to 19a76095e00f, what the reference machine runs, until the reference machine is updated; then swap to this commit. This is the only planned Nextcloud swap: never swap to a merge of PR #7 into main."
+    },
+    {
+      "repo": "Woow_podman_emqx",
+      "change": "PR #18 (merged as a28604d21cd9633e581b8f13f26dd46ec9816205; that commit also contains PR #19, settings engine 2.0.8)",
+      "swap_to": "a28604d21cd9633e581b8f13f26dd46ec9816205",
+      "requires": {
+        "repo": "Woow_cockpit",
+        "release": "2026.12.27.1",
+        "commit": "f6f74cd53efb1f6603b0c501944d1bd17eb8c0df",
+        "why": "settings engine 2.0.8 needs Cockpit 2026.12.27.1 installed first"
+      },
+      "status": "planned. EMQX stays pinned to 937ab4b15fb7, what the reference machine runs, until the reference machine is updated: first Cockpit 2026.12.27.1, then EMQX a28604d21cd9. PR #18 also packages the hand-added cleanup line. Whether the reference machine is updated before the build is open (owner)."
+    }
+  ],
+  "merged_during_collection": [
+    "Woow_podman_homeassistant #7 -> b0de2182682763294f1f3cf90165c667c68751cf",
+    "Woow_podman_mcp_edge #1 -> 988662a51e66468558e99a7db1b56c87d23cdb0a",
+    "Woow_podman_hc_watchdog #1 -> f232c9fe6d15df524cf4c3e938f4fe393cb36f33",
+    "Woow_podman_emqx #18 -> a28604d21cd9633e581b8f13f26dd46ec9816205",
+    "Woow_podman_nextcloud #13 -> 284266aa33c1e56ba569f82ee1e0e83afcee1c22 (maint/image-v1)"
+  ],
+  "build_machine_inputs": [
+    "brand: woowtech or apporo (default still open); pass --brand and the brand material lock distribution/brand-materials/2026.12.27-rc1-dual-brand.json",
+    "authorized image materials for the 21 private images (materials.json for this release is written when they are exported)",
+    "remote access: Tailscale 1.104.5 from the vendor apt repository and RustDesk 1.5.1 from its GitHub release, each checked against the sha256 in remote_access",
+    "nothing for the host-local edits (EMQX cleanup line, two code-server edits, Cockpit apps page files, Pi Web LAN and VPN gateway units): decided 2026-12-27, the build never re-applies them; each becomes a GitHub change or is dropped (status in host_local_changes and older_components)"
+  ],
+  "phase_2_blockers": [
+    "distribution/installer/woow-release.py is still pinned to 2026.11.15-rc1; switching it (and the brand profiles) to this lock is phase 2",
+    "the MCP step installs all nine admins from one checkout and the unsigned path requires each image's revision label to equal that checkout: odoo-mcp-admin needs its own checkout at b17fa3d7e4b4",
+    "the native installer at v0.2.27 would install Claude Code 2.1.296 and Codex 0.162.1; decided 2026-12-27: the image keeps 2.1.346 and 0.177.4, so the build must override those pins (not implemented yet)",
+    "build-plan steps remote-tailscale and remote-rustdesk are pending-new-lock: they must install exactly the versions and sha256 in remote_access"
+  ]
+}

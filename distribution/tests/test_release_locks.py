@@ -1,0 +1,209 @@
+"""Checks every committed release lock with the rules the installer applies to 2026.11.15-rc1.
+
+Newer locks are not installed yet (woow-release.py still pins 2026.11.15-rc1), so these
+tests keep them honest until the installer switches: same shape, immutable references,
+provenance and brand material bound to the exact lock bytes, and no host details.
+"""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import re
+import unittest
+
+DIST = Path(__file__).resolve().parents[1]
+RELEASES = DIST / 'releases'
+MATERIALS = DIST / 'brand-materials'
+RC1 = json.loads((RELEASES / '2026.11.15-rc1/lock.json').read_text())
+# Written before the host-detail scan existed; their evidence was reviewed by hand.
+SCAN_EXEMPT = {'2026.11.15-rc1'}
+
+spec = importlib.util.spec_from_file_location('imagelib_for_locks', DIST / 'image/imagelib.py')
+lib = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lib)
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def locks():
+    return {d.name: json.loads((d / 'lock.json').read_text())
+            for d in sorted(RELEASES.iterdir()) if (d / 'lock.json').is_file()}
+
+
+def new_release_paths():
+    paths = [p for d in sorted(RELEASES.iterdir()) if d.is_dir() and d.name not in SCAN_EXEMPT
+             for p in sorted(d.rglob('*')) if p.is_file()]
+    return paths + sorted(MATERIALS.glob('*'))
+
+
+class ReleaseLocks(unittest.TestCase):
+    def test_there_is_more_than_the_first_lock(self):
+        self.assertIn('2026.12.27-rc1', locks())
+
+    def test_every_lock_has_the_rc1_shape(self):
+        image_keys = set(next(iter(RC1['images'].values())))
+        for name, lock in locks().items():
+            with self.subTest(release=name):
+                self.assertEqual(list(lock), list(RC1))
+                self.assertEqual(lock['schema_version'], 1)
+                self.assertEqual(lock['release'], name)
+                for image in lock['images'].values():
+                    self.assertEqual(set(image), image_keys)
+                self.assertEqual(set(lock['native_assets']), {'piweb'})
+                self.assertRegex(lock['native_assets']['piweb']['sha256'], r'^[a-f0-9]{64}$')
+
+    def test_sources_and_images_are_immutable(self):
+        for name, lock in locks().items():
+            with self.subTest(release=name):
+                for commit in lock['sources'].values():
+                    self.assertRegex(commit, r'^[a-f0-9]{40}$')
+                for ident, image in lock['images'].items():
+                    self.assertRegex(ident, r'^[a-f0-9]{64}$')
+                    self.assertEqual('sha256:' + ident, image['id'])
+                    if not image['private_material']:
+                        self.assertRegex(image['reference'], r'@sha256:[a-f0-9]{64}$')
+                for container_name, container in lock['containers'].items():
+                    self.assertNotRegex(container_name, r'immich|soak|test|rollback')
+                    image = lock['images'][container['image_id']]
+                    self.assertEqual(container['image'], image['deployment_reference'])
+                used = {c['image_id'] for c in lock['containers'].values()}
+                self.assertEqual(used, set(lock['images']))
+
+    def test_woowtechbot_keeps_the_lock_internal_only(self):
+        for name, lock in locks().items():
+            if 'woowtechbot' in lock['containers']:
+                with self.subTest(release=name):
+                    self.assertIn('google-antigravity', lock['external_authorizations'])
+                    self.assertIn('woowtechbot-internal-only', lock['external_authorizations'])
+
+    def test_provenance_is_bound_to_the_lock(self):
+        for name, lock in locks().items():
+            path = RELEASES / name / 'provenance.json'
+            if not path.exists():
+                continue
+            with self.subTest(release=name):
+                provenance = json.loads(path.read_text())
+                self.assertEqual(provenance['release'], name)
+                self.assertEqual(provenance['lock_sha256'], sha256(RELEASES / name / 'lock.json'))
+                self.assertEqual(set(provenance['sources']), set(lock['sources']))
+                for repo, entry in provenance['sources'].items():
+                    self.assertEqual(entry['commit'], lock['sources'][repo], repo)
+                    self.assertTrue(entry['proof'] and set(entry['proof']) <= set(provenance['proof_methods']), repo)
+                labels = {v.get('org.opencontainers.image.revision') for v in lock['mcp_provenance'].values()}
+                self.assertEqual(labels, {build['commit'] for build in provenance['mcp_builds']})
+                built = sorted(c for build in provenance['mcp_builds'] for c in build['containers'])
+                self.assertEqual(built, sorted(lock['mcp_provenance']))
+
+    def test_each_mcp_container_is_listed_under_the_build_of_its_revision(self):
+        # The sets of revisions and containers can match while a container is listed under the
+        # wrong build, so every container is checked against the commit of the build that lists it.
+        for name, lock in locks().items():
+            path = RELEASES / name / 'provenance.json'
+            if not path.exists():
+                continue
+            provenance = json.loads(path.read_text())
+            listed = [c for build in provenance['mcp_builds'] for c in build['containers']]
+            with self.subTest(release=name):
+                self.assertEqual(len(listed), len(set(listed)))  # one build per container
+                self.assertEqual(set(listed), set(lock['mcp_provenance']))
+            for build in provenance['mcp_builds']:
+                for container in build['containers']:
+                    with self.subTest(release=name, container=container):
+                        self.assertEqual(lock['mcp_provenance'][container]['org.opencontainers.image.revision'],
+                                         build['commit'])
+            source = provenance['sources'].get('Woow_podman__mcp_server', {})
+            builds = {build['commit']: sorted(build['containers']) for build in provenance['mcp_builds']}
+            if 'second_build' in source:
+                with self.subTest(release=name, source='Woow_podman__mcp_server'):
+                    self.assertIn(source['commit'], builds)
+                    self.assertEqual(sorted(source['second_build']['containers']),
+                                     builds[source['second_build']['commit']])
+
+    def test_brand_materials_are_bound_to_their_release(self):
+        found = locks()
+        for path in sorted(MATERIALS.glob('*.json')):
+            with self.subTest(material=path.name):
+                material = json.loads(path.read_text())
+                self.assertEqual(material['schema_version'], 1)
+                self.assertIn(material['base_release'], found)
+                self.assertEqual(material['base_lock_sha256'],
+                                 sha256(RELEASES / material['base_release'] / 'lock.json'))
+                self.assertEqual(material['brands'], ['woowtech', 'apporo'])
+                cockpit = material['cockpit']
+                self.assertEqual(cockpit['repository'], 'https://github.com/WOOWTECH/Woow_cockpit.git')
+                for key in ('commit', 'tree', 'main_commit'):
+                    self.assertRegex(cockpit[key], r'^[a-f0-9]{40}$')
+
+    def test_new_brand_material_installs_the_locked_cockpit(self):
+        material = json.loads((MATERIALS / '2026.12.27-rc1-dual-brand.json').read_text())
+        lock = locks()['2026.12.27-rc1']
+        self.assertEqual(material['cockpit']['commit'], lock['sources']['Woow_cockpit'])
+
+    def test_pending_swaps_name_full_commits(self):
+        for name in locks():
+            path = RELEASES / name / 'provenance.json'
+            if not path.exists():
+                continue
+            provenance = json.loads(path.read_text())
+            pending = [p for entry in provenance['sources'].values() for p in entry.get('pending', [])]
+            for change in pending + provenance.get('pending_changes', []):
+                with self.subTest(release=name, change=change['change']):
+                    if change['swap_to'] is not None:
+                        self.assertRegex(change['swap_to'], r'^[a-f0-9]{40}$')
+                    if 'requires' in change:  # a change that must be on the reference machine first
+                        self.assertRegex(change['requires']['commit'], r'^[a-f0-9]{40}$')
+                    self.assertTrue(change['status'])
+
+    def test_host_local_changes_are_never_reapplied(self):
+        # Decided 2026-12-27: the build never re-applies a hand edit of the reference machine. Each
+        # one becomes a GitHub change or is dropped, so each records which of the two it is waiting for.
+        statuses = ('pending: GitHub change or drop', 'resolved upstream by ')
+        for name in locks():
+            path = RELEASES / name / 'provenance.json'
+            if not path.exists():
+                continue
+            provenance = json.loads(path.read_text())
+            edits = [e for entry in provenance['sources'].values() for e in entry.get('host_local_changes', [])]
+            edits += [e for entry in provenance['sources'].values() for e in entry.get('older_components', [])
+                      if 'status' in e]
+            for edit in edits:
+                with self.subTest(release=name, edit=edit['what']):
+                    self.assertTrue(edit.get('status', '').startswith(statuses), edit.get('status'))
+
+    def test_remote_access_packages_are_pinned(self):
+        # Delivered devices are maintained through RustDesk or Tailscale (no SSH), so the
+        # first image must install exactly the reference versions, from their vendors.
+        lock = locks()['2026.12.27-rc1']
+        provenance = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())
+        packages = provenance['remote_access']['packages']
+        self.assertEqual(set(packages), {'tailscale', 'rustdesk'})
+        for name, entry in packages.items():
+            with self.subTest(package=name):
+                self.assertRegex(entry['version'], r'^\d+(\.\d+)+$')
+                self.assertEqual(entry['architecture'], 'amd64')
+                self.assertRegex(entry['sha256'], r'^[a-f0-9]{64}$')
+                self.assertRegex(entry['url'], r'^https://[^\s]+\.deb$')
+                self.assertGreater(entry['size'], 0)
+                self.assertTrue(entry['proof'] and set(entry['proof']) <= set(provenance['proof_methods']))
+                # platform_install would apt-get install them without their vendor sources.
+                self.assertNotIn(name, lock['platform_packages'])
+
+    def test_new_release_files_record_no_environment_values(self):
+        # Host env and config files are recorded by variable NAME only.
+        for path in new_release_paths():
+            with self.subTest(path=str(path.relative_to(DIST))):
+                self.assertIsNone(re.search(r'Environment="?[A-Za-z_][A-Za-z0-9_]*=', path.read_text()))
+
+    def test_new_release_files_have_no_host_details(self):
+        paths = new_release_paths()
+        self.assertTrue(paths)
+        for path in paths:
+            with self.subTest(path=str(path.relative_to(DIST))):
+                self.assertEqual(lib.host_detail_findings(path.read_text()), [])
+                self.assertIsNone(re.search(r'(?<![\w.-])/root/', path.read_text()))
+
+
+if __name__ == '__main__':
+    unittest.main()
