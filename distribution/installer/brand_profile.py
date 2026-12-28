@@ -10,10 +10,9 @@ BRANDS = ('woowtech', 'apporo')
 COCKPIT_REPOSITORY = 'https://github.com/WOOWTECH/Woow_cockpit.git'
 # The Pi entrance is installed by the pinned deploy.py without source edits (no gateway unit overlay).
 OVERLAYS = frozenset(('scripts/manage.py', 'backup/manifest.json', 'pwa-gateway/woow-cockpit-pwa.container'))
-# The one feature profile (distribution/profiles/appliance-x86_64.json). The id before 2026-12-27 is still
-# accepted in a brand profile and read as the current one.
+# The one feature profile (distribution/profiles/appliance-x86_64.json). A brand profile must name exactly this
+# id: a retired id is refused like any unknown one.
 FEATURE_PROFILE = 'appliance-x86_64'
-FEATURE_PROFILE_ALIASES = ('openclaw-x86_64',)
 
 
 def sha256(path):
@@ -38,9 +37,8 @@ def profile(brand):
     data = json.loads((ROOT / 'brands' / (brand + '.json')).read_text())
     fields(data, ('schema_version', 'id', 'display_name', 'feature_profile', 'material_lock'), 'brand profile')
     if (data['schema_version'] != 1 or data['id'] != brand
-            or data['feature_profile'] not in (FEATURE_PROFILE, *FEATURE_PROFILE_ALIASES)):
+            or data['feature_profile'] != FEATURE_PROFILE):
         raise ValueError('Unsupported brand profile')
-    data['feature_profile'] = FEATURE_PROFILE
     if not isinstance(data['display_name'], str) or not data['display_name'].strip():
         raise ValueError('Invalid brand display name')
     if data['material_lock'] is not None and not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]*\.json', data['material_lock']):
