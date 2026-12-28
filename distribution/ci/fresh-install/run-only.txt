@@ -1,0 +1,17 @@
+# What to run (one id per line): a package id from packages.json, or "experiment:<name>" for
+# <name>-experiment.sh; the single id "none" runs nothing. A file without any id runs every
+# package and no experiment.
+# Runs 52105140803 to 52135114934 (iterations 1 to 7) hold the results; packages that passed are
+# not re-run. Run 7 (fix round after the non-author acceptance) ran experiment:mask and the new
+# entry emqx-backport; both passed; 52137742853 ran nothing (documentation and post-run tools).
+# Run 52149627094 (iteration 8, polish of 2026-12-28) ran experiment:mask again after collect.sh
+# and credentials.py changed; it passed; 52150304044 ran nothing (records).
+# Run 52155067962 (iteration 9, fix round of the polish) ran experiment:mask again after
+# credentials.py and mask-check.py changed; it passed (13 of 13 checks); 52156044598 ran nothing
+# (records).
+# Run 52163283028 (iteration 10, 2026-12-28) ran experiment:mask again after credentials.py changed
+# (no value found in a URL keeps JSON punctuation or a trailing backslash; a URL inside a JSON
+# string with escapes is read with the escapes undone), with a secret holding JSON inside a JSON
+# string; it passed (13 of 13 checks). This commit records it and changes documentation only, so
+# nothing runs.
+none

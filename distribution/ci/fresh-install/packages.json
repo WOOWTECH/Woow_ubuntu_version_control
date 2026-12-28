@@ -1,0 +1,245 @@
+{
+  "schema": 1,
+  "release": "2026.12.27-rc1",
+  "lock": "distribution/releases/2026.12.27-rc1/lock.json",
+  "note": "One GitHub-hosted runner per entry. commit.source: lock = the commit lock.json records for the repo; fixed = the sha given; branch-head = the branch head, resolved when the job starts and recorded in the result. seed = lock containers whose public images are pulled by the digest the lock records (image ID checked against the lock) before the package installs. backport = a recorded backport added to the pinned template before the installer renders it (apply-backport.py), as the image build applies it.",
+  "runner_packages": {
+    "netavark": "1.4.0-4",
+    "aardvark-dns": "1.4.0-5",
+    "note": "Installed at exactly these versions by prepare-runner.sh (the job stops on any other). They are the versions the reference machine runs (read-only dpkg-query on 2026-12-27) and the platform finding of the acceptance record depends on them. The lock records only podman under platform_packages; once it records these two, prepare-runner.sh uses the lock's values."
+  },
+  "packages": {
+    "n8n": {
+      "repo": "Woow_podman_n8n",
+      "commit": {"source": "lock"},
+      "recipe": "n8n",
+      "seed": ["n8n", "n8n-postgres", "n8n-runners", "n8n-valkey"],
+      "http": [{"url": "http://127.0.0.1:15678/healthz", "expect": [200]}],
+      "images": "public images from the lock, by digest",
+      "not_covered": ["Public URL / tunnel (needs an external hostname)"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "emqx-lock": {
+      "repo": "Woow_podman_emqx",
+      "commit": {"source": "lock"},
+      "recipe": "emqx",
+      "seed": ["woow-emqx", "woow-emqx-entrance"],
+      "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],
+      "images": "public images from the lock, by digest",
+      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "937ab4b as the first image ships it: with the upstream cleanup line of a0f1eac added as a recorded backport (that combination is the entry emqx-backport); the reference machine's hand-made variant of the line is never copied"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "emqx-main": {
+      "repo": "Woow_podman_emqx",
+      "commit": {"source": "branch-head", "branch": "main"},
+      "recipe": "emqx",
+      "seed": ["woow-emqx", "woow-emqx-entrance"],
+      "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],
+      "images": "public images from the lock, by digest (main pins the same digests)",
+      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "Cockpit settings-page replay of settings engine 2.0.8 (needs Cockpit 2026.12.27.1; this job checks the engine version through scripts/settings.py get only)"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "emqx-backport": {
+      "repo": "Woow_podman_emqx",
+      "commit": {"source": "lock"},
+      "recipe": "emqx",
+      "backport": {
+        "file": "quadlet/emqx.container",
+        "blob": "838248c65091c9ae23a2d25636c11f0fa7bc880b",
+        "after": "[Service]",
+        "line": "ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok",
+        "source_commit": "a0f1eac0f2959f2843a1d26248787f6ca00e76ed",
+        "why": "The decided first image ships EMQX 937ab4b with this upstream cleanup line (Woow_podman_emqx PR #18, a0f1eac) added right after [Service] as a recorded backport (release lock provenance, backports), until the reference machine is updated and the lock is collected again."
+      },
+      "seed": ["woow-emqx", "woow-emqx-entrance"],
+      "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],
+      "images": "public images from the lock, by digest",
+      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "A real unclean shutdown: the leftover containers are made by hand (leftover-joiner), not by killing the user manager at shutdown", "The image build's own patch step (woow-release.py of the build lane): this job adds the same line at the same place with apply-backport.py"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "homeassistant": {
+      "repo": "Woow_podman_homeassistant",
+      "commit": {"source": "lock"},
+      "recipe": "homeassistant",
+      "seed": ["homeassistant-matter"],
+      "standin": {
+        "container": "homeassistant",
+        "reference": "ghcr.io/home-assistant/home-assistant:2026.9.1@sha256:612d76760b544cb40b7ba01387fdac964c59a6a550a50a4d30b4773c822d2918",
+        "tag": "localhost/woowtech/ha-preinstalled:2026.9.1-r7",
+        "why": "The locked image is built from the private WOOWTECH/ha-rebrand source and cannot be built or pulled in public CI. The stand-in is the public upstream base image that image/Containerfile of this commit starts FROM (same Home Assistant Core 2026.9.1)."
+      },
+      "http": [{"url": "http://127.0.0.1:8123/manifest.json", "expect": [200]}],
+      "images": "Matter server from the lock by digest; Home Assistant = public upstream stand-in (see standin)",
+      "not_covered": ["The WOOWTECH preinstall layer of the locked image (rebrand, preinstalled integrations, /config seed): private source", "HA-MCP (homeassistant-mcp needs woow-ha-mcp-launch from the private image)", "Zigbee and Bluetooth devices (no hardware on a runner)"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "litellm": {
+      "repo": "Woow_podman_litellm",
+      "commit": {"source": "lock"},
+      "recipe": "litellm",
+      "seed": ["litellm-postgres"],
+      "http": [{"url": "http://127.0.0.1:4000/health/liveliness", "expect": [200]}],
+      "images": "litellm-postgres from the lock by digest; localhost/woow-litellm built in the job by install.sh from image/Dockerfile of this commit (public digest-pinned base)",
+      "not_covered": ["Model provider keys and completions (external authorization; the smoke requests no completion)", "Image ID equality with the reference machine for the locally built image (builds are not byte-reproducible)"],
+      "disk": "normal",
+      "timeout": 75
+    },
+    "hermes": {
+      "repo": "Woow_podman_hermes",
+      "commit": {"source": "lock"},
+      "recipe": "hermes",
+      "seed": ["hermes-postgresql", "hermes-redis"],
+      "http": [{"url": "http://127.0.0.1:18642/health", "expect": [200]}],
+      "images": "PostgreSQL and Redis from the lock by digest; localhost/woow-hermes-agent built in the job by install.sh (container/Containerfile, public digest-pinned base)",
+      "not_covered": ["LLM provider key (installed with --no-llm: platform checks only)", "Image ID equality with the reference machine for the locally built image"],
+      "disk": "large",
+      "timeout": 120
+    },
+    "nextcloud-lock": {
+      "repo": "Woow_podman_nextcloud",
+      "commit": {"source": "lock"},
+      "recipe": "nextcloud",
+      "seed": ["nextcloud-db", "nextcloud-redis", "nextcloud-office", "nextcloud-gateway"],
+      "http": [{"url": "http://127.0.0.1:18081/status.php", "expect": [200]}],
+      "images": "database, Redis, Collabora and gateway images from the lock by digest; localhost/woow-nextcloud built in the job by install.sh (Containerfile, public digest-pinned base)",
+      "not_covered": ["SMTP and the public URL (external)", "Image ID equality with the reference machine for the locally built image"],
+      "disk": "large",
+      "timeout": 90
+    },
+    "nextcloud-284266": {
+      "repo": "Woow_podman_nextcloud",
+      "commit": {"source": "fixed", "sha": "284266aa33c1e56ba569f82ee1e0e83afcee1c22", "ref": "maint/image-v1 (PR #13 merge)"},
+      "recipe": "nextcloud",
+      "seed": ["nextcloud-db", "nextcloud-redis", "nextcloud-office", "nextcloud-gateway"],
+      "http": [{"url": "http://127.0.0.1:18081/status.php", "expect": [200]}],
+      "images": "same as nextcloud-lock",
+      "not_covered": ["SMTP and the public URL (external)", "Image ID equality with the reference machine for the locally built image"],
+      "disk": "large",
+      "timeout": 90
+    },
+    "odoo": {
+      "repo": "Woow_podman_odoo",
+      "commit": {"source": "lock"},
+      "recipe": "odoo",
+      "seed": ["odoo18-gateway"],
+      "http": [{"url": "http://127.0.0.1:18069/web/health", "expect": [200]}, {"url": "http://127.0.0.1:18080/nginx-health", "expect": [200]}],
+      "images": "gateway from the lock by digest; Odoo and PostgreSQL = the package's own default public images (official Odoo 18.0-20260817 and pgvector PG16, digest-pinned in scripts/common.sh)",
+      "not_covered": ["The locked Odoo images: the PaaS tenant image (built from an authorized private PaaS base) and the PaaS PostgreSQL 17 image from a private registry", "Tenant-cloud profile (needs the curated tenant image)"],
+      "disk": "normal",
+      "timeout": 75
+    },
+    "omnigent": {
+      "repo": "Woow_podman_omnigent_package",
+      "commit": {"source": "lock"},
+      "recipe": "omnigent",
+      "seed": ["omnigent-server", "omnigent-postgres"],
+      "http": [{"url": "http://127.0.0.1:8000/health", "expect": [200]}],
+      "images": "server (public GHCR) and PostgreSQL from the lock by digest; localhost/woow-omnigent-runner built in the job by install.sh (Containerfile.runner)",
+      "not_covered": ["Model provider sign-in for the runner (external authorization)", "Image ID equality with the reference machine for the locally built runner image"],
+      "repeat": 4,
+      "disk": "normal",
+      "timeout": 75
+    },
+    "opendesign": {
+      "repo": "Woow_podman_opendesign",
+      "commit": {"source": "lock"},
+      "recipe": "opendesign",
+      "seed": ["open-design-nginx"],
+      "http": [{"url": "http://127.0.0.1:7456/api/health", "expect": [200]}],
+      "images": "nginx from the lock by digest; localhost/woow-open-design built in the job by install.sh from Dockerfile.full on the public digest-pinned core ghcr.io/woowtech/open-design-core",
+      "not_covered": ["Paseo bridge (WOOW_OD_PASEO=off, as on the reference machine)", "Model provider sign-in (external authorization)", "Image ID equality with the reference machine for the locally built image"],
+      "disk": "large",
+      "timeout": 120
+    },
+    "headscale": {
+      "repo": "Woow_podman_vpn_headscale_package",
+      "commit": {"source": "lock"},
+      "recipe": "headscale",
+      "seed": ["headscale-entrance"],
+      "http": [{"url": "http://127.0.0.1:28080/health", "expect": [200]}],
+      "images": "entrance (nginx) from the lock by digest; localhost/woow-headscale and localhost/woow-headplane built in the job by install.sh from digest-pinned public sources",
+      "not_covered": ["headscale-ngrok (needs an ngrok account: external authorization)", "Real VPN peers (enrollment is an external authorization)", "Image ID equality with the reference machine for the locally built images"],
+      "disk": "normal",
+      "timeout": 75
+    },
+    "code-server": {
+      "repo": "Woow_podman_code_server_package",
+      "commit": {"source": "lock"},
+      "recipe": "code-server",
+      "seed": ["code-server"],
+      "retag": [{"container": "code-server", "tag": "localhost/woow-code-server:4.139.1-8"}],
+      "http": [{"url": "http://127.0.0.1:18443/healthz", "expect": [200]}],
+      "images": "the locked public GHCR image by digest, tagged with the local tag the Quadlet pins (as the release installer does); installed with --no-build",
+      "not_covered": ["Tailscale sidecar (needs a tailnet: external authorization)", "Model provider sign-in for the agents (external authorization)", "The two host-local edits of the reference machine (never re-applied)"],
+      "disk": "large",
+      "timeout": 75
+    },
+    "cf-tunnel": {
+      "repo": "Woow_cloudflare_tunnel_webgui",
+      "commit": {"source": "lock"},
+      "recipe": "cf-tunnel",
+      "seed": [],
+      "http": [{"url": "http://127.0.0.1:18000/", "expect": [200]}],
+      "images": "localhost/woow-cf-tunnel:<VERSION>-<sha12> built in the job by install.sh from this commit (the lock records the same tag)",
+      "not_covered": ["A real Cloudflare tunnel (needs a Cloudflare account and token: external authorization)", "Image ID equality with the reference machine for the locally built image"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "mcp-admins": {
+      "repo": "Woow_podman__mcp_server",
+      "commit": {"source": "fixed", "sha": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e", "ref": "main (build of 8 MCP admins, mcp_provenance)"},
+      "recipe": "mcp-admins",
+      "products": [["headscale", 18509], ["emqx", 18501], ["hermes", 18502], ["n8n", 18503], ["litellm", 18505], ["nextcloud", 18506], ["opendesign", 18507], ["k8s", 18508]],
+      "seed": [],
+      "http": [{"url": "http://127.0.0.1:18501/healthz", "expect": [200]}, {"url": "http://127.0.0.1:18508/healthz", "expect": [200]}],
+      "images": "the 8 admin images built in the job by products/deploy/build-release-images.sh from this commit (labels checked by the unsigned release gate)",
+      "not_covered": ["Backend products and their credentials (each admin is installed alone; its own smoke accepts a missing backend)", "k8s cluster credentials (external authorization)", "Image ID equality with the reference machine for the locally built images", "The signed release path (manage.sh install with --release-manifest and --source-checkout): installed with --skip-release-signature, whose gate only checks the image labels against the clean checkout"],
+      "disk": "large",
+      "timeout": 120
+    },
+    "mcp-odoo-admin": {
+      "repo": "Woow_podman__mcp_server",
+      "commit": {"source": "fixed", "sha": "b17fa3d7e4b4695bc72a2303e959de62b1142411", "ref": "main (build of odoo-mcp-admin, mcp_provenance)"},
+      "recipe": "mcp-admins",
+      "products": [["odoo", 18504]],
+      "seed": [],
+      "http": [{"url": "http://127.0.0.1:18504/healthz", "expect": [200]}],
+      "images": "the odoo admin image built in the job by products/deploy/build-release-images.sh from this commit",
+      "not_covered": ["The Odoo backend and its credentials (the admin is installed alone)", "Image ID equality with the reference machine for the locally built image", "The signed release path (manage.sh install with --release-manifest and --source-checkout): installed with --skip-release-signature, whose gate only checks the image labels against the clean checkout"],
+      "disk": "normal",
+      "timeout": 60
+    },
+    "mcp-edge": {
+      "repo": "Woow_podman_mcp_edge",
+      "commit": {"source": "lock"},
+      "recipe": "mcp-edge",
+      "seed": ["woow-mcp-edge"],
+      "http": [{"url": "http://127.0.0.1:18591/healthz", "expect": [200]}],
+      "images": "nginx-unprivileged from the lock by digest",
+      "not_covered": ["The tunnel in front of the edge (external)", "MCP admins behind the edge (this job checks the edge's own routing rules with its smoke)"],
+      "disk": "normal",
+      "timeout": 45
+    },
+    "hc-watchdog": {
+      "repo": "Woow_podman_hc_watchdog",
+      "commit": {"source": "lock"},
+      "recipe": "hc-watchdog",
+      "seed": ["woow-mcp-edge"],
+      "http": [],
+      "images": "no image of its own; the workload container (fresh-workload, Quadlet) and the heal test's probe containers use the nginx-unprivileged image from the lock by digest",
+      "not_covered": ["A host without any container: install.sh's own smoke fails there (reproduced by the informational step empty-host-dry-run; package defect, see the acceptance record)", "Repairs after days of uptime (the heal test reproduces the November 2026 socket incident once)"],
+      "disk": "normal",
+      "timeout": 45
+    }
+  },
+  "not_in_matrix": {
+    "Woow_podman_woowtechbot": "Internal only: the image contains the Google Antigravity runtime. It is never built or pulled in public CI.",
+    "Woow_native_os_pi_agent": "Native installer, not a Podman package; its pins include the Antigravity CLI, which is never installed in public CI.",
+    "Woow_cockpit": "System package (apt Cockpit plus add-ons through sudo), not a Podman package; covered by the image build lane."
+  }
+}

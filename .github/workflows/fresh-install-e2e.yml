@@ -1,0 +1,149 @@
+name: Fresh-install runs of the locked Podman packages
+# One clean GitHub-hosted Ubuntu 24.04 runner per package of release 2026.12.27-rc1 (plus the
+# commits merged on 2026-12-27): rootless Podman + Quadlet under systemd --user with linger, the
+# package installed at its pinned commit through its documented install path, then its own smoke
+# checks and minimal real checks. Public sources only (repos at pinned commits, images by digest);
+# generated throwaway credentials are masked; artifacts hold logs and JSON results only.
+# See distribution/ci/fresh-install/README.md.
+# Final trigger: a push to main that changes this workflow, its harness or the release lock, or a manual dispatch.
+# On such a push the run follows run-only.txt (today "none": nothing runs); a dispatch can name
+# package ids in "only" to run them.
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fresh-install-e2e.yml'
+      - 'distribution/ci/fresh-install/**'
+      - 'distribution/releases/2026.12.27-rc1/**'
+  workflow_dispatch:
+    inputs:
+      only:
+        description: 'Comma-separated package ids (empty: run-only.txt, or every package)'
+        required: false
+        default: ''
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash # bash -eo pipefail: a failing command in a pipe fails the step
+concurrency:
+  group: fresh-install-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      experiments: ${{ steps.plan.outputs.experiments }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Select the packages to run
+        env:
+          ONLY: ${{ inputs.only }}
+        run: python3 distribution/ci/fresh-install/plan.py --only "${ONLY:-}" | tee -a "$GITHUB_OUTPUT"
+
+  install:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PKG: ${{ matrix.id }}
+      JOB_NAME: ${{ matrix.name }}
+      DISK: ${{ matrix.disk }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a clean rootless Podman host (linger, systemd --user, Quadlet)
+        run: bash distribution/ci/fresh-install/prepare-runner.sh "$DISK"
+      - name: Install the package at its pinned commit and run its smoke checks
+        run: bash distribution/ci/fresh-install/run-package.sh "$PKG"
+      - name: Minimal real checks (units, containers, image IDs, ports, health URLs)
+        if: always()
+        run: python3 -I distribution/ci/fresh-install/checks.py --package "$PKG"
+      - name: Mask generated credentials, scrub and print the logs
+        if: always()
+        run: bash distribution/ci/fresh-install/collect.sh "$PKG"
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fresh-${{ matrix.name }}
+          path: ${{ runner.temp }}/fresh-out/
+          retention-days: 7
+          if-no-files-found: warn
+
+  experiment:
+    # Experiments behind a package finding (data, not a package check) and harness self-tests
+    # (mask: the credential masking of collect.sh): run when run-only.txt lists
+    # "experiment:<name>". An experiment's job fails only when the experiment itself could not
+    # run; the mask self-test's job also fails when a masking check fails.
+    needs: plan
+    if: needs.plan.outputs.experiments != '[]'
+    name: experiment-${{ matrix.experiment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        experiment: ${{ fromJSON(needs.plan.outputs.experiments) }}
+    env:
+      EXPERIMENT: ${{ matrix.experiment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a clean rootless Podman host (linger, systemd --user, Quadlet)
+        run: bash distribution/ci/fresh-install/prepare-runner.sh normal
+      - name: Run the experiment
+        run: bash "distribution/ci/fresh-install/$EXPERIMENT-experiment.sh"
+      - name: Mask generated credentials, scrub and print the logs
+        if: always()
+        run: bash distribution/ci/fresh-install/collect.sh "experiment-$EXPERIMENT"
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: experiment-${{ matrix.experiment }}
+          path: ${{ runner.temp }}/fresh-out/
+          retention-days: 7
+          if-no-files-found: warn
+
+  summary:
+    needs: [plan, install]
+    if: always() && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fresh-*
+          path: ${{ runner.temp }}/results
+      - name: Summary table (fails when a job did not pass or left no result)
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: python3 -I distribution/ci/fresh-install/summarize.py "$RUNNER_TEMP/results" "$RUN_URL" "$MATRIX"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: summary
+          path: |
+            ${{ runner.temp }}/results/summary.json
+            ${{ runner.temp }}/results/summary.md
+          retention-days: 7
