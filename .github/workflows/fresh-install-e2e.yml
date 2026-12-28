@@ -5,7 +5,7 @@ name: Fresh-install runs of the locked Podman packages
 # checks and minimal real checks. Public sources only (repos at pinned commits, images by digest);
 # generated throwaway credentials are masked; artifacts hold logs and JSON results only.
 # See distribution/ci/fresh-install/README.md.
-# Final trigger: a push to main that changes this workflow or its harness, or a manual dispatch.
+# Final trigger: a push to main that changes this workflow, its harness or the release lock, or a manual dispatch.
 # On such a push the run follows run-only.txt (today "none": nothing runs); a dispatch can name
 # package ids in "only" to run them.
 on:
@@ -14,6 +14,7 @@ on:
     paths:
       - '.github/workflows/fresh-install-e2e.yml'
       - 'distribution/ci/fresh-install/**'
+      - 'distribution/releases/2026.12.27-rc1/**'
   workflow_dispatch:
     inputs:
       only:
@@ -54,7 +55,7 @@ jobs:
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
-      max-parallel: 12
+      max-parallel: 2
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       PKG: ${{ matrix.id }}
@@ -95,6 +96,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         experiment: ${{ fromJSON(needs.plan.outputs.experiments) }}
     env:
