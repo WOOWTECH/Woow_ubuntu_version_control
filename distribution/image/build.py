@@ -10,7 +10,8 @@ import argparse
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import secrets
 import subprocess
 import sys
@@ -36,18 +37,40 @@ USER_REPO = '.local/share/woow-image/repo'
 SUDOERS_BUILD = '/etc/sudoers.d/woow-image-build'
 # sudo skips files whose name contains a dot: the checked rule is installed here, then renamed into place.
 SUDOERS_BUILD_STAGED = '/etc/sudoers.d/.woow-image-build.partial'
+# Vendor packages, by build-plan step kind: the provenance.json section that pins each one (never
+# platform_packages). remote: the remote-access packages; vendor: other vendor packages (Node.js 20).
+VENDOR_SECTIONS = {'remote': 'remote_access', 'vendor': 'vendor_packages'}
+# The only folders an apt repository file of a vendor package is installed into (directly, no subfolder).
+APT_REPOSITORY_DIRS = ('/etc/apt/sources.list.d', '/usr/share/keyrings')
 UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service',
          'woow-first-login-check.service', 'woow-first-login-check.timer')
 # Steps that may run before this machine carries the build marker.
 UNMARKED_STEPS = ('preflight', 'mark-build-machine')
 CANARY_NAME = 'woow-image-canary'
 CANARY_ROOT_FILE = '/var/tmp/woow-image-canary'
+FETCH = lib.IMAGE_DIR / 'fetch-verified.py'
+# Vendor packages are staged here; seal empties ~/.cache, and each step removes its file after installing it.
+DOWNLOADS = '.cache/woow-image/downloads'
 
 
 def load_release():
     """The release installer's own lock; importing it has no side effects."""
     module = _load('woow_release', '../installer/woow-release.py')
     return module.RELEASE, module.LOCK, lib.DISTRIBUTION / 'releases' / module.RELEASE / 'lock.json'
+
+
+def load_provenance(lock_path):
+    """The release's provenance.json next to its lock ({} when the release has none)."""
+    path = Path(lock_path).parent / 'provenance.json'
+    return lib.load_json(path) if path.is_file() else {}
+
+
+def apt_repository_path(path):
+    """True for a file directly in one of APT_REPOSITORY_DIRS: no other folder, no subfolder, no '..'."""
+    if not isinstance(path, str):
+        return False
+    pure = PurePosixPath(path)
+    return str(pure.parent) in APT_REPOSITORY_DIRS and pure.name not in ('', '.', '..')
 
 
 def git(*args):
@@ -73,13 +96,15 @@ def marker_matches(root='/'):
 
 
 class Build:
-    def __init__(self, args, runner=None, home=None, plan=None, release=None, identity=None, gather=None, marked=None):
+    def __init__(self, args, runner=None, home=None, plan=None, release=None, identity=None, gather=None, marked=None,
+                 provenance=None):
         self.args = args
         self.home = Path(home or Path.home())
         self.state = self.home / lib.USER_STATE / 'build'
         self.plan = plan or lib.load_json(PLAN)
         self.release, self.lock, self.lock_path = release or load_release()
         self.lock_sha256 = lib.sha256_file(self.lock_path) if Path(self.lock_path).is_file() else None
+        self.provenance = load_provenance(self.lock_path) if provenance is None else provenance
         self.commit, self.dirty = identity or repo_identity()
         self.runner = runner or lib.Runner(dry_run=args.dry_run)
         self.user = os.environ.get('USER') or self.home.name
@@ -107,7 +132,61 @@ class Build:
             command += ['--brand', self.args.brand]
         return [command]
 
+    def remote_package(self, step):
+        return self.provenance.get(self.vendor_section(step), {}).get('packages', {}).get(step.get('package'))
+
+    @staticmethod
+    def vendor_section(step):
+        """The provenance.json section that pins this step's vendor package (remote_access by default)."""
+        return VENDOR_SECTIONS.get(step.get('kind', 'remote'), 'remote_access')
+
+    def remote_problem(self, step):
+        entry = self.remote_package(step)
+        if not entry:
+            return f'provenance.json of release {self.release} has no {self.vendor_section(step)} entry for {step.get("package")}'
+        repository = entry.get('apt_repository', {}).get('files', [])
+        for item in [entry, *repository]:
+            # type(...) is int: a JSON true is a Python bool, which isinstance(..., int) would accept as size 1
+            if not (str(item.get('url', '')).startswith('https://') and
+                    re.fullmatch('[0-9a-f]{64}', str(item.get('sha256', ''))) and
+                    type(item.get('size')) is int and item['size'] > 0):
+                return f'{step.get("package")}: every file needs an https URL, a SHA-256 and a size in provenance.json'
+        if not all(apt_repository_path(item.get('path')) for item in repository):
+            return (f'{step.get("package")}: every apt repository file needs its install path, a file directly in '
+                    + ' or '.join(APT_REPOSITORY_DIRS))
+        return None
+
+    def fetch(self, item, staged):
+        """Download to a private file; exits non-zero (and keeps nothing) unless size and SHA-256 match."""
+        return ['python3', FETCH, '--url', item['url'], '--sha256', item['sha256'], '--size', str(item['size']),
+                '--output', staged]
+
+    def remote_commands(self, step):
+        """Vendor packages from provenance.json (never platform_packages): remote_access for the
+        remote-access packages (kind remote), vendor_packages for the others (kind vendor, Node.js 20).
+
+        Every file is checked against its recorded size and SHA-256 before it is
+        installed: apt-get only ever sees a vendor package whose digest equals the
+        reference machine's. Nothing here logs in: Tailscale joins no tailnet and
+        RustDesk gets its ID and password on each device at first boot.
+        """
+        entry = self.remote_package(step)
+        stage = self.home / DOWNLOADS
+        commands = []
+        repository = entry.get('apt_repository', {})
+        for item in repository.get('files', []):
+            staged = stage / Path(item['url']).name
+            commands += [self.fetch(item, staged), ['sudo', 'install', '-D', '-m', '0644', staged, item['path']],
+                         ['rm', '-f', staged]]
+        if repository:
+            commands.append(['sudo', 'apt-get', 'update'])
+        staged = stage / Path(entry['url']).name
+        commands += [self.fetch(entry, staged), ['sudo', 'apt-get', 'install', '-y', staged], ['rm', '-f', staged]]
+        return commands
+
     def commands(self, step):
+        if step['kind'] in VENDOR_SECTIONS:
+            return self.remote_commands(step) if not self.blocked(step) else []
         if step['kind'] == 'release':
             return self.release_command(step)
         if step['kind'] == 'apt':
@@ -124,6 +203,10 @@ class Build:
     def blocked(self, step):
         if step.get('status') == 'pending-new-lock':
             return 'pending-new-lock: ' + step.get('repo', step['id']) + ' has no pinned installer in release ' + self.release
+        if step['kind'] in VENDOR_SECTIONS:
+            problem = self.remote_problem(step)
+            if problem:
+                return 'not pinned: ' + problem
         if step['kind'] == 'component' and step.get('repo') not in self.lock.get('sources', {}):
             return 'repository not pinned in the release lock: ' + step.get('repo', '?')
         return None
@@ -267,8 +350,14 @@ class Build:
         image = {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
                  'repo_commit': self.commit, 'service_user': self.user, 'uid': os.getuid(),
                  'tools_dir': TOOLS_DIR, 'user_repo': USER_REPO,
-                 'first_boot_plan_sha256': lib.sha256_file(lib.IMAGE_DIR / 'first-boot-plan.json')}
+                 'first_boot_plan_sha256': lib.sha256_file(lib.IMAGE_DIR / 'first-boot-plan.json'),
+                 # verify.py dynamic checks the installed Claude Code and Codex against these.
+                 'native_clis': self.native_clis()}
         self.sudo_write('/etc/woow-image/image.json', json.dumps(image, indent=2) + '\n')
+
+    def native_clis(self):
+        packages = self.provenance.get('native', {}).get('cli_pins', {}).get('packages', {})
+        return {name: pin['version'] for name, pin in sorted(packages.items())}
 
     def execute(self, step, number):
         logs = self.state / 'logs'

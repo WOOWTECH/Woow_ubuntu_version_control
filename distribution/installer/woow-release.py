@@ -19,9 +19,49 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE = '2026.11.15-rc1'
+RELEASE = '2026.12.27-rc1'
+# Every committed release lock; plan --release renders another one, nothing else installs it.
+RELEASES = sorted(path.parent.name for path in (ROOT / 'releases').glob('*/lock.json'))
 LOCK = json.loads((ROOT / 'releases' / RELEASE / 'lock.json').read_text())
-MATERIALS = json.loads((ROOT / 'releases' / RELEASE / 'materials.json').read_text())['images']
+# The trusted checksum index of the authorized private image archives. It is
+# written when those archives are exported; until then import_images refuses
+# to load private images (it never trusts an index found next to the archives).
+_materials_index = ROOT / 'releases' / RELEASE / 'materials.json'
+MATERIALS = json.loads(_materials_index.read_text())['images'] if _materials_index.is_file() else None
+_provenance_file = ROOT / 'releases' / RELEASE / 'provenance.json'
+PROVENANCE = json.loads(_provenance_file.read_text()) if _provenance_file.is_file() else {}
+# Claude Code and Codex at the release's versions, installed over the native
+# installer's own pins (see install_native_clis). Empty: keep the installer's pins.
+NATIVE_CLIS = PROVENANCE.get('native', {}).get('cli_pins', {}).get('packages', {})
+# The release's vendor packages (provenance.json vendor_packages), by Debian package name.
+VENDOR_PACKAGES = PROVENANCE.get('vendor_packages', {}).get('packages', {})
+# The release's Node.js (provenance.json vendor_packages): the golden-image build installs it from its
+# vendor (build-plan step vendor-nodejs) before the platform step, and so does apply (step vendor) where
+# verify requires it or the vendor's package is already installed (vendor_action). It provides node and npm
+# and conflicts with Ubuntu's npm, so platform_install leaves Ubuntu's nodejs and npm out once it is installed.
+VENDOR_NODEJS = VENDOR_PACKAGES.get('nodejs')
+UBUNTU_NODE_PACKAGES = ('nodejs', 'npm')
+# apply's vendor step uses the build's own download check, and stages each file where build.py does
+# (build.DOWNLOADS, under the account's home); the staged file is removed after its install.
+FETCH_VERIFIED = ROOT / 'image/fetch-verified.py'
+VENDOR_DOWNLOADS = '.cache/woow-image/downloads'
+# apply's vendor step refreshes the package lists before its first install, as the build does before its vendor
+# step (desktop-extras): apt-get resolves a .deb's dependencies from them, and a device's lists are as old as its
+# image (vendor step) or its last apt run.
+APT_UPDATE = ['sudo', 'apt-get', 'update']
+# An image build: the golden-image build marks its machine (build.py mark-build-machine, imagelib.BUILD_MARKER)
+# and writes the image record (build.py install-first-boot), which a device made from the image keeps. There
+# verify requires the vendor packages the build installs, and apply's vendor step installs the release's pin;
+# after a direct apply verify only reports them, and apply updates one only where the vendor's own package is
+# already installed (vendor_action).
+IMAGE_BUILD_FILES = (Path('/etc/woow-image/build-machine.json'), Path('/etc/woow-image/image.json'))
+PLATFORM_APT_PACKAGES = ('podman', 'uidmap', 'slirp4netns', 'fuse-overlayfs', 'dbus-user-session', 'git', 'curl', 'jq',
+                         'openssl', 'zstd', 'age', 'rsync', 'python3', 'python3-venv', 'nodejs', 'npm', 'build-essential',
+                         'tmux', 'xz-utils', 'unzip', 'iproute2')
+# The steps of apply, in order. vendor comes first: the platform step leaves Ubuntu's nodejs and npm out only
+# when the release's Node.js is the installed one.
+APPLY_STEPS = ['vendor', 'platform', 'sources', 'images', 'apps', 'office', 'native', 'cockpit', 'mcp', 'local-links',
+               'backup-catalog', 'verify']
 STATE = Path.home() / '.local/state/woow-release' / RELEASE
 SOURCES = STATE / 'sources'
 QDIR = Path.home() / '.config/containers/systemd'
@@ -42,6 +82,28 @@ APPS = {
     'woow-code-server': ('Woow_podman_code_server_package', ['--no-build', '--without-tailscale', '--yes']),
     'woow-cf-tunnel': ('Woow_cloudflare_tunnel_webgui', ['--image', LOCK['images'][LOCK['containers']['woow-cf-tunnel']['image_id']]['tags'][0]]),
 }
+MCP_REPO = 'Woow_podman__mcp_server'
+MCP_PRODUCTS = [('headscale', 18509), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504),
+                ('litellm', 18505), ('nextcloud', 18506), ('opendesign', 18507), ('k8s', 18508)]
+# Pi entrance in Cockpit: the pinned Cockpit installs exactly one, with pi-web-integration/deploy.py,
+# in mode cloudflare (public gateway unit) or vpn (the woow-pi-vpn-proxy container behind the device's
+# private HTTPS origin). Each device chooses its own in this file; without it no entrance is installed.
+# seal.py removes ~/.config/woow-release, so the file never travels in an image.
+PI_ENTRANCE = Path.home() / '.config/woow-release/pi-entrance.json'
+PI_ENTRANCE_KEYS = {'cloudflare': {'mode', 'cockpit_origin'},
+                    'vpn': {'mode', 'cockpit_origin', 'vpn_origin', 'tailnet_label'}}
+PI_MODE_STATE = Path('/etc/woowtech-cockpit/pi-web-mode.json')  # what deploy.py --apply installed
+PI_PUBLIC_UNIT = 'woowtech-piweb-gateway-public.service'
+PI_VPN_PROXY = 'woow-pi-vpn-proxy'
+PI_VPN_PROXY_SOURCE = Path('/usr/local/share/woowtech-cockpit/pi-web/woow-pi-vpn-proxy.container')
+PI_VPN_NGINX = Path('/etc/woowtech-cockpit/pi-web/vpn-nginx.conf')  # deploy.py renders it (0644); the proxy mounts it
+# Retired upstream (Cockpit 2026.12.09.1): deploy.py refuses to apply while either is active.
+LEGACY_PI_UNITS = ('woowtech-piweb-gateway.service', 'woowtech-piweb-gateway-vpn.service')
+PWA_DIR = Path.home() / '.local/share/woowtech-cockpit-pwa'
+# Backport recorded in provenance.json (backports): the cleanup line of Woow_podman_emqx a0f1eac
+# (PR #18, in main since a28604d21cd9), byte for byte, on the unit of the locked 937ab4b. A reboot
+# can leave the broker's namespace joiners behind and every later start of the broker then exits 125.
+EMQX_CLEANUP = 'ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok'
 
 def run(args, **kw):
     kw.setdefault('umask', 0o022)  # Upstream templates must remain readable in unprivileged containers.
@@ -108,9 +170,12 @@ def platform_install():
     run(['sudo', 'install', '-D', '-m', '0644', ROOT / 'overlays/user-manager.conf', f'/etc/systemd/system/user@{os.getuid()}.service.d/woow-release.conf'])
     run(['sudo', 'systemctl', 'daemon-reload'])
     run(['sudo', 'apt-get', 'update'])
-    packages = ['podman', 'uidmap', 'slirp4netns', 'fuse-overlayfs', 'dbus-user-session', 'git', 'curl', 'jq', 'openssl', 'zstd', 'age', 'rsync', 'python3', 'python3-venv', 'nodejs', 'npm', 'build-essential', 'tmux', 'xz-utils', 'unzip', 'iproute2']
-    run(['sudo', 'apt-get', 'install', '-y', *packages])
-    run(['sudo', 'apt-get', 'install', '-y', *[k + '=' + v for k, v in LOCK['platform_packages'].items()]])
+    vendor_node = vendor_nodejs_installed()
+    if VENDOR_NODEJS and not vendor_node:
+        print(f'The release Node.js (nodejs {VENDOR_NODEJS["version"]}, golden-image build step vendor-nodejs) is not '
+              'installed: installing Ubuntu nodejs and npm instead, so this device cannot get a cloudflare Pi entrance.',
+              flush=True)
+    run(['sudo', 'apt-get', 'install', '-y', *platform_apt_install(vendor_node)])
     run(['sudo', 'apt-mark', 'hold', *LOCK['platform_packages']])
     run(['sudo', 'loginctl', 'enable-linger', output(['id', '-un'])])
     run(['systemctl', '--user', 'start', 'podman.socket'])
@@ -118,15 +183,216 @@ def platform_install():
     run(['sudo', 'bash', ROOT / 'installer/ensure-swap.sh'])
     (STATE / 'packages.txt').write_text(output(['dpkg-query', '-W', '-f=${Package}\t${Version}\n']) + '\n')
 
+def platform_apt_packages(vendor_node):
+    """The platform step's Ubuntu packages: without Ubuntu's nodejs and npm when the release's Node.js is installed.
+    It provides both; with Ubuntu's npm in the same apt-get run, apt does not replace it but refuses the whole run
+    with unmet dependencies ('Unable to correct problems, you have held broken packages', build-lock-vendor-pins.yml)."""
+    return [p for p in PLATFORM_APT_PACKAGES if not (vendor_node and p in UBUNTU_NODE_PACKAGES)]
+
+def platform_apt_install(vendor_node, lock=None):
+    """apt-get install arguments of the platform step: the Ubuntu packages, and every platform package of the lock at
+    its exact version, in one run. podman pulls netavark and aardvark-dns (container networking) as dependencies;
+    pinned in the same run, apt never installs another candidate of them first, which a later pinned run could not
+    replace (apt-get -y refuses a downgrade)."""
+    pins = (LOCK if lock is None else lock)['platform_packages']
+    return [p for p in platform_apt_packages(vendor_node) if p not in pins] + [k + '=' + v for k, v in pins.items()]
+
+def installed_version(package):
+    """The version of an installed Debian package, or None (also for a removed package that left its configuration)."""
+    query = subprocess.run(['dpkg-query', '-W', '-f=${db:Status-Status} ${Version}', package], capture_output=True, text=True)
+    status, _, version = query.stdout.strip().partition(' ')
+    return version if query.returncode == 0 and status == 'installed' and version else None
+
+def vendor_nodejs_installed(pin=None):
+    """True when the nodejs package of the release (provenance.json vendor_packages) is the installed one."""
+    pin = VENDOR_NODEJS if pin is None else pin
+    return bool(pin) and installed_version('nodejs') == pin['version']
+
+def platform_status(lock=None):
+    """Each locked platform package's installed version and whether it is the locked one; True when all are held."""
+    lock = LOCK if lock is None else lock
+    packages = {}
+    for package, expected in lock['platform_packages'].items():
+        query = subprocess.run(['dpkg-query', '-W', '-f=${Version}', package], capture_output=True, text=True)
+        packages[package] = {'version': query.stdout.strip(), 'matches': query.returncode == 0 and query.stdout.strip() == expected}
+    holds = subprocess.run(['apt-mark', 'showhold'], capture_output=True, text=True)
+    return packages, holds.returncode == 0 and set(lock['platform_packages']).issubset(holds.stdout.splitlines())
+
+def image_build_file(files=None):
+    """The file that makes this machine an image build (IMAGE_BUILD_FILES), or None after a direct apply."""
+    return next((path for path in (IMAGE_BUILD_FILES if files is None else files)
+                 if path.exists() or path.is_symlink()), None)
+
+def vendor_tag(version):
+    """The letters of a Debian revision, which name whose build a package is: '20.20.2-1nodesource1' gives
+    'nodesource', Ubuntu's '18.19.1+dfsg-6ubuntu5' gives 'ubuntu'; '' for no version or no revision."""
+    revision = version.rpartition('-')[2] if isinstance(version, str) and '-' in version else ''
+    return re.sub('[^a-z]', '', revision.lower())
+
+def version_older(version, than):
+    """True when dpkg orders version before than."""
+    return subprocess.run(['dpkg', '--compare-versions', version, 'lt', than]).returncode == 0
+
+def vendor_action(pin, installed, image_build, older):
+    """What apply does with one vendor package (older: nothing or an older version than the pin is installed).
+
+    'current': the release's version is the installed one. 'install': on an image build (verify requires the pin
+    there) and where the vendor's own package is installed (the same vendor_tag), when the installed version is
+    older. 'refuse': an image build with a newer version (verify requires the pin, apply never downgrades).
+    'report': otherwise; a direct apply install keeps what it has (Ubuntu's nodejs 18, nothing, or a newer
+    vendor package) and verify only reports the pin."""
+    if installed == pin['version']:
+        return 'current'
+    if image_build is not None:
+        return 'install' if older else 'refuse'
+    tag = vendor_tag(pin['version'])
+    if tag and vendor_tag(installed) == tag and older:
+        return 'install'
+    return 'report'
+
+def vendor_pin_problem(name, pin):
+    """Why apply cannot install this vendor pin the way the build does (a pinned .deb, checked by size and
+    SHA-256), or None. A vendor package with its own apt repository is installed by the build only."""
+    if not (isinstance(pin, dict) and isinstance(pin.get('version'), str) and pin['version']
+            and str(pin.get('url', '')).startswith('https://') and str(pin['url']).endswith('.deb')
+            and re.fullmatch('[0-9a-f]{64}', str(pin.get('sha256', ''))) and type(pin.get('size')) is int
+            and pin['size'] > 0):
+        return f'{name}: provenance.json vendor_packages needs its version, an https .deb URL, a SHA-256 and a size'
+    if pin.get('apt_repository'):
+        return f'{name}: a vendor package with its own apt repository is installed by the golden-image build only'
+    return None
+
+def vendor_commands(pin, stage):
+    """The commands of build.py's vendor step for a package without an apt repository (Build.remote_commands):
+    fetch-verified.py keeps the pinned .deb only when its size and SHA-256 are the ones provenance.json records
+    from the vendor's signed index, apt-get installs that file, the staged file is removed."""
+    staged = Path(stage) / Path(pin['url']).name
+    return [['python3', FETCH_VERIFIED, '--url', pin['url'], '--sha256', pin['sha256'], '--size', str(pin['size']),
+             '--output', staged],
+            ['sudo', 'apt-get', 'install', '-y', staged],
+            ['rm', '-f', staged]]
+
+def vendor_install(packages=None, home=None):
+    """apply step vendor: the release's vendor packages (provenance.json vendor_packages), before the platform step.
+
+    Installed the way the golden-image build step vendor-nodejs installs them (vendor_commands) on an image build
+    and where the vendor's package is installed at an older version (vendor_action); a direct apply install is left
+    as it is (report only, as in verify). What apply does is decided for each package first; only a package it
+    installs needs a pin it can install (vendor_pin_problem). On an image build, where verify requires the pin, a
+    bad pin stops apply, and so does a newer version; after a direct apply such a package is only reported. Every
+    download is verified before the package lists are refreshed (APT_UPDATE) and before the first apt-get install:
+    a bad pin on an image build, a newer version there, a failed download, a size or SHA-256 that differs or a
+    failed refresh stops apply with no package changed.
+    """
+    packages = VENDOR_PACKAGES if packages is None else packages
+    stage = (Path.home() if home is None else Path(home)) / VENDOR_DOWNLOADS
+    image_build = image_build_file()
+    decided = []
+    for name, pin in sorted(packages.items()):
+        version = pin.get('version') if isinstance(pin, dict) else None
+        installed = installed_version(name)
+        problem = vendor_pin_problem(name, pin)  # it matters only where apply installs the package
+        if isinstance(version, str) and version:
+            older = installed is None or (installed != version and version_older(installed, version))
+            action = vendor_action(pin, installed, image_build, older)
+        else:  # without the pin's version nothing can be compared; verify requires the pin on an image build only
+            action = 'install' if image_build is not None else 'report'
+        if action == 'refuse':
+            raise SystemExit(f'{name} {installed} is newer than the release package {pin["version"]}: verify requires '
+                             f'the release version on an image build ({image_build}) and apply never downgrades a '
+                             'package. Nothing was changed.')
+        if action == 'install' and problem:
+            if image_build is not None:
+                raise SystemExit(problem + '. Nothing was changed.')
+            action = 'report'  # a direct apply install never requires a vendor package: it keeps what it has
+        decided.append((name, pin, installed, action, problem))
+    todo = []
+    for name, pin, installed, action, problem in decided:
+        if action == 'current':
+            print(f'{name} {pin["version"]} (provenance.json vendor_packages) is the installed one.', flush=True)
+        elif action == 'report' and problem:
+            print(f'{problem}: apply does not install it, so this direct apply install keeps what it has (found '
+                  f'{installed or "none"}) and verify only reports it.', flush=True)
+        elif action == 'report':
+            print(f'{name}: the release package {pin["version"]} is not installed (found {installed or "none"}); '
+                  'a direct apply install keeps what it has and verify only reports it.', flush=True)
+        else:
+            why = f'image build {image_build}' if image_build is not None else "the vendor's package is installed"
+            print(f'{name}: installing the release package {pin["version"]} from its vendor (found '
+                  f'{installed or "none"}; {why}).', flush=True)
+            todo.append((name, pin, vendor_commands(pin, stage)))
+    for number, (name, pin, (fetch, _install, _remove)) in enumerate(todo):
+        if run(fetch, check=False).returncode:
+            for _name, _pin, (_fetch, _install, remove) in todo[:number]:
+                run(remove, check=False)  # the files already verified; the failed one was not kept
+            raise SystemExit(f'{name} {pin["version"]}: the vendor package could not be downloaded, or its size or '
+                             'SHA-256 differs from provenance.json (fetch-verified.py, above). Nothing was changed.')
+    if todo and run(APT_UPDATE, check=False).returncode:
+        for _name, _pin, (_fetch, _install, remove) in todo:
+            run(remove, check=False)
+        raise SystemExit('apt-get update could not refresh the package lists (see its messages above), so the verified '
+                         'vendor packages were not installed and their downloaded files were removed. No package was '
+                         'changed.')
+    for number, (name, pin, (_fetch, install, remove)) in enumerate(todo):
+        done = run(install, check=False).returncode == 0
+        run(remove, check=False)
+        if not done or installed_version(name) != pin['version']:
+            for _name, _pin, (_fetch, _install, left) in todo[number + 1:]:
+                run(left, check=False)
+            raise SystemExit(f'{name}: apt-get did not install the verified release package {pin["version"]} '
+                             "(see apt's messages above).")
+
+def vendor_status(image_build, packages=None):
+    """verify's vendor_packages entries: each release vendor package's installed version, whether it is the
+    release's, and whether verify requires it (on an image build; after a direct apply it is only reported)."""
+    packages = VENDOR_PACKAGES if packages is None else packages
+    status = {}
+    for name, pin in sorted(packages.items()):
+        found = installed_version(name)
+        status[name] = {'version': found, 'release': pin['version'], 'matches': found == pin['version'],
+                        'required': image_build is not None}
+    return status
+
+def mcp_checkouts(lock=None):
+    """Each MCP product's checkout: the commit its locked admin image was built from.
+
+    The unsigned install gate requires the checkout HEAD to equal the image's
+    org.opencontainers.image.revision label. Products built from the locked
+    source commit share SOURCES/Woow_podman__mcp_server; a product built from
+    another commit gets its own checkout, SOURCES/Woow_podman__mcp_server-<commit12>.
+    A product without a recorded label uses the shared checkout (its gate still
+    compares the label). A lock without the MCP repository has no MCP products.
+    """
+    lock = LOCK if lock is None else lock
+    shared = lock['sources'].get(MCP_REPO)
+    if shared is None:
+        return {}
+    checkouts = {}
+    for product, _port in MCP_PRODUCTS:
+        labels = lock.get('mcp_provenance', {}).get(product + '-mcp-admin', {})
+        commit = labels.get('org.opencontainers.image.revision', shared)
+        if not re.fullmatch('[0-9a-f]{40}', commit):
+            raise SystemExit(f'{product}-mcp-admin: the image revision is not a full commit ID.')
+        checkouts[product] = (commit, SOURCES / (MCP_REPO if commit == shared else f'{MCP_REPO}-{commit[:12]}'))
+    return checkouts
+
+def source_trees(lock=None):
+    """(repository, commit, checkout) for every locked source and every extra MCP build checkout."""
+    lock = LOCK if lock is None else lock
+    trees = [(repo, commit, SOURCES / repo) for repo, commit in lock['sources'].items()]
+    for commit, dest in sorted(set(mcp_checkouts(lock).values())):
+        if dest.name != MCP_REPO:
+            trees.append((MCP_REPO, commit, dest))
+    return trees
+
 def fetch_sources(materials):
     SOURCES.mkdir(parents=True, exist_ok=True)
-    for repo, commit in LOCK['sources'].items():
-        dest = SOURCES / repo
+    for repo, commit, dest in source_trees():
         if dest.exists():
             if output(['git', '-C', dest, 'rev-parse', 'HEAD']) != commit:
-                raise SystemExit(f'Source mismatch: {repo}')
+                raise SystemExit(f'Source mismatch: {dest.name}')
             continue
-        cached = materials.parent / 'sources' / repo
+        cached = materials.parent / 'sources' / dest.name
         if (cached / '.git').exists() and output(['git', '-C', cached, 'rev-parse', 'HEAD']) == commit:
             run(['git', 'clone', '--no-hardlinks', cached, dest])
             run(['git', '-C', dest, 'remote', 'set-url', 'origin', f'https://github.com/WOOWTECH/{repo}.git'])
@@ -136,14 +402,13 @@ def fetch_sources(materials):
             run(['git', '-C', dest, 'fetch', '--depth=1', 'origin', commit])
             run(['git', '-C', dest, 'checkout', '--detach', 'FETCH_HEAD'])
         if output(['git', '-C', dest, 'rev-parse', 'HEAD']) != commit:
-            raise SystemExit(f'Commit verification failed: {repo}')
+            raise SystemExit(f'Commit verification failed: {dest.name}')
 
 def source_modes():
     # Git checkout under a restrictive caller umask can turn public 0644
     # configuration templates into 0600. Restore only Git-tracked file modes;
     # generated device credentials outside these source trees remain private.
-    for repo in LOCK['sources']:
-        dest = SOURCES / repo
+    for _repo, _commit, dest in source_trees():
         for entry in output(['git', '-C', dest, 'ls-files', '-s']).splitlines():
             metadata, name = entry.split('\t', 1)
             mode = metadata.split()[0]
@@ -155,9 +420,6 @@ def image_exists(ref):
     return subprocess.run(['podman', 'image', 'exists', ref]).returncode == 0
 
 def import_images(materials, selected=None):
-    manifest = json.loads((materials / 'materials.json').read_text())
-    if manifest['release'] != RELEASE:
-        raise SystemExit('Wrong materials release.')
     wanted = set(LOCK['images'])
     if selected:
         wanted = set()
@@ -166,6 +428,18 @@ def import_images(materials, selected=None):
                 match = re.search(r'^ContainerName=(.+)$', path.read_text(), re.M)
                 if match and match[1] in LOCK['containers']:
                     wanted.add(LOCK['containers'][match[1]]['image_id'])
+    if MATERIALS is None:
+        # No checksum index in Git for this release: a private image can only
+        # come from an archive nobody can verify, so nothing is loaded at all.
+        missing = sorted(ident for ident in wanted if LOCK['images'][ident]['private_material'] and not image_exists(ident))
+        if missing:
+            raise SystemExit(f'Release {RELEASE} has no materials.json yet: {len(missing)} private images need authorized '
+                             'archives whose checksums are not committed. Nothing was imported.')
+        manifest = {'release': RELEASE, 'images': {}}
+    else:
+        manifest = json.loads((materials / 'materials.json').read_text())
+    if manifest['release'] != RELEASE:
+        raise SystemExit('Wrong materials release.')
     for ident, rec in LOCK['images'].items():
         if ident not in wanted:
             continue
@@ -266,7 +540,7 @@ def patch_first_boot():
     broker = SOURCES / 'Woow_podman_emqx/quadlet/emqx.container'
     text = broker.read_text()
     text = text.replace('HealthCmd=emqx ctl status', 'HealthCmd=curl -fsS --max-time 8 -o /dev/null http://127.0.0.1:18093/status')
-    broker.write_text(text)
+    broker.write_text(backport_emqx_cleanup(text))
     # All application stacks share an N100. The Hermes gateway took >300s
     # during cold boot; provisioning must wait for it instead of failing once.
     provision = SOURCES / 'Woow_podman_hermes/systemd/hermes-provision.service'
@@ -282,6 +556,18 @@ def patch_first_boot():
     if condition not in text:
         text = text.replace('ExecStart=', condition + 'ExecStart=', 1)
         cron.write_text(text)
+
+def backport_emqx_cleanup(text):
+    """The EMQX unit with the upstream cleanup line added right after [Service], as a0f1eac places it.
+
+    Nothing else changes. A unit that already has the line (an EMQX commit from
+    a28604d21cd9 on) is returned unchanged, so the backport ends with the swap.
+    """
+    if EMQX_CLEANUP in text.splitlines():
+        return text
+    if text.count('\n[Service]\n') != 1:
+        raise SystemExit('EMQX unit has no single [Service] section; the recorded backport was not applied.')
+    return text.replace('\n[Service]\n', '\n[Service]\n' + EMQX_CLEANUP + '\n', 1)
 
 def set_config(app, overrides):
     repo = APPS[app][0]
@@ -394,8 +680,9 @@ def native():
     env['PI_AGENT_PIWEB_ARTIFACT'] = str(cached)
     with (STATE / 'native-pi.log').open('a') as log:
         result = subprocess.run(['bash', str(repo / 'install.sh')], env=env, stdout=log, stderr=subprocess.STDOUT, umask=0o022)
-    if result.returncode:
-        raise SystemExit('Native Pi installer failed; see private native-pi.log')
+        if result.returncode:
+            raise SystemExit('Native Pi installer failed; see private native-pi.log')
+        install_native_clis(log)
     run(['python3', ROOT / 'installer/patch-native-startup.py'])
     import secrets
     pwfile = STATE / 'piweb-password'
@@ -412,12 +699,66 @@ def native():
     run(['systemctl', '--user', 'daemon-reload'])
     run(['systemctl', '--user', 'restart', 'pi-web.service'])
 
+def install_native_clis(log, pins=None, native_root=None):
+    """Replace the native installer's Claude Code and Codex with the release's versions.
+
+    The pinned installer (lib/pins.sh) sets its own CLI versions and has no
+    supported override, so this runs right after install.sh, on every native
+    run (first boot reruns install.sh too). Each CLI comes from the committed
+    npm lockfile it was installed from on the reference machine: the committed
+    files must match the SHA-256 in provenance.json, and npm ci checks every
+    package tarball against the lockfile's sha512 integrity before installing.
+
+    install.sh keeps its default stages, clis included: the CLIs are downloaded
+    twice (the installer pins, then these), and install.sh run by itself puts
+    its older pins back (verify reports that; rerun native). Leaving the clis
+    stage out would need an explicit stage list, which would have to repeat
+    install.sh's own choice of its optional Antigravity stage.
+    """
+    pins = NATIVE_CLIS if pins is None else pins
+    native_root = Path.home() / '.local/share/pi-agent' if native_root is None else native_root
+    node = native_root / 'node/bin'
+    env = os.environ.copy()
+    env['PATH'] = str(node) + os.pathsep + env.get('PATH', '')
+    release_dir = ROOT / 'releases' / RELEASE
+    for name, pin in sorted(pins.items()):
+        files = {}
+        for key in ('package_json', 'package_lock'):
+            path = release_dir / pin[key]['path']
+            if path.is_symlink() or not path.is_file() or digest(path) != pin[key]['sha256']:
+                raise SystemExit(f'{name}: committed npm file differs from provenance.json; no CLI changed.')
+            files[key] = path
+        locked = json.loads(files['package_lock'].read_text())['packages'].get('node_modules/' + pin['package'], {})
+        if locked.get('version') != pin['version'] or locked.get('integrity') != pin['integrity']:
+            raise SystemExit(f'{name}: the npm lockfile does not pin {pin["package"]}@{pin["version"]}; no CLI changed.')
+        prefix = native_root / pin['prefix']
+        prefix.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(files['package_json'], prefix / 'package.json')
+        shutil.copyfile(files['package_lock'], prefix / 'package-lock.json')
+        # npm ci installs exactly the lockfile (removing what install.sh put there).
+        run([node / 'node', node / 'npm', 'ci', '--prefix', prefix, '--no-audit', '--no-fund'], env=env, stdout=log, stderr=subprocess.STDOUT)
+        # Same as the installer's clis stage: drop musl builds on glibc Linux.
+        for musl in prefix.glob('node_modules/*/*-linux-*-musl'):
+            shutil.rmtree(musl)
+        installed = json.loads((prefix / 'node_modules' / pin['package'] / 'package.json').read_text()).get('version')
+        # With the native Node first on PATH, as for npm ci: a CLI started by '#!/usr/bin/env node' (codex) must not
+        # depend on whatever node the system has.
+        query = subprocess.run([prefix / 'node_modules/.bin' / pin['bin'], '--version'], capture_output=True, text=True,
+                               timeout=120, env=env)
+        found = re.search(r'\d+\.\d+\.\d+', query.stdout)
+        if installed != pin['version'] or query.returncode or not found or found[0] != pin['version']:
+            raise SystemExit(f'{name} is not {pin["version"]} after npm ci; see private native-pi.log')
+        print(f'{name} {pin["version"]} installed from the committed npm lockfile', file=log, flush=True)
+
 def mcp():
-    repo = SOURCES / 'Woow_podman__mcp_server'
-    # Pin to the actual deployed build's merged source, not today's arbitrary main.
-    if subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', LOCK['sources'][repo.name], 'origin/main']).returncode:
-        run(['git', '-C', repo, 'fetch', '--unshallow', 'origin', 'main'])
-    for product, port in [('headscale', 18509), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504), ('litellm', 18505), ('nextcloud', 18506), ('opendesign', 18507), ('k8s', 18508)]:
+    checkouts = mcp_checkouts()
+    # Each checkout stays at the commit its image was built from (not today's
+    # arbitrary main); the gate needs that commit's ancestry to origin/main.
+    for commit, repo in sorted(set(checkouts.values())):
+        if subprocess.run(['git', '-C', repo, 'merge-base', '--is-ancestor', commit, 'origin/main']).returncode:
+            run(['git', '-C', repo, 'fetch', '--unshallow', 'origin', 'main'])
+    for product, port in MCP_PRODUCTS:
+        repo = checkouts[product][1]
         extra = []
         if product == 'headscale' and not (Path.home() / '.config/headscale-mcp-admin/headscale-mcp-admin.env').exists():
             extra = ['--origin', 'http://127.0.0.1:' + str(port)]
@@ -445,19 +786,144 @@ def mcp():
         if proc.returncode:
             raise SystemExit(product + ' MCP install failed; inspect its private log.')
 
+def pi_entrance(path=None):
+    """This device's Pi entrance for Cockpit's deploy.py, or None when it has none.
+
+    {"mode": "cloudflare", "cockpit_origin": "https://console.example.com"}, or
+    {"mode": "vpn", "cockpit_origin": ..., "vpn_origin": "https://device.example.ts.net",
+    "tailnet_label": optional}. deploy.py checks both origins again before it writes anything.
+    """
+    path = PI_ENTRANCE if path is None else Path(path)
+    if not path.exists() and not path.is_symlink():
+        return None
+    try:
+        data = None if path.is_symlink() else json.loads(path.read_text())
+    except ValueError:
+        data = None
+    mode = data.get('mode') if isinstance(data, dict) else None
+    # a mode that is not a string (a list, for example) is refused like an unknown one, never looked up
+    keys = PI_ENTRANCE_KEYS.get(mode) if isinstance(mode, str) else None
+    origins = [data.get(k) for k in ('cockpit_origin', 'vpn_origin') if k in data] if keys else []
+    if (keys is None or not set(data) <= keys or 'cockpit_origin' not in data
+            or (data['mode'] == 'vpn' and 'vpn_origin' not in data)
+            or not all(isinstance(o, str) and re.fullmatch(r'https://[a-z0-9.-]+', o) for o in origins)
+            or not isinstance(data.get('tailnet_label', ''), str)):
+        raise SystemExit(f'{path.name} is not a valid Pi entrance: mode cloudflare (cockpit_origin) or vpn '
+                         '(cockpit_origin, vpn_origin, optional tailnet_label), HTTPS origins only. Nothing was changed.')
+    return data
+
+def deploy_args(entrance):
+    """deploy.py arguments for this device's entrance (without --apply or --output)."""
+    args = ['--mode', entrance['mode'], '--cockpit-origin', entrance['cockpit_origin']]
+    if entrance['mode'] == 'vpn':
+        args += ['--vpn-origin', entrance['vpn_origin']]
+        if entrance.get('tailnet_label'):
+            args += ['--tailnet-label', entrance['tailnet_label']]
+    return args
+
+def deployed_pi_mode(state=None):
+    """The mode deploy.py installed on this device, or None when it never installed one."""
+    state = PI_MODE_STATE if state is None else Path(state)
+    if not state.is_file():
+        return None
+    try:
+        mode = json.loads(state.read_text()).get('mode')
+    except (ValueError, AttributeError):
+        mode = None
+    if state.is_symlink() or not isinstance(mode, str) or mode not in PI_ENTRANCE_KEYS:
+        raise SystemExit(f'{state} is not a Pi entrance state that deploy.py writes; nothing was changed.')
+    return mode
+
+def installed_pwa_mode(receipt):
+    """The Pi mode of the installed PWA from its receipt (pwa-gateway/install.sh), or None when it has none."""
+    if not receipt.exists() and not receipt.is_symlink():
+        return None
+    try:
+        mode = None if receipt.is_symlink() else json.loads(receipt.read_text()).get('mode')
+    except (ValueError, AttributeError, OSError):
+        mode = None
+    if not isinstance(mode, str) or mode not in PI_ENTRANCE_KEYS:
+        raise SystemExit(f'{receipt} is not a PWA receipt that pwa-gateway/install.sh writes (mode cloudflare or vpn). '
+                         'Move it away and rerun to install the PWA again in vpn mode. Nothing was changed.')
+    return mode
+
+def pwa_mode(entrance, deployed, receipt=None):
+    """The PWA must be installed in the Pi mode of the device; vpn (no Pi upstream) when it has none yet."""
+    if entrance and deployed and entrance['mode'] != deployed:
+        raise SystemExit(f'This device has the Pi entrance in {deployed} mode and pi-entrance.json asks for '
+                         f'{entrance["mode"]}. Retire the old entrance first (Cockpit pi-web-integration README, '
+                         'mode migration). Nothing was changed.')
+    if deployed and not entrance:
+        raise SystemExit(f'This device has a {deployed} Pi entrance but no {PI_ENTRANCE.name}; write it again with '
+                         'the same mode and origins, then rerun. Nothing was changed.')
+    if entrance:
+        return entrance['mode']  # the device's choice wins over an installed PWA
+    receipt = PWA_DIR / 'pi-web-mode.json' if receipt is None else Path(receipt)
+    return installed_pwa_mode(receipt) or 'vpn'
+
+def public_node_problem(node=Path('/usr/bin/node')):
+    """deploy.py runs the public gateway with /usr/bin/node and refuses anything older than Node.js 20."""
+    try:
+        found = subprocess.run([str(node), '--version'], capture_output=True, text=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        found = ''
+    major = re.fullmatch(r'v(\d+)\.\d+\.\d+', found)
+    if major and int(major[1]) >= 20:
+        return None
+    release = (f'nodejs {VENDOR_NODEJS["version"]} from provenance.json vendor_packages (golden-image build step '
+               'vendor-nodejs)') if VENDOR_NODEJS else 'a newer nodejs package'
+    return (f'The cloudflare Pi entrance runs its gateway with {node}, which must be Node.js 20 or later (found '
+            f'{found or "none"}; Ubuntu 24.04 ships 18). Install {release} first. Nothing was changed.')
+
+def pi_vpn_proxy_files(unit=None, config=None):
+    """sha256 of the VPN proxy's user Quadlet and of the vpn-nginx.conf it mounts (None for a missing file)."""
+    paths = (QDIR / (PI_VPN_PROXY + '.container') if unit is None else Path(unit),
+             PI_VPN_NGINX if config is None else Path(config))
+    return tuple(digest(path) if path.is_file() else None for path in paths)
+
+def install_pi_vpn_proxy(source=None, before=None):
+    """deploy.py's VPN proxy Quadlet, run on the image the lock already has for the PWA (by ID, no pull).
+
+    before: pi_vpn_proxy_files() taken before deploy.py ran. The proxy is restarted only when its unit or
+    vpn-nginx.conf changed since then (None: treated as changed); otherwise a running proxy is left alone."""
+    source = PI_VPN_PROXY_SOURCE if source is None else Path(source)
+    text = source.read_text()
+    pwa = LOCK['containers']['woow-cockpit-pwa']
+    images = re.findall(r'^Image=(.+)$', text, re.M)
+    if (re.findall(r'^ContainerName=(.+)$', text, re.M) != [PI_VPN_PROXY] or len(images) != 1
+            or images[0] not in LOCK['images'][pwa['image_id']]['tags']):
+        raise SystemExit('The Pi VPN proxy is not the reviewed container on the locked PWA image; not installed.')
+    text = re.sub(r'^Pull=.*\n?', '', text, flags=re.M)
+    text = re.sub(r'^Image=.*$', 'Image=' + pwa['image'] + '\nPull=never', text, flags=re.M)
+    QDIR.mkdir(parents=True, exist_ok=True)
+    (QDIR / (PI_VPN_PROXY + '.container')).write_text(text)
+    run(['systemctl', '--user', 'daemon-reload'])
+    # A running proxy keeps the unit and the nginx file it started with (deploy.py replaces vpn-nginx.conf, which
+    # the container mounts): after a change (new origins, a new image) it is restarted, which also starts a stopped
+    # one. Without a change, start leaves a running proxy alone and starts a stopped one. On a golden-image device
+    # the unit waits for its account marker (first-boot-plan.json, piweb-vpn).
+    changed = before is None or pi_vpn_proxy_files() != tuple(before)
+    run(['systemctl', '--user', 'restart' if changed else 'start', PI_VPN_PROXY + '.service'])
+
 def cockpit(address, selection=None, presentation_only=False):
     branded = selection is not None and selection['mode'] in ('production', 'development')
     repo = brands.prepare_source(STATE, selection) if branded else SOURCES / 'Woow_cockpit'
-    brand_args = ['--brand', selection['brand']] if branded else []
+    brand = selection['brand'] if branded else 'woowtech'
+    brand_args = ['--brand', brand] if branded else []
     env = os.environ.copy()
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    env['BRAND'] = selection['brand'] if branded else 'woowtech'
+    env['BRAND'] = brand
+    # Decided before anything changes: the PWA and the Pi entrance must agree on one mode.
+    entrance = pi_entrance()
+    mode = pwa_mode(entrance, deployed_pi_mode())
+    if entrance and entrance['mode'] == 'cloudflare' and public_node_problem():
+        raise SystemExit(public_node_problem())
     if branded:
         # Probe the agreed interface before touching the installed management UI.
         help_text = output(['python3', '-B', repo / 'scripts/manage.py', 'install', '--help'])
         if '--brand' not in help_text:
             raise ValueError('Pinned Cockpit source does not implement install --brand')
-        # The separate brand source must retain the same PWA image as rc1.
+        # The separate brand source must retain the same PWA image as the lock.
         pwa_unit = repo / 'pwa-gateway/woow-cockpit-pwa.container'
         text = pwa_unit.read_text()
         if re.findall(r'^ContainerName=(.+)$', text, re.M) != ['woow-cockpit-pwa'] or len(re.findall(r'^Image=', text, re.M)) != 1:
@@ -467,9 +933,6 @@ def cockpit(address, selection=None, presentation_only=False):
         pwa_unit.write_text(text)
     run(['python3', ROOT / 'installer/patch-cockpit-held-packages.py', repo])
     run(['python3', ROOT / 'installer/patch-cockpit-backup-navigation.py', repo])
-    # Source overlays are applied only to the distribution-owned staging clone.
-    service = repo / 'pi-web-integration/woowtech-piweb-gateway.service'
-    service.write_text(service.read_text().replace('ExecStart=/usr/bin/node ', 'ExecStart=/usr/local/lib/woow-node/node '))
     if branded:
         save_json(STATE / 'brand.json', brands.receipt_for(selection, repo, 'installing'))
     owners = [] if presentation_only else ['--service-owner', output(['id', '-un'])]
@@ -481,62 +944,103 @@ def cockpit(address, selection=None, presentation_only=False):
         run(['sudo', 'tee', '/etc/cockpit/cockpit.conf'], input=conf.encode(), stdout=subprocess.DEVNULL)
         run(['sudo', 'systemctl', 'enable', '--now', 'cockpit.socket'])
     run(['sudo', 'env', 'PYTHONDONTWRITEBYTECODE=1', 'python3', repo / 'scripts/manage.py', 'verify'], env=env)
-    run(['bash', repo / 'pwa-gateway/install.sh'], env=env)
-    if presentation_only:
-        # app.js, manifest.json and gateway units hold the device's LAN/VPN/public
-        # origins. Refresh only presentation code; never regenerate network config.
-        for source, target, mode in (
-            ('gateway.mjs', '/usr/local/libexec/woowtech-piweb-gateway.mjs', '0755'),
-            ('package/index.html', '/usr/local/share/cockpit/woowpiweb/index.html', '0644'),
-            ('package/style.css', '/usr/local/share/cockpit/woowpiweb/style.css', '0644'),
-        ):
-            run(['sudo', 'install', '-o', 'root', '-g', 'root', '-m', mode,
-                 repo / 'pi-web-integration' / source, target])
-        for unit in ('woowtech-piweb-gateway.service', 'woowtech-piweb-gateway-vpn.service',
-                     'woowtech-piweb-gateway-public.service'):
-            active = run(['sudo', 'systemctl', 'is-active', '--quiet', unit],
-                         check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if active.returncode == 0:
-                run(['sudo', 'systemctl', 'try-restart', unit])
+    run(['bash', repo / 'pwa-gateway/install.sh', '--pi-web-mode', mode], env=env)
+    if entrance:
+        # the proxy's unit and nginx file as they are before deploy.py: it is restarted only when either changes
+        proxy_before = pi_vpn_proxy_files() if entrance['mode'] == 'vpn' else None
+        # deploy.py renders every file from the pinned templates, the brand and this device's origins
+        # (also on a brand change), and refuses before writing while another mode or a legacy unit is active.
+        run(['sudo', 'env', 'PYTHONDONTWRITEBYTECODE=1', 'BRAND=' + brand, 'bash', repo / 'pi-web-integration/install.sh',
+             *deploy_args(entrance), '--pwa-config', PWA_DIR / 'nginx.conf', '--apply'], env=env)
+        if entrance['mode'] == 'vpn':
+            install_pi_vpn_proxy(before=proxy_before)
     else:
-        # Keep the gateway's Node runtime root-owned; do not execute a user's binary as a system service.
-        node = Path.home() / '.local/share/pi-agent/node/bin/node'
-        run(['sudo', 'install', '-d', '-m', '755', '/usr/local/lib/woow-node'])
-        run(['sudo', 'install', '-m', '755', node, '/usr/local/lib/woow-node/node'])
-        sudo_env = ['env', 'BRAND=' + selection['brand']] if branded else []
-        run(['sudo', *sudo_env, 'bash', repo / 'pi-web-integration/install.sh', address, '19094'], env=env)
+        print(f'No Pi entrance configured for this device ({PI_ENTRANCE.name}); Cockpit shows no Pi page until one '
+              'is set up (cloudflare or vpn).', flush=True)
     if branded:
         verify_presentation(repo, selection)
         save_json(STATE / 'brand.json', brands.receipt_for(selection, repo, 'applied'))
 
 
-def verify_presentation(repo, selection, system_root=Path('/'), home=None):
-    """Check the installed brand and separately installed PWA/Pi artifacts."""
+def verify_presentation(repo, selection, system_root=Path('/'), home=None, entrance=None, deployed=None):
+    """Check the installed brand, the PWA and the Pi entrance against what the pinned sources render."""
     home = Path.home() if home is None else home
+    entrance = pi_entrance() if entrance is None else entrance
+    deployed = deployed_pi_mode(system_root / str(PI_MODE_STATE).lstrip('/')) if deployed is None else deployed
     marker = system_root / 'etc/cockpit/branding/brand.json'
     if marker.is_symlink() or json.loads(marker.read_text()).get('id') != selection['brand']:
         raise ValueError('Installed Cockpit brand profile mismatch')
-    copies = {
-        'usr/local/libexec/woowtech-piweb-gateway.mjs': 'pi-web-integration/gateway.mjs',
-        'usr/local/share/cockpit/woowpiweb/index.html': 'pi-web-integration/package/index.html',
-        'usr/local/share/cockpit/woowpiweb/style.css': 'pi-web-integration/package/style.css',
-    }
-    for installed, source in copies.items():
-        path = system_root / installed
-        if path.is_symlink() or digest(path) != digest(repo / source):
-            raise ValueError('Installed Pi Web gateway presentation drift')
     if digest(QDIR / 'woow-cockpit-pwa.container') != digest(repo / 'pwa-gateway/woow-cockpit-pwa.container'):
         raise ValueError('Cockpit PWA Quadlet differs from its locked source')
+    pwa = home / '.local/share/woowtech-cockpit-pwa'
+    receipt = json.loads((pwa / 'pi-web-mode.json').read_text()) if (pwa / 'pi-web-mode.json').is_file() else {}
+    mode = receipt.get('mode') if isinstance(receipt, dict) else None
+    if mode not in ('cloudflare', 'vpn') or (deployed and mode != deployed) or (entrance and mode != entrance['mode']):
+        raise ValueError('Installed Cockpit PWA has no receipt for the Pi mode of this device')
     with tempfile.TemporaryDirectory(prefix='brand-check-', dir=STATE) as temp:
-        expected = Path(temp)
-        proc = subprocess.run(['python3', '-B', str(repo / 'pwa-gateway/render.py'),
-                               '--brand', selection['brand'], '--output', str(expected)], capture_output=True)
+        expected = Path(temp) / 'pwa'
+        proc = subprocess.run(['python3', '-B', str(repo / 'pwa-gateway/render.py'), '--brand', selection['brand'],
+                               '--pi-web-mode', mode, '--output', str(expected)], capture_output=True)
         if proc.returncode:
             raise ValueError('Pinned Cockpit PWA renderer failed verification')
         for relative in ('nginx.conf', 'assets/manifest.webmanifest', 'assets/icon-192.png', 'assets/icon-512.png'):
-            installed = home / '.local/share/woowtech-cockpit-pwa' / relative
+            installed = pwa / relative
             if installed.is_symlink() or digest(installed) != digest(expected / relative):
                 raise ValueError('Installed Cockpit PWA presentation drift: ' + relative)
+        if not entrance and not deployed:
+            return
+        if not entrance or deployed != entrance['mode']:
+            raise ValueError('The Pi entrance of this device is configured but not deployed in that mode')
+        rendered = Path(temp) / 'pi'
+        proc = subprocess.run(['python3', '-B', str(repo / 'pi-web-integration/deploy.py'), *deploy_args(entrance),
+                               '--output', str(rendered)], capture_output=True,
+                              env={**os.environ, 'BRAND': selection['brand'], 'PYTHONDONTWRITEBYTECODE': '1'})
+        files = sorted(p for p in rendered.rglob('*') if p.is_file()) if proc.returncode == 0 else []
+        if not files:
+            raise ValueError('Pinned Cockpit Pi entrance renderer failed verification')
+        for path in files:
+            installed = system_root / path.relative_to(rendered)
+            if installed.is_symlink() or not installed.is_file() or digest(installed) != digest(path):
+                raise ValueError('Installed Pi entrance differs from the pinned Cockpit: /' + str(path.relative_to(rendered)))
+
+
+def native_expectations(pins, pins_override=None, lock=None):
+    """Expected native versions: the installer's pins (lib/pins.sh), except the CLIs this release overrides."""
+    pins_override = NATIVE_CLIS if pins_override is None else pins_override
+    lock = LOCK if lock is None else lock
+    expected = {'pi': lock['native_pi_version']}
+    for name, pin in (('node', 'NODE'), ('claude', 'CLAUDE'), ('codex', 'CODEX')):
+        if name in pins_override:
+            expected[name] = pins_override[name]['version']
+        else:
+            expected[name] = re.search('^PIN_' + pin + r'_VERSION=([0-9.]+)', pins, re.M)[1]
+    return expected
+
+
+def unit_active(unit, user=False):
+    query = subprocess.run(['systemctl', *(['--user'] if user else []), 'is-active', unit], capture_output=True, text=True)
+    return query.returncode == 0 and query.stdout.strip() == 'active'
+
+
+def pi_entrance_status():
+    """The Pi entrance this device chose and runs; a device without one passes with nothing to check."""
+    try:
+        entrance = pi_entrance()
+        deployed = deployed_pi_mode()
+    except (SystemExit, ValueError, OSError, TypeError) as error:
+        return {'passed': False, 'error': str(error)}
+    status = {'configured': entrance['mode'] if entrance else None, 'deployed': deployed,
+              'legacy_units_active': [unit for unit in LEGACY_PI_UNITS if unit_active(unit)]}
+    if entrance is None and deployed is None:
+        status['passed'] = not status['legacy_units_active']
+        status['detail'] = 'no Pi entrance configured for this device'
+        return status
+    unit, user = (PI_PUBLIC_UNIT, False) if deployed == 'cloudflare' else (PI_VPN_PROXY + '.service', True)
+    status['unit'] = unit
+    status['active'] = deployed is not None and unit_active(unit, user)
+    status['passed'] = (entrance is not None and deployed == entrance['mode'] and status['active']
+                        and not status['legacy_units_active'])
+    return status
 
 
 def verify_brand(selection=None):
@@ -569,15 +1073,15 @@ def verify_brand(selection=None):
 def verify(selection=None, allow_development=False):
     result = {'release': RELEASE, 'containers': {}, 'external_authorizations_pending': LOCK['external_authorizations']}
     result['sources'] = {}
-    for repo, expected in LOCK['sources'].items():
-        actual = subprocess.run(['git', '-C', SOURCES / repo, 'rev-parse', 'HEAD'], capture_output=True, text=True)
-        overlays = subprocess.run(['git', '-C', SOURCES / repo, 'diff', '--name-only'], capture_output=True, text=True)
-        result['sources'][repo] = {'commit_matches': actual.returncode == 0 and actual.stdout.strip() == expected, 'local_overlays': overlays.stdout.splitlines()}
+    for _repo, expected, checkout in source_trees():
+        actual = subprocess.run(['git', '-C', checkout, 'rev-parse', 'HEAD'], capture_output=True, text=True)
+        overlays = subprocess.run(['git', '-C', checkout, 'diff', '--name-only'], capture_output=True, text=True)
+        result['sources'][checkout.name] = {'commit_matches': actual.returncode == 0 and actual.stdout.strip() == expected, 'local_overlays': overlays.stdout.splitlines()}
     result['native_versions'] = {}
     native_root = Path.home() / '.local/share/pi-agent'
-    pins = (SOURCES / 'Woow_native_os_pi_agent/lib/pins.sh').read_text()
-    for name, pin, executable in [('node', 'NODE', native_root / 'node/bin/node'), ('claude', 'CLAUDE', native_root / 'bin/claude'), ('codex', 'CODEX', native_root / 'bin/codex'), ('pi', None, native_root / 'bin/pi')]:
-        expected = re.search('^PIN_' + pin + r'_VERSION=([0-9.]+)', pins, re.M)[1] if pin else LOCK['native_pi_version']
+    expectations = native_expectations((SOURCES / 'Woow_native_os_pi_agent/lib/pins.sh').read_text())
+    for name, executable in [('node', native_root / 'node/bin/node'), ('claude', native_root / 'bin/claude'), ('codex', native_root / 'bin/codex'), ('pi', native_root / 'bin/pi')]:
+        expected = expectations[name]
         try:
             query = subprocess.run([executable, '--version'], capture_output=True, text=True, timeout=30)
             match = re.search(r'\d+\.\d+\.\d+', query.stdout)
@@ -588,23 +1092,27 @@ def verify(selection=None, allow_development=False):
     plugin_installer = native_root / 'plugins/pi-omnigent-plugin/src/installer.mjs'
     overlay_record = json.loads(overlay.read_text()) if overlay.is_file() else {}
     result['native_startup_overlay_matches'] = plugin_installer.is_file() and overlay_record.get('probe_timeout_ms') == 30000 and overlay_record.get('installed_sha256') == digest(plugin_installer)
-    result['platform_packages'] = {}
-    for package, expected in LOCK['platform_packages'].items():
-        query = subprocess.run(['dpkg-query', '-W', '-f=${Version}', package], capture_output=True, text=True)
-        result['platform_packages'][package] = {'version': query.stdout.strip(), 'matches': query.returncode == 0 and query.stdout.strip() == expected}
-    holds = subprocess.run(['apt-mark', 'showhold'], capture_output=True, text=True)
+    result['platform_packages'], platform_held = platform_status()
+    # The release's vendor packages (vendor_packages: its Node.js). Required on an image build (build-plan step
+    # vendor-nodejs installs it, and apply's vendor step installs a later release's pin there): missing or another
+    # version fails. Only reported after a direct apply: such a machine keeps Ubuntu's nodejs 18 and still passes;
+    # only a cloudflare Pi entrance needs Node.js 20, and cockpit refuses that entrance before any change
+    # (public_node_problem).
+    image_build = image_build_file()
+    result['image_build'] = str(image_build) if image_build else None
+    result['vendor_packages'] = vendor_status(image_build)
     policy = Path('/etc/needrestart/conf.d/woow-release.conf')
     result['maintenance'] = {
-        'release_packages_held': holds.returncode == 0 and set(LOCK['platform_packages']).issubset(holds.stdout.splitlines()),
+        'release_packages_held': platform_held,
         'backup_restart_policy_matches': policy.is_file() and digest(policy) == digest(ROOT / 'overlays/needrestart-woow-release.conf'),
     }
     stop_budget = subprocess.run(['systemctl', 'show', f'user@{os.getuid()}.service', '-p', 'TimeoutStopUSec', '--value'], capture_output=True, text=True)
     result['maintenance']['user_manager_stop_budget_matches'] = stop_budget.returncode == 0 and stop_budget.stdout.strip() in ('3min', '180s')
     result['native_units'] = {}
-    for unit, user in [('pi-web.service', True), ('woow-native-connection.service', True), ('hermes-provision.service', True), ('cockpit.socket', False), ('woowtech-piweb-gateway.service', False)]:
-        query = subprocess.run(['systemctl', *(['--user'] if user else []), 'is-active', unit], capture_output=True, text=True)
-        result['native_units'][unit] = query.returncode == 0 and query.stdout.strip() == 'active'
-    # A single read avoids 47 Podman startup/lock cycles under cold-boot load.
+    for unit, user in [('pi-web.service', True), ('woow-native-connection.service', True), ('hermes-provision.service', True), ('cockpit.socket', False)]:
+        result['native_units'][unit] = unit_active(unit, user)
+    result['pi_entrance'] = pi_entrance_status()
+    # A single read avoids one Podman startup/lock cycle per container under cold-boot load.
     # Podman may still return records for existing names when another is absent.
     proc = subprocess.run(['podman', 'inspect', *LOCK['containers']], capture_output=True, text=True)
     try:
@@ -628,6 +1136,8 @@ def verify(selection=None, allow_development=False):
     result['passed'] = result['passed'] and all(s['commit_matches'] for s in result['sources'].values()) and all(v['matches'] for v in result['native_versions'].values())
     result['passed'] = result['passed'] and all(result['maintenance'].values())
     result['passed'] = result['passed'] and result['native_startup_overlay_matches']
+    result['passed'] = result['passed'] and result['pi_entrance']['passed']
+    result['passed'] = result['passed'] and all(p['matches'] for p in result['vendor_packages'].values() if p['required'])
     result['branding'] = verify_brand(selection)
     result['runtime_passed'] = result['passed'] and result['branding']['passed']
     result['release_eligible'] = result['branding']['release_eligible']
@@ -638,7 +1148,7 @@ def verify(selection=None, allow_development=False):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action', choices=['plan', 'brand', 'platform', 'sources', 'images', 'apps', 'office', 'native', 'cockpit', 'mcp', 'local-links', 'backup-catalog', 'verify', 'apply'])
+    p.add_argument('action', choices=['plan', 'brand', *APPLY_STEPS, 'apply'])
     p.add_argument('--materials', type=Path, default=Path('/mnt/materials/images'))
     p.add_argument('--address', help='LAN IPv4 address; detected automatically for a fresh device')
     p.add_argument('--apps', nargs='+', choices=APPS)
@@ -646,16 +1156,22 @@ def main():
     p.add_argument('--brand-lock', type=Path, help='Committed material lock inside distribution/brand-materials')
     p.add_argument('--development', action='store_true', help='Allow a local Cockpit commit for plan/brand only; never release eligible')
     p.add_argument('--cockpit-source', type=Path, help='Explicit clean local Git checkout; requires --development')
+    p.add_argument('--release', choices=RELEASES, default=RELEASE, help='plan only: render another committed release lock; every other action installs ' + RELEASE)
     args = p.parse_args()
     if (args.development or args.cockpit_source is not None) and args.action not in ('plan', 'brand'):
         p.error('Local development sources are allowed only for plan and brand')
+    if args.release != RELEASE and args.action != 'plan':
+        p.error('--release is for plan only; this installer installs release ' + RELEASE)
+    lock_path = ROOT / 'releases' / args.release / 'lock.json'
     try:
-        selection = brands.select(args.brand, RELEASE, ROOT / 'releases' / RELEASE / 'lock.json', STATE,
+        selection = brands.select(args.brand, args.release, lock_path,
+                                  STATE if args.release == RELEASE else STATE.parent / args.release,
                                   args.brand_lock, args.cockpit_source, args.development)
     except (ValueError, OSError, KeyError, TypeError) as error:
         p.error(str(error))
     if args.action == 'plan':
-        print(json.dumps({'release': RELEASE, 'applications': list(APPS), 'containers': len(LOCK['containers']), 'new_device': True, 'requires_authorized_materials': True, 'pending_authorizations': LOCK['external_authorizations'], 'branding': selection}, indent=2))
+        lock = LOCK if args.release == RELEASE else json.loads(lock_path.read_text())
+        print(json.dumps({'release': args.release, 'applications': list(APPS), 'containers': len(lock['containers']), 'new_device': True, 'requires_authorized_materials': True, 'pending_authorizations': lock['external_authorizations'], 'branding': selection}, indent=2))
         return
     if args.action in ('apply', 'cockpit', 'brand') and not selection['ready']:
         p.error(selection['reason'])
@@ -678,9 +1194,10 @@ def main():
         if args.action in ('apply', 'cockpit', 'brand') and selection['mode'] in ('production', 'development'):
             # Validate source provenance before any platform/application changes.
             brands.prepare_source(STATE, selection)
-        steps = ['platform', 'sources', 'images', 'apps', 'office', 'native', 'cockpit', 'mcp', 'local-links', 'backup-catalog', 'verify'] if args.action == 'apply' else [args.action]
+        steps = APPLY_STEPS if args.action == 'apply' else [args.action]
         for step in steps:
-            if step == 'platform': platform_install()
+            if step == 'vendor': vendor_install()
+            elif step == 'platform': platform_install()
             elif step == 'sources': fetch_sources(args.materials); source_modes()
             elif step == 'images': import_images(args.materials, args.apps); patch_images(); patch_first_boot()
             elif step == 'apps': patch_first_boot(); configure(args.address); install_apps(args.apps or list(APPS))

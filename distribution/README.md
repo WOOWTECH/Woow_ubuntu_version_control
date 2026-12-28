@@ -10,7 +10,7 @@
 
 新 N100 快速燒錄母片（**只限公司內部**）：[母片說明](docs/golden-image.zh-TW.md)、[驗收清單](docs/golden-image-acceptance.zh-TW.md)；英文版 [golden-image.md](docs/golden-image.md)、[golden-image-acceptance.md](docs/golden-image-acceptance.md)。工具在 `image/`（建置、清場、第一次開機、翻模、檢查、候選版本鎖）。
 
-woowtech／apporo 使用同一個安裝引擎、功能與映像鎖。新增 `plan --brand`、`brand --brand` 與 `apply --brand`；不指定品牌時保留已套用品牌，首次安裝預設 woowtech。新版採用 **base_rc1 + common brand layer**，兩份品牌 profile 預設同一份 [2026.11.17-dual-brand.json](brand-materials/2026.11.17-dual-brand.json)，使用相同 Cockpit 功能 commit `13e9539`，包含 PR16 排程備份、PR17 品牌整合與 PR19 並行入口。開發可明確提供乾淨本機 Cockpit checkout，但不具正式交付資格。介面、timer 安裝語義、receipt 與驗證方式見[品牌材料說明](brand-materials/README.md)。歷史 rc1/tag 不變；重現舊版須使用獨立的 `v2026.11.15-rc1` checkout。
+woowtech／apporo 使用同一個安裝引擎、功能與映像鎖。新增 `plan --brand`、`brand --brand` 與 `apply --brand`；不指定品牌時保留已套用品牌，首次安裝預設 woowtech。新版採用 **base_rc1 + common brand layer**，兩份品牌 profile 預設同一份 [2026.12.27-rc1-dual-brand.json](brand-materials/2026.12.27-rc1-dual-brand.json)，使用相同 Cockpit release commit `4571115`（2026.12.12.2，含 PR16 排程備份、PR17 品牌整合與 PR19 並行入口）；舊的 [2026.11.17-dual-brand.json](brand-materials/2026.11.17-dual-brand.json)（Cockpit `13e9539`）只配 `plan --release 2026.11.15-rc1`。開發可明確提供乾淨本機 Cockpit checkout，但不具正式交付資格。介面、timer 安裝語義、receipt 與驗證方式見[品牌材料說明](brand-materials/README.md)。歷史 rc1/tag 不變；重現舊版須使用獨立的 `v2026.11.15-rc1` checkout。
 
 保留原 WOOW 並新增 Apporo 入口，見[並行入口安裝與回退](docs/parallel-brand-ingress.md)。兩入口共用同一台設備的應用與後端，已完成實機 UI／Pi／排程頁、雙品牌主題及入口回退驗收。新外網入口的 DNS／subscription 與外部 OTP 待完成狀態見[驗證範圍與待完成項目](docs/parallel-brand-ingress.md#驗證範圍與待完成項目)。
 
@@ -60,6 +60,7 @@ SSH 連線不穩定時，可在 `tmux` 中執行；或先執行 `platform` 完�
 若安裝放在暫時的 systemd 作業中，請等該作業成功退出後，再從另外的終端執行 `systemctl --user restart woow-native-connection.service`，並用 `~/.local/share/pi-agent/bin/pi-omnigent status` 確認 host 已連線。首次登入啟動的 host 可能還在安裝作業的 cgroup；作業退出會清掉該子程序。上述步驟使用既有授權及 host ID，讓連線改由常駐服務維持，不重新登入或覆寫模型授權。
 
 ```bash
+python3 distribution/installer/woow-release.py vendor
 python3 distribution/installer/woow-release.py platform
 python3 distribution/installer/woow-release.py sources --materials /path/to/authorized-materials/images
 python3 distribution/installer/woow-release.py images --materials /path/to/authorized-materials/images
@@ -78,20 +79,22 @@ python3 distribution/installer/woow-release.py verify
 ## 每台設備的帳號與授權
 
 - Cockpit 使用新設備自己的 Linux 帳號；不內建共用帳號密碼。
-- HA 新建立管理員及僅供這台 MCP 使用的權杖；管理員資料保存在 `~/.local/state/woow-release/2026.11.15-rc1/ha-account.json`，權限 0600。
+- HA 新建立管理員及僅供這台 MCP 使用的權杖；管理員資料保存在 `~/.local/state/woow-release/<版本>/ha-account.json`（目前 `2026.12.27-rc1`），權限 0600。
 - n8n 尚無擁有者時，建立此設備專用的管理員；資料保存在同目錄的 `n8n-account.json`。已完成設定的帳號不會被取代。
 - Pi Web 使用此設備生成的密碼，保存在同一私有目錄的 `piweb-password`。保留 Pi Web 獨立登入。
 - 各資料庫／應用／MCP 密碼由原專案安裝器生成為 Podman secrets，不輸出到公開報告。
 - 模型供應商、PaaS／Cloudflare、ngrok、VPN 節點及外部 Kubernetes 需要新設備獨立授權。原設備的 Token、Tunnel ID、OAuth、MCP 設定中的外部憑證、Matter fabric、工作流程與使用者檔案都不複製。
 - MCP 使用原部署已採用的未簽章發行流程，仍檢查來源是已合併提交、工作樹乾淨、建置標籤及映像 ID。它不是第三方簽署的供應鏈證明。
 
-內部 Cockpit 使用 HTTP `:9090`，Pi Web 的 Cockpit 閘道使用 `:19094`。對外 HTTPS 由新設備的 Cloudflare／PaaS 授權設定；不繼承來源設備的網域和安全存取規則。
+內部 Cockpit 使用 HTTP `:9090`。Pi Web 不再使用區網閘道 `:19094`：上游 Cockpit 已退役 LAN／VPN 閘道服務，安裝器也不再安裝。每台設備在 `~/.config/woow-release/pi-entrance.json` 選擇固定 Cockpit `pi-web-integration/deploy.py` 的一種模式：`cloudflare`（`{"mode": "cloudflare", "cockpit_origin": "https://…"}`，公開閘道 `woowtech-piweb-gateway-public.service`，需要 `/usr/bin/node` 20 以上：母片由建置步驟 `vendor-nodejs` 先裝版本鎖記錄的 NodeSource nodejs 20.20.2-1nodesource1，系統套件步驟就不再裝 Ubuntu 的 nodejs 18 和 npm；沒照建置計畫建的機器仍是 Ubuntu 的 18，裝不了這個模式；母片建置和從母片做出來的設備上，`verify` 一定要有這個版本；之後的版本換掉這個版本時，`apply` 的第一步 `vendor` 在這些設備上用建置步驟的同一套方式（先核對大小和 SHA-256，下載或核對失敗就什麼都不改；檔案全部核對過，才先用 `apt-get update` 更新套件清單、再安裝，清單更新失敗也不裝任何套件）裝上新版本記錄的套件。直接用 `apply` 裝的機器只列在報告裡；但這種機器如果已經裝了同一家供應商（NodeSource）比較舊的版本，`apply` 也會用同一套方式把它更新成新版本記錄的套件。`apply` 裝不了的版本記錄（格式不對，或套件帶自己的 apt 套件庫）只在母片建置和從母片做出來的設備上讓 `apply` 停下、什麼都不改；直接用 `apply` 裝的機器照樣只列在報告裡）或 `vpn`（另加 `vpn_origin`，可選 `tailnet_label`；`woow-pi-vpn-proxy` 容器，使用版本鎖裡同一個 nginx 映像 ID；再跑一次時，只有容器設定檔或 `vpn-nginx.conf` 真的變了才重新啟動這個容器，沒變就讓它繼續跑）。沒有這個檔案就不安裝 Pi 入口，PWA 以不含 Pi 路由的 vpn 模式安裝；母片建置機器不設定入口。對外 HTTPS 由新設備的 Cloudflare／PaaS 授權設定；不繼承來源設備的網域和安全存取規則。
 
 OpenDesign 的 Paseo bridge 程式已包含在相同映像中，但首次安裝預設關閉；原專案要求專屬 HTTPS origin 及允許清單。取得新設備的 HTTPS 網址後，設定 `OPENDESIGN_PASEO_ORIGIN`、`OD_ALLOWED_ORIGINS` 及 `WOOW_OD_PASEO=on`，再重跑 OpenDesign 安裝階段。這是等待新網址的設定差異，不能宣稱已完成 Paseo 外部連線驗收。
 
 新設備會以當地生成的 MQTT 密碼把 HA 連上 EMQX，並將本機 HA MCP 加入 Pi／Claude Code／Codex 共用設定。EMQX 的 `woow` 帳號除了原有 `woow/#`，另可使用 HA 探索所需的 `homeassistant/#`；其他使用者主題仍拒絕存取。驗證指令 `python3 distribution/installer/local-smoke.py` 會建立短暫 MQTT 感測器，確認 HA 收到數值後移除測試資料，並驗證 MCP 與三代理設定。
 
-原生 Pi 以新生成的 operator 帳號連到這台設備的 Omnigent，host 由持續運行的 Pi Web 服務管理。候選版對固定的 Omnigent plugin 0.3.31 加上一項明確覆寫：CLI 版本偵測由 5 秒延長為 30 秒；N100 VM 的 Pi 冷啟動曾實測超過 6 秒。覆寫會核對版本與原始程式片段，記錄變更後校驗碼，不變更登入、host 身分或模型授權判定。
+原生 Pi 以新生成的 operator 帳號連到這台設備的 Omnigent，host 由持續運行的 Pi Web 服務管理。`2026.11.15-rc1` 對固定的 Omnigent plugin 0.3.31 加上一項明確覆寫：CLI 版本偵測由 5 秒延長為 30 秒；N100 VM 的 Pi 冷啟動曾實測超過 6 秒。`2026.12.27-rc1` 的 plugin 0.3.51-antigravity.0 上游預設已是 30 秒，安裝器只核對並記錄 `upstream-default`，不改檔；其他版本一律拒絕。兩者都不變更登入、host 身分或模型授權判定。
+
+原生 Pi 安裝器 v0.2.27 自帶 Claude Code 2.1.296 與 Codex 0.162.1 的釘選，沒有正式的覆寫方式。`2026.12.27-rc1` 在它之後另跑一步：以提交在 `releases/2026.12.27-rc1/native-clis/` 的 npm 檔案執行 `npm ci`，安裝 Claude Code 2.1.346 與 Codex 0.177.4。這些檔案的 SHA-256 記錄在 `provenance.json`，npm 依 lockfile 的 sha512 完整性檢查每個套件；`verify` 與母片的 `verify.py dynamic` 都核對兩個版本（`verify.py dynamic` 以版本的 `provenance.json` 為準，母片沒有記錄就判定失敗）。`install.sh` 照預設步驟執行，所以兩個工具會先裝上它的釘選版、再由 `npm ci` 換掉（下載兩次）；單獨重跑 `install.sh` 會裝回舊版，`verify` 會報出來，重跑 `native` 即可換回。
 
 `woow-native-connection.service` 隨 Pi Web 啟動，等本機 Omnigent 的 HTTP 健康檢查可用後，透過插件正式 `boot` 流程恢復已授權連線，並在冷啟動偵測失敗時有限期重試。它保留 host 程序所在的 systemd cgroup；Pi Web 停止時會一同停止。沒有登入紀錄、身分不符或使用者改連其他 server 時，不會偷偷登入或覆寫連線。
 
@@ -101,13 +104,13 @@ OpenDesign 的 Paseo bridge 程式已包含在相同映像中，但首次安裝�
 
 ```bash
 python3 distribution/installer/export-materials.py \
-  --lock distribution/releases/2026.11.15-rc1/lock.json \
+  --lock distribution/releases/<版本>/lock.json \
   --output /private/woow-materials/images --all
 ```
 
-`--all` 同時封存公開映像；本候選版的完整映像材料為 37 個檔案、約 11.4 GiB。匯出工具依來源格式保留 Docker／OCI 設定，另外讀取封存內的 config JSON，確認其 SHA-256 沒有改變。這個工具只讀取映像並執行 `podman save`，不匯出容器、資料卷、使用者家目錄或 Podman secrets。材料與其索引透過授權管道一起交付，接收方須使用可信的 Git release commit。不要以 `podman commit` 把現用容器轉成發行映像。
+`--all` 同時封存公開映像；`2026.11.15-rc1` 的完整映像材料為 37 個檔案、約 11.4 GiB；`2026.12.27-rc1` 的材料與 `materials.json` 尚未產生，安裝器在那之前拒絕載入私有映像。匯出工具依來源格式保留 Docker／OCI 設定，另外讀取封存內的 config JSON，確認其 SHA-256 沒有改變。這個工具只讀取映像並執行 `podman save`，不匯出容器、資料卷、使用者家目錄或 Podman secrets。材料與其索引透過授權管道一起交付，接收方須使用可信的 Git release commit。不要以 `podman commit` 把現用容器轉成發行映像。
 
-重製封存不保證壓縮後逐位元相同；交付本版時應保留已核對的 37 份原材料。若重新匯出的檔案 SHA-256 不同，須審查並發行新的材料索引／版本，不可叫接收方跳過驗證或自行修改可信索引。
+重製封存不保證壓縮後逐位元相同；交付 `2026.11.15-rc1` 時應保留已核對的 37 份原材料。若重新匯出的檔案 SHA-256 不同，須審查並發行新的材料索引／版本，不可叫接收方跳過驗證或自行修改可信索引。
 
 ## 首次操作
 

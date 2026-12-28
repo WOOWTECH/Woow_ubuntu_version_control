@@ -1,8 +1,13 @@
+Release overlay: the rootless configuration backup of Woow_podman_nextcloud PR #8 (die when the
+configuration cannot be read inside the Podman user namespace, 0600 archive with its checksum),
+rebased onto the source that the release lock pins. installer/patch-nextcloud-backup.py applies it.
+Base: Woow_podman_nextcloud 19a76095e00f80167453856295c0b26b4f38beae
+
 diff --git a/scripts/app.sh b/scripts/app.sh
-index c18d184..bf83afb 100644
+index 9aafb1d..f559129 100644
 --- a/scripts/app.sh
 +++ b/scripts/app.sh
-@@ -239,6 +239,25 @@ app_restore_roles() {
+@@ -264,6 +264,25 @@ app_restore_roles() {
    podman exec -i "$DB_CONTAINER" psql -U "$DB_USER" -d postgres -q >/dev/null 2>&1 <"$1" || true
  }
  
@@ -29,19 +34,23 @@ index c18d184..bf83afb 100644
  app_write_checksums() {
    local list
 diff --git a/scripts/backup.sh b/scripts/backup.sh
-index c7d4bf9..d205d2b 100755
+index f9d60e1..42f8ce9 100755
 --- a/scripts/backup.sh
 +++ b/scripts/backup.sh
-@@ -69,11 +69,7 @@ app_maintenance on
+@@ -69,15 +69,7 @@ app_maintenance on
  maint=1
  app_dump_db "$dest/nextcloud.pgdump"
  app_dump_roles "$dest/roles.sql"
--if [[ -d $html_dir/config ]]; then
--  ql_backup_dir "$html_dir/config" "$dest/config.tgz" >/dev/null
+-if podman unshare test -d "$html_dir/config"; then
+-  # html is owned by a container subuid with mode 0700. The host shell cannot
+-  # traverse it; tar has to run entirely inside podman unshare.
+-  (umask 077 && podman unshare tar --numeric-owner -czf "$dest/config.tgz.partial" -C "$html_dir" config) \
+-    || ql_die "could not archive $html_dir/config"
+-  mv -f -- "$dest/config.tgz.partial" "$dest/config.tgz"
 -else
 -  ql_warn "$html_dir/config does not exist yet; the backup has no config.tgz"
 -fi
 +app_backup_config "$html_dir" "$dest/config.tgz"
  ((no_data)) || ql_backup_dir "$data_dir" "$dest/data.tgz" >/dev/null
  mkdir -p "$dest/secrets"
- for s in "$SECRET_DB" "$SECRET_ADMIN"; do
+ for s in "$SECRET_DB" "$SECRET_ADMIN" "$SECRET_OFFICE"; do

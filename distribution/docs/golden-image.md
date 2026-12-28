@@ -101,12 +101,15 @@ output if it is found; `capture.py verify` searches again on the finished file.
 | 3 | Split the install into image build and first boot | Tools in this directory; to be proven on the build machine |
 | 4 | Produce the image and flash a second N100 | Waiting for phases 2 and 3; follow the acceptance checklist |
 
-`woow-release.py` is still pinned to release `2026.11.15-rc1` (47 containers).
-The five newer containers (woowtechbot, woow-mcp-edge, headscale-ngrok,
-apporo-cockpit-pwa, apporo-cockpit-tunnel), the health-check watchdog,
-Tailscale and RustDesk are steps in `build-plan.json` marked `pending-new-lock`.
-`build.py` refuses a release build while any step is pending; `--allow-pending`
-is for lab builds that are never shipped.
+`woow-release.py` installs release `2026.12.27-rc1`
+([its README](../releases/2026.12.27-rc1/README.md)). The five newer
+containers (woowtechbot, woow-mcp-edge, headscale-ngrok, apporo-cockpit-pwa,
+apporo-cockpit-tunnel) and the health-check watchdog have no pinned installer
+yet: they are steps in `build-plan.json` marked `pending-new-lock`. Tailscale,
+RustDesk and Node.js 20 are vendor packages pinned in that release's
+`provenance.json` (steps `remote-tailscale`, `remote-rustdesk`,
+`vendor-nodejs`). `build.py` refuses a release build while any step is pending;
+`--allow-pending` is for lab builds that are never shipped.
 
 ## Who does what
 
@@ -361,8 +364,13 @@ and `ssh-host-keys-absent` as a warning on that device; record the exception.
   in the image (from the build machine's last Pi Web start) never serve on a device:
   each device gets its own at its first Pi Web start, and new ones at every restart.
   `verify.py static` fails `piweb-preview-key-rotation` when the kept Pi Web launcher
-  no longer replaces the keys before it starts (it looks for a call statement in the
-  launcher's code: a call that is commented out or only in a string does not count).
+  no longer replaces the keys before it starts. The check is a heuristic, not a
+  JavaScript parser: it looks for a call statement of `preparePreviewSecrets` at the
+  start of a statement in the launcher's code. A call that is commented out or only in
+  a string does not count, and neither does a definition (also one with its brace on
+  the next line), an export or a method of another object (`x.preparePreviewSecrets(`);
+  a launcher that calls the function in another way therefore fails the check and
+  needs a look by hand.
   Seal must not delete these files: Pi Web refuses to start without them. The
   server-action key (`encryptionKey` in
   `.next/server/server-reference-manifest.json`) is a per-build value that nothing

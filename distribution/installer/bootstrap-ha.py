@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Create a new device's HA account and its local MCP credential via HA APIs."""
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,10 @@ import urllib.request
 
 BASE = 'http://127.0.0.1:8123'
 CLIENT = BASE + '/'
-STATE = Path.home() / '.local/state/woow-release/2026.11.15-rc1'
+_release_spec = importlib.util.spec_from_file_location('woow_release', Path(__file__).with_name('woow-release.py'))
+_release = importlib.util.module_from_spec(_release_spec)
+_release_spec.loader.exec_module(_release)  # the one release this installer installs
+STATE = _release.STATE
 
 def request(path, data=None, token=None, form=False):
     headers = {}

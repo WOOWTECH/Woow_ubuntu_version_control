@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -539,6 +540,27 @@ class SealTests(unittest.TestCase):
         (versioned / 'bin/pi-web.js').write_text(older['no rotation (before 0.25.0)'])
         self.assertIn(name, verify.static_checks(context())['failed'])
 
+    def test_piweb_rotation_call_needs_the_start_of_a_statement(self):
+        # Why the regex has its statement-start anchor: the same-line lookahead alone cannot tell a
+        # definition whose brace is on the next line, an export or a method of another object from a call.
+        anchor = [line for line in verify.PIWEB_ROTATION_CALL.pattern.split('\n') if 'where a statement starts' in line]
+        self.assertEqual(len(anchor), 1)
+        unanchored = re.compile(verify.PIWEB_ROTATION_CALL.pattern.replace(anchor[0], ''), re.M | re.X)
+        looks_like_a_call = {
+            'definition, brace on the next line': 'function preparePreviewSecrets(nextDir)\n{\n  return true;\n}\n',
+            'exported definition, brace on the next line': 'export function preparePreviewSecrets(nextDir)\n{\n}\n',
+            'async definition, brace on the next line': 'async function preparePreviewSecrets(nextDir)\n{\n}\n',
+            'assigned function expression': 'const rotate = function preparePreviewSecrets(nextDir)\n{\n};\n',
+            'method of another object': 'if (!rotator.preparePreviewSecrets(nextDir)) return;\n'}
+        for case, text in looks_like_a_call.items():
+            code = verify.js_code(text)
+            self.assertIsNotNone(unanchored.search(code), case)  # without the anchor these would pass
+            self.assertIsNone(verify.PIWEB_ROTATION_CALL.search(code), case)
+        for case, text in {'the guard of Pi Web 0.25.0': 'if (!preparePreviewSecrets(nextDir)) return;\n',
+                           'after another statement': 'spawnPrep(); preparePreviewSecrets(nextDir);\n',
+                           'first in a block': 'function start(nextDir) {preparePreviewSecrets(nextDir);}\n'}.items():
+            self.assertIsNotNone(verify.PIWEB_ROTATION_CALL.search(verify.js_code(text)), case)
+
     def test_ssh_is_masked_in_the_tree_and_verify_static_requires_it(self):
         self.sealer().run()
         context = lambda: verify.Context(self.root, user='woow', home=self.home)
@@ -919,6 +941,76 @@ class AcceptanceChecklistTests(unittest.TestCase):
         self.assertEqual(len(english), len(set(english)))
         for item in ('B9', 'C5', 'D7', 'D8', 'F15', 'F16'):  # popularity-contest and SSH off
             self.assertIn(item, english)
+
+
+class DynamicNativeCliTests(unittest.TestCase):
+    """verify.py dynamic: Claude Code and Codex on the device are the versions build.py recorded in image.json."""
+
+    setUp = DynamicSshTests.setUp  # the same flashed device after its first boot
+
+    def checks(self, versions=None):
+        home = self.root / 'home/woow'
+        versions = versions or {}
+
+        class Versions:
+            def run(self, args, **kw):
+                name = Path(args[0]).name
+                if args[1:] == ['--version'] and str(Path(args[0]).parent) == str(home / verify.NATIVE_BIN):
+                    if name in versions:
+                        return subprocess.CompletedProcess(args, 0, versions[name] + ' (Fake Code)\n', '')
+                    return subprocess.CompletedProcess(args, 127, '', 'not found')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+        ctx = verify.Context(self.root, user='woow', home='home/woow', runner=Versions())
+        return {c['name']: c for c in verify.dynamic_checks(ctx, http=lambda url: 200)['checks']}
+
+    def test_native_cli_versions_follow_image_json(self):
+        self.assertEqual(self.checks()['native-cli-versions']['status'], 'warn')  # an image without the record
+        write(self.root, 'etc/woow-image/image.json', json.dumps({'native_clis': {'claude': '2.1.346', 'codex': '0.177.4'}}))
+        check = self.checks({'claude': '2.1.346', 'codex': '0.177.4'})['native-cli-versions']
+        self.assertEqual((check['status'], check['detail']), ('pass', 'claude 2.1.346, codex 0.177.4'))
+        check = self.checks({'claude': '2.1.296', 'codex': '0.177.4'})['native-cli-versions']
+        self.assertEqual((check['status'], check['detail']), ('fail', 'claude 2.1.296 (release 2.1.346)'))
+        check = self.checks({'claude': '2.1.346'})['native-cli-versions']
+        self.assertEqual((check['status'], check['detail']), ('fail', 'codex not found (release 0.177.4)'))
+        write(self.root, 'etc/woow-image/image.json', json.dumps({'native_clis': {'../../bin/sh': '1.0.0'}}))
+        self.assertEqual(self.checks()['native-cli-versions']['status'], 'warn')
+
+    def test_a_missing_or_other_record_fails_when_the_release_pins_cli_versions(self):
+        # The release's provenance.json in the service account's repository copy is the reference, not image.json.
+        repo = '.local/share/woow-image/repo'
+        provenance = f'home/woow/{repo}/distribution/releases/2026.12.27-rc1/provenance.json'
+        pins = {'claude': {'version': '2.1.346'}, 'codex': {'version': '0.177.4'}}
+        write(self.root, provenance, json.dumps({'native': {'cli_pins': {'packages': pins}}}))
+        image = {'release': '2026.12.27-rc1', 'user_repo': repo}
+        good = {'claude': '2.1.346', 'codex': '0.177.4'}
+        write(self.root, 'etc/woow-image/image.json', json.dumps(image))
+        check = self.checks(good)['native-cli-versions']
+        self.assertEqual((check['status'], check['detail']),
+                         ('fail', 'image.json records no native CLI versions; release 2026.12.27-rc1 pins '
+                                  'claude 2.1.346, codex 0.177.4'))
+        for recorded in ({'claude': '2.1.296', 'codex': '0.162.1'}, {'claude': '2.1.346'}, {'native_clis': 'x'}):
+            write(self.root, 'etc/woow-image/image.json', json.dumps(dict(image, native_clis=recorded)))
+            with self.subTest(recorded=recorded):
+                check = self.checks(good)['native-cli-versions']
+                self.assertEqual(check['status'], 'fail')
+                self.assertIn('release 2026.12.27-rc1 pins claude 2.1.346, codex 0.177.4', check['detail'])
+        write(self.root, 'etc/woow-image/image.json', json.dumps(dict(image, native_clis=good)))
+        check = self.checks(good)['native-cli-versions']
+        self.assertEqual((check['status'], check['detail']), ('pass', 'claude 2.1.346, codex 0.177.4'))
+        self.assertEqual(self.checks(dict(good, claude='2.1.296'))['native-cli-versions']['status'], 'fail')
+        # a release that pins no CLI keeps the installer's own: no record is only a warning then
+        write(self.root, provenance, json.dumps({'native': {}}))
+        write(self.root, 'etc/woow-image/image.json', json.dumps(image))
+        self.assertEqual(self.checks()['native-cli-versions']['status'], 'warn')
+        # the provenance path is built from image.json only with plain names: each of these would reach the
+        # same provenance.json, but is not read (no record is then only a warning, as before)
+        write(self.root, provenance, json.dumps({'native': {'cli_pins': {'packages': pins}}}))
+        for changed in ({'release': '../releases/2026.12.27-rc1'}, {'user_repo': str(self.root / 'home/woow' / repo)},
+                        {'user_repo': repo + '/../repo'}):
+            write(self.root, 'etc/woow-image/image.json', json.dumps(dict(image, **changed)))
+            with self.subTest(changed=changed):
+                self.assertEqual(self.checks()['native-cli-versions']['status'], 'warn')
 
 
 if __name__ == '__main__':
