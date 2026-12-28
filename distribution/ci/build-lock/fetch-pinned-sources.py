@@ -11,7 +11,8 @@ these checkouts; distribution.yml and the mutation check fetch them with this sc
     python3 -I distribution/ci/build-lock/fetch-pinned-sources.py DEST [REPOSITORY ...]
 
 Without REPOSITORY: the sources patch_first_boot edits and the ones woow-release.py components installs from
-(the MCP edge, the health-check watchdog and the Headscale package of the ngrok channel).
+(the MCP edge, the health-check watchdog and the Headscale package of the ngrok channel), and the MCP server
+repository whose Headscale settings validator woow-release.py mcp must satisfy.
 
 The lock is the one woow-release.py installs (its RELEASE). Each repository is public and fetched at the commit the
 lock pins (git fetch --depth 1 of that commit from github.com/WOOWTECH, three tries) into DEST/<repository>; HEAD
@@ -33,7 +34,10 @@ FIRST_BOOT_SOURCES = ('Woow_podman_nextcloud', 'Woow_podman_opendesign', 'Woow_p
 # and installs from them). Not Woow_cockpit (the Apporo tunnel unit is an overlay of this repository) and never
 # woowtechbot (REFUSED).
 COMPONENT_SOURCES = ('Woow_podman_mcp_edge', 'Woow_podman_hc_watchdog', 'Woow_podman_vpn_headscale_package')
-DEFAULT_SOURCES = FIRST_BOOT_SOURCES + COMPONENT_SOURCES
+# The repository whose installers woow-release.py mcp runs: test_pinned_sources checks the --origin it passes to the
+# Headscale MCP admin against that installer's own settings validator.
+MCP_SOURCES = ('Woow_podman__mcp_server',)
+DEFAULT_SOURCES = FIRST_BOOT_SOURCES + COMPONENT_SOURCES + MCP_SOURCES
 # Internal only: never fetched or built in public CI.
 REFUSED = ('Woow_podman_woowtechbot',)
 URL = 'https://github.com/WOOWTECH/{}.git'

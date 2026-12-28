@@ -557,18 +557,29 @@ class McpInstall(Home):
                  'settings of an install on 18509': ('MCP_ADMIN_PORT=18509\nHEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509\n', local),
                  'settings naming localhost': ('HEADSCALE_MCP_ALLOWED_ORIGINS=http://localhost:18509/\n', local),
                  'settings without an origin': ('MCP_ADMIN_PORT=18509\n', local),
-                 'a reverse-proxy origin is kept': ('HEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509,https://mcp.example.com\n',
-                                                    local + ',https://mcp.example.com'),
-                 'only a reverse-proxy origin': ('HEADSCALE_MCP_ALLOWED_ORIGINS=https://mcp.example.com\n', 'https://mcp.example.com')}
+                 # the installer's validator refuses a mixed list: HTTPS origins only with secure cookies
+                 'a mixed list with secure cookies keeps only HTTPS': (
+                     'HEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509,https://mcp.example.com\n'
+                     'HEADSCALE_MCP_SECURE_COOKIE=true\n', 'https://mcp.example.com'),
+                 'a mixed list without secure cookies keeps only the local one': (
+                     'HEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509,https://mcp.example.com\n'
+                     'HEADSCALE_MCP_SECURE_COOKIE=false\n', local),
+                 'a reverse-proxy origin with secure cookies': (
+                     'HEADSCALE_MCP_ALLOWED_ORIGINS="https://mcp.example.com,https://b.example.com"\n'
+                     'HEADSCALE_MCP_SECURE_COOKIE=true\n', 'https://mcp.example.com,https://b.example.com'),
+                 'a reverse-proxy origin without a cookie setting': ('HEADSCALE_MCP_ALLOWED_ORIGINS=https://mcp.example.com\n', local),
+                 'secure cookies without an HTTPS origin': (
+                     'HEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509\nHEADSCALE_MCP_SECURE_COOKIE=true\n', local)}
         for name, (env_text, expected) in cases.items():
             with self.subTest(name):
                 self.setUp()
                 args = self.install(env_text)['headscale']
                 self.assertEqual(args[:4], ['install', '--skip-release-signature', '--port', str(port)])
                 self.assertEqual(args[4:], ['--origin', expected])
-                for origin in expected.split(','):
-                    if origin.startswith('http://'):
-                        self.assertEqual(origin, local, 'a local origin must name the port the admin listens on')
+                schemes = {origin.split(':', 1)[0] for origin in expected.split(',')}
+                self.assertEqual(len(schemes), 1, 'never a mixed list of HTTPS and HTTP origins')
+                if schemes == {'http'}:
+                    self.assertEqual(expected, local, 'a local origin must name the port the admin listens on')
         # no other product takes an origin
         installs = self.install()
         for product, port in r.MCP_PRODUCTS:

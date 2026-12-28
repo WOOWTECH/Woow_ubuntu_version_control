@@ -865,26 +865,31 @@ HEADSCALE_MCP_ENV = '.config/headscale-mcp-admin/headscale-mcp-admin.env'
 def headscale_mcp_origins(port, env_file=None):
     """The --origin value for headscale-mcp-admin on this port, given on every install.
 
-    Its installer validates the settings (validate_env.py): a local HTTP origin must name the admin's own port, and
-    an existing settings file keeps its origin unless --origin replaces it. So the local origin always follows the
-    port (an earlier install on another port, such as 18509, would otherwise leave an origin the new port refuses).
-    HTTPS origins of an operator's reverse proxy in an existing settings file are kept as they are; nothing else of
-    the file is read."""
+    Its installer validates the settings (validate_env.py of the pinned Woow_podman__mcp_server) and refuses a mixed
+    list: with HEADSCALE_MCP_SECURE_COOKIE=true every origin must be HTTPS, otherwise the only origin allowed is the
+    local HTTP one on the admin's own port. An existing settings file keeps its origin unless --origin replaces it, and
+    --origin does not change the cookie setting. So an existing file with secure cookies keeps its HTTPS origins (of an
+    operator's reverse proxy) and only those; in every other case the origin is the local one of this port (an earlier
+    install on another port, such as 18509, would otherwise leave an origin the new port refuses). Nothing else of the
+    file is read."""
     env_file = Path.home() / HEADSCALE_MCP_ENV if env_file is None else Path(env_file)
     local = f'http://127.0.0.1:{port}'
     try:
         text = env_file.read_text() if env_file.is_file() else ''
     except OSError:
         text = ''
-    found = re.findall(r'^HEADSCALE_MCP_ALLOWED_ORIGINS=(.*)$', text, re.M)
+
+    def setting(key):
+        found = re.findall(rf'^{key}=(.*)$', text, re.M)
+        return found[-1].strip().strip('"\'') if found else ''
+    secure = setting('HEADSCALE_MCP_SECURE_COOKIE') == 'true'
     origins = []
-    for raw in (found[-1].strip().strip('"\'').split(',') if found else []):
+    for raw in setting('HEADSCALE_MCP_ALLOWED_ORIGINS').split(','):
         origin = raw.strip()
         if re.match(r'(?i)https://', origin) and origin not in origins:
             origins.append(origin)
-        elif re.match(r'(?i)http://(127\.0\.0\.1|localhost)(:\d+)?/?$', origin) and local not in origins:
-            origins.append(local)  # a local origin on any port becomes the one of this port
-    return ','.join(origins or [local])
+    # a local origin on any port becomes the one of this port; HTTPS origins only with secure cookies, never mixed
+    return ','.join(origins) if secure and origins else local
 
 
 def mcp():

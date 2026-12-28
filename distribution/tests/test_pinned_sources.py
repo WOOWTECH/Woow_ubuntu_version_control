@@ -194,6 +194,49 @@ class PinnedSources(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in watchdog.iterdir()),
                          ['podman-hc-watchdog.path', 'podman-hc-watchdog.service', 'podman-hc-watchdog.timer'])
 
+    def test_the_headscale_origin_passes_the_pinned_settings_validator(self):
+        """The --origin woow-release.py mcp passes to the Headscale MCP admin, merged into its settings as the pinned
+        installer does (the existing file, else its example), passes that installer's own validate_env.validate(): a
+        mixed list of HTTPS origins and the local HTTP one is refused there, so it must never be produced."""
+        release = load('woow_release_pinned_headscale_origin', DIST / 'installer/woow-release.py')
+        mcp = self.pinned_copy(release.MCP_REPO, Path(self.tmp.name) / release.MCP_REPO)
+        self.assertEqual(release.mcp_checkouts(self.lock)['headscale'][0], self.lock['sources'][release.MCP_REPO],
+                         'headscale-mcp-admin is installed from the shared MCP checkout this test validates against')
+        deploy = mcp / 'products/deploy/headscale'
+        validator = load('pinned_headscale_validate_env', deploy / 'validate_env.py')
+        example = (deploy / 'config/headscale-mcp-admin.env.example').read_text()
+        port = str(dict(release.MCP_PRODUCTS)['headscale'])
+        local, proxy = f'http://127.0.0.1:{port}', 'https://mcp.example.com'
+
+        def setting(text, key):
+            found = re.findall(rf'^{key}=(.*)$', text, re.M)
+            return found[-1].strip().strip('"\'') if found else ''
+        # the validator itself refuses a mixed list either way, so this test can fail
+        for cookie in ('true', 'false'):
+            with self.assertRaises(ValueError):
+                validator.validate('127.0.0.1', port, f'{local},{proxy}', cookie, '')
+        settings = Path(self.tmp.name) / 'headscale-mcp-admin.env'
+        cases = {'a fresh install (the example)': None,
+                 'an install on 18509': 'MCP_ADMIN_PORT=18509\nHEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509\n'
+                                        'HEADSCALE_MCP_SECURE_COOKIE=false\n',
+                 'a mixed list with secure cookies': f'HEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509,{proxy}\n'
+                                                     'HEADSCALE_MCP_SECURE_COOKIE=true\n',
+                 'a mixed list without secure cookies': f'HEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509,{proxy}\n'
+                                                        'HEADSCALE_MCP_SECURE_COOKIE=false\n',
+                 'a reverse proxy only, secure cookies': f'HEADSCALE_MCP_ALLOWED_ORIGINS={proxy}\nHEADSCALE_MCP_SECURE_COOKIE=true\n',
+                 'a reverse proxy only, insecure cookies': f'HEADSCALE_MCP_ALLOWED_ORIGINS={proxy}\nHEADSCALE_MCP_SECURE_COOKIE=false\n'}
+        for name, text in cases.items():
+            with self.subTest(name):
+                if text is None:
+                    settings.unlink(missing_ok=True)
+                else:
+                    settings.write_text(text)
+                origins = release.headscale_mcp_origins(int(port), settings)
+                merged = example if text is None else text  # the installer starts from the file, else the example
+                validator.validate('127.0.0.1', port, origins, setting(merged, 'HEADSCALE_MCP_SECURE_COOKIE'), '')
+                self.assertEqual(origins, proxy if 'reverse proxy only, secure' in name or 'mixed list with secure' in name
+                                 else local)
+
 
 if __name__ == '__main__':
     unittest.main()

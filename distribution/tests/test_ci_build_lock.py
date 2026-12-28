@@ -379,7 +379,10 @@ class PinnedSourcesFetch(unittest.TestCase):
         # tunnel unit is an overlay here) and woowtechbot (refused)
         components = {spec['repo'] for spec in self.release.COMPONENTS.values()}
         self.assertEqual(set(pinned_sources.COMPONENT_SOURCES), components - {'Woow_cockpit', 'Woow_podman_woowtechbot'})
-        self.assertEqual(pinned_sources.DEFAULT_SOURCES, pinned_sources.FIRST_BOOT_SOURCES + pinned_sources.COMPONENT_SOURCES)
+        # and the MCP server repository woow-release.py mcp installs from (its Headscale settings validator)
+        self.assertEqual(pinned_sources.MCP_SOURCES, (self.release.MCP_REPO,))
+        self.assertEqual(pinned_sources.DEFAULT_SOURCES,
+                         pinned_sources.FIRST_BOOT_SOURCES + pinned_sources.COMPONENT_SOURCES + pinned_sources.MCP_SOURCES)
         self.assertFalse(set(pinned_sources.DEFAULT_SOURCES) & set(pinned_sources.REFUSED))
 
     def test_each_repository_is_fetched_at_the_commit_the_selected_lock_pins(self):
