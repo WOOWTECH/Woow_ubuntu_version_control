@@ -6,9 +6,11 @@
 <artifacts dir> holds the run's artifacts, one directory each (actions/download-artifact without a name):
 update-path-results-<n> (one whole update path each), repro-emqx-password-log and candidates. Writes aggregate.json
 and aggregate.md to --out, appends the table to --step-summary, prints it. Exit 0 when at least --min-samples (5)
-samples passed every check and, over every sample and the reproduction job: no install.sh of step 3 stopped without
-a message, the bridge's MAC address never changed in step 3 and was fixed afterwards, no bad login was accepted, no
-password was found in a journal or container log, and every start gate opened without an error.
+samples passed every check, the reproduction job's results are there and passed (its positive control included: the
+password count of the samples counted the control broker's leak above 0), and, over every sample and the
+reproduction job: no install.sh of step 3 stopped without a message, the bridge's MAC address never changed in step 3
+and was fixed afterwards, no bad login was accepted, no password was found in a journal or container log, and every
+start gate opened without an error. A missing reproduction artifact fails the run.
 """
 import argparse
 import glob
@@ -107,12 +109,16 @@ def repro_row(path):
     summary = load(os.path.join(path, 'summary.json'), {}) or {}
     gate = load(os.path.join(path, 'emqx-gate-repro.json'))
     pw = load(os.path.join(path, 'emqx-pw-repro.json'))
+    control = load(os.path.join(path, 'emqx-pw-control.json'))
     bad = load(os.path.join(path, 'emqx-badlogins-repro.json'))
     gaps = load(os.path.join(path, 'emqx-gaps-repro.json'), {}) or {}
     return {'checks_passed': summary.get('checks_passed'), 'checks_failed': summary.get('checks_failed'),
             'passed': bool(summary) and summary.get('checks_failed') == 0 and summary.get('checks_total', 0) > 0,
             'failed': [f['phase'] + ': ' + f['name'] for f in summary.get('failed', [])][:8],
             'gate': gate, 'passwords_found': pw_total(pw), 'pw_report_present': pw is not None,
+            # positive control: the same count over the control broker's restarts (937ab4b1 logs the password)
+            'pw_control_found': None if control is None else control.get('found'),
+            'pw_control_ok': None if control is None else bool(control.get('ok')),
             'bad_logins': None if bad is None else {'attempts': bad.get('attempts'), 'accepted': bad.get('accepted'),
                                                     'refused': bad.get('refused')},
             'restarts': gaps.get('restarts', []), 'facts': summary.get('facts', {})}
@@ -159,13 +165,18 @@ def build(root, min_samples):
         (((repro or {}).get('bad_logins') or {}).get('accepted') or 0),
         'bad_login_attempts': sum((s['bad_logins'] or {}).get('attempts') or 0 for s in samples) +
         (((repro or {}).get('bad_logins') or {}).get('attempts') or 0),
+        'repro_present': repro is not None,
         'repro_passed': None if repro is None else repro['passed'],
+        'repro_pw_control_found': None if repro is None else repro['pw_control_found'],
     }
+    # The reproduction job is part of the acceptance: missing results (None) fail like a failed job, and its
+    # positive control must have counted the control broker's leak (else a count of 0 in the samples proves nothing).
     ok = (totals['samples_passed'] >= min_samples and totals['silent_stops'] == 0 and totals['bridge_not_kept'] == 0
           and totals['not_pinned_after'] == 0 and totals['gate_errors'] == 0 and totals['gate_not_ok'] == 0
           and totals['passwords_found'] == 0 and totals['password_reports_missing'] == 0
           and totals['bad_logins_accepted'] == 0 and totals['bad_login_attempts'] > 0
-          and totals['hooks_not_ok'] == 0 and totals['repro_passed'] is not False)
+          and totals['hooks_not_ok'] == 0 and totals['repro_passed'] is True
+          and (totals['repro_pw_control_found'] or 0) > 0 and bool((repro or {}).get('pw_control_ok')))
     return {'ok': ok, 'min_samples': min_samples, 'totals': totals, 'samples': samples, 'repro': repro,
             'candidates': candidates}
 
@@ -210,9 +221,12 @@ def markdown(data):
         if s['failed']:
             lines.append(f'- sample {s["sample"]} failed: ' + '; '.join(s['failed']))
     r = data.get('repro')
+    if not r:
+        lines += ['', 'Reproduction job: **no results** (artifact repro-emqx-password-log missing): the run fails.']
     if r:
-        lines += ['', f'Reproduction job: {r["checks_passed"]} passed, {r["checks_failed"]} failed; passwords found '
-                  f'after the candidate upgrade {fmt(r["passwords_found"])}; bad logins accepted '
+        lines += ['', f'Reproduction job: {r["checks_passed"]} passed, {r["checks_failed"]} failed; positive control: '
+                  f'the password count over the control broker\'s restarts {fmt(r["pw_control_found"])} (must be above '
+                  f'0); passwords found after the candidate upgrade {fmt(r["passwords_found"])}; bad logins accepted '
                   f'{fmt((r["bad_logins"] or {}).get("accepted"))} of {fmt((r["bad_logins"] or {}).get("attempts"))}; '
                   f'gate {fmt((r["gate"] or {}).get("opened"))} opens of {fmt((r["gate"] or {}).get("gate_starts"))} '
                   f'starts, errors {fmt((r["gate"] or {}).get("errors"))}.', '',

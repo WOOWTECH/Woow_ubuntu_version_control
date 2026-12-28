@@ -63,11 +63,14 @@ NC_BEFORE=19a76095e00f80167453856295c0b26b4f38beae
 NC_AFTER=284266aa33c1e56ba569f82ee1e0e83afcee1c22
 # The package candidates: EMQX = the commit of Woow_podman_emqx refs/pull/24/merge (main + the start gate of the MQTT
 # listeners, PR #24), Nextcloud = the commit of Woow_podman_nextcloud refs/pull/17/merge (maint/image-v1 + the wait
-# after restarts and the bridge MAC pin, PR #17). The workflow passes CANDIDATE_<APP>_SHA, _TREE and _PARENTS from
-# its job 'candidates'; a run by hand resolves them once per job (candidates_load).
+# after restarts and the bridge MAC pin, PR #17). Once a pull request is merged its merge ref is gone and the
+# candidate is the base branch head (candidates.py; EMQX PR #24 was merged on 2026-12-28: EMQX = main). The workflow
+# passes CANDIDATE_<APP>_SHA, _TREE, _PARENTS and _REF from its job 'candidates'; a run by hand resolves them once
+# per job (candidates_load).
 EMQX_PR=24
 NC_PR=17
 EMQX_CAND='' EMQX_CAND_TREE='' EMQX_CAND_PARENTS='' NC_CAND='' NC_CAND_TREE='' NC_CAND_PARENTS=''
+EMQX_CAND_REF="refs/pull/$EMQX_PR/merge" NC_CAND_REF="refs/pull/$NC_PR/merge"
 EMQX_REPO=https://github.com/WOOWTECH/Woow_podman_emqx.git
 NC_REPO=https://github.com/WOOWTECH/Woow_podman_nextcloud.git
 COCKPIT_REPO=https://github.com/WOOWTECH/Woow_cockpit.git
@@ -96,14 +99,18 @@ data[key] = value
 json.dump(data, open(path, 'w'), indent=1, sort_keys=True)
 PY
 }
-mask() { python3 "$HERE/scrub.py" mask --secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/nc-ci-user-password" \
-  --secret-file "$PRIV/cockpit-login-password"; }
+# The job's generated values that are not podman secrets (scrub.py adds every podman secret value of this user by
+# itself): masked in the job log (mask) and replaced by *** in the results before upload (final). A file that does
+# not exist yet is skipped. mqtt-wrong-password is the bad-login probe's wrong password: EMQX 5.8.9 logs the
+# password of a failed login while it stops, so it can reach the collected journal like the real one.
+SECRET_FILE_ARGS=(--secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/mqtt-wrong-password"
+  --secret-file "$PRIV/nc-ci-user-password" --secret-file "$PRIV/cockpit-login-password")
+mask() { python3 "$HERE/scrub.py" mask "${SECRET_FILE_ARGS[@]}"; }
 # Every line scrub.py mask prints must be an ::add-mask:: command: a multi-line value printed as one command would
 # register only its first line and show the next ones in the log. The commands go to awk here (not to the log);
 # only counts are printed.
 mask_lines_only() {
-  python3 "$HERE/scrub.py" mask --secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/nc-ci-user-password" \
-    --secret-file "$PRIV/cockpit-login-password" 2>/dev/null |
+  python3 "$HERE/scrub.py" mask "${SECRET_FILE_ARGS[@]}" 2>/dev/null |
     awk '!/^::add-mask::/ { other++ } END { printf "%d line(s), %d of them not an ::add-mask:: command\n", NR, other + 0; exit (other > 0) ? 1 : 0 }'
 }
 sha_of_commit_file() { git -C "$1" show "$2:$3" | sha256sum | cut -d' ' -f1; } # <checkout> <commit> <path>
@@ -389,12 +396,14 @@ candidates_load() { # sets EMQX_CAND*, NC_CAND* from the job's environment, else
   if [[ -n ${CANDIDATE_EMQX_SHA:-} && -n ${CANDIDATE_NC_SHA:-} ]]; then
     EMQX_CAND=$CANDIDATE_EMQX_SHA EMQX_CAND_TREE=${CANDIDATE_EMQX_TREE:?} EMQX_CAND_PARENTS=${CANDIDATE_EMQX_PARENTS:?}
     NC_CAND=$CANDIDATE_NC_SHA NC_CAND_TREE=${CANDIDATE_NC_TREE:?} NC_CAND_PARENTS=${CANDIDATE_NC_PARENTS:?}
+    EMQX_CAND_REF=${CANDIDATE_EMQX_REF:-$EMQX_CAND_REF} NC_CAND_REF=${CANDIDATE_NC_REF:-$NC_CAND_REF}
   else
     [[ -s $f ]] || python3 "$HERE/candidates.py" resolve --out "$f" >/dev/null
-    read -r EMQX_CAND EMQX_CAND_TREE EMQX_CAND_PARENTS NC_CAND NC_CAND_TREE NC_CAND_PARENTS < <(python3 -I -c '
+    read -r EMQX_CAND EMQX_CAND_TREE EMQX_CAND_PARENTS EMQX_CAND_REF NC_CAND NC_CAND_TREE NC_CAND_PARENTS NC_CAND_REF \
+      < <(python3 -I -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
-print(" ".join(d[n]["sha"] + " " + d[n]["tree"] + " " + ",".join(d[n]["parents"]) for n in ("emqx", "nextcloud")))' "$f")
+print(" ".join(" ".join((d[n]["sha"], d[n]["tree"], ",".join(d[n]["parents"]), d[n]["ref"])) for n in ("emqx", "nextcloud")))' "$f")
     EMQX_CAND_PARENTS=${EMQX_CAND_PARENTS//,/ } NC_CAND_PARENTS=${NC_CAND_PARENTS//,/ }
   fi
   [[ $EMQX_CAND =~ ^[0-9a-f]{40}$ && $NC_CAND =~ ^[0-9a-f]{40}$ ]] || { echo 'candidates: no commit resolved' >&2; return 1; }
@@ -1004,6 +1013,14 @@ os.close(fd)
 PY
 }
 
+write_wrong_password() { # the bad-login probe's wrong password: generated once per job (0600), masked at once
+  [[ -s $PRIV/mqtt-wrong-password ]] || (umask 077 && newtoken >"$PRIV/mqtt-wrong-password")
+  if cmp -s "$PRIV/mqtt-wrong-password" "$PRIV/mqtt-password"; then # never the real one (the probe refuses it too)
+    (umask 077 && newtoken >"$PRIV/mqtt-wrong-password")
+  fi
+  mask
+}
+
 phase_testdata() {
   local payload sha
   say 'test data: MQTT retained message and persistent session, Nextcloud user with a file'
@@ -1049,9 +1066,12 @@ phase_probes_start() {
   setsid nohup python3 "$HERE/httpprobe.py" --url https://127.0.0.1:9090/ --insecure --expect-substring '<html' \
     --out "$RES/probe-cockpit-main.jsonl" --stop-file "$stop" --interval 0.5 >"$WORK/probe-cockpit.log" 2>&1 &
   # Logins the broker must refuse (the right user with a wrong password, no credentials, an unknown user), all the
-  # time: an accepted one, for example while the broker starts, is a failure of the EMQX checks.
+  # time: an accepted one, for example while the broker starts, is a failure of the EMQX checks. The wrong password
+  # is generated once and masked before the probe starts (a stopping 5.8.9 broker logs it).
+  write_wrong_password
   setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
-    --timeout 2 badprobe --out "$RES/probe-mqtt-badlogin.jsonl" --stop-file "$stop" --interval 0.25 >"$WORK/probe-bad.log" 2>&1 &
+    --timeout 2 badprobe --wrong-password-file "$PRIV/mqtt-wrong-password" --out "$RES/probe-mqtt-badlogin.jsonl" \
+    --stop-file "$stop" --interval 0.25 >"$WORK/probe-bad.log" 2>&1 &
   sleep 15
   check probes 'MQTT connect probe succeeds before the steps' probe_baseline_ok "$RES/probe-mqtt-connect.jsonl"
   check probes 'EMQX dashboard probe succeeds before the steps' probe_baseline_ok "$RES/probe-emqx-dashboard.jsonl"
@@ -1239,13 +1259,13 @@ phase_step2() {
   date +%s.%6N >"$WORK/step2.t0"
   rec marker --step step2 --event start
   python3 "$HERE/snapshot.py" take "$WORK/snap-step2-before.json"
-  fact emqx_candidate "refs/pull/$EMQX_PR/merge $EMQX_CAND tree $EMQX_CAND_TREE parents $EMQX_CAND_PARENTS"
+  fact emqx_candidate "$EMQX_CAND_REF $EMQX_CAND tree $EMQX_CAND_TREE parents $EMQX_CAND_PARENTS"
   fact emqx_main_sha "$(git ls-remote "$EMQX_REPO" refs/heads/main | cut -f1)"
   dir=$HOME/woow-emqx-${EMQX_CAND:0:12}
-  say "step 2: the EMQX candidate = refs/pull/$EMQX_PR/merge $EMQX_CAND (tree $EMQX_CAND_TREE)"
+  say "step 2: the EMQX candidate = $EMQX_CAND_REF $EMQX_CAND (tree $EMQX_CAND_TREE)"
   candidate_checkout emqx "$EMQX_REPO" "$EMQX_PR" "$EMQX_CAND" "$EMQX_CAND_TREE" "$EMQX_CAND_PARENTS" "$dir"
   git -C "$dir" log --oneline -4 | tee "$RES/emqx-candidate-log.txt"
-  check step2 "the checkout is the EMQX candidate (refs/pull/$EMQX_PR/merge ${EMQX_CAND:0:12}, tree ${EMQX_CAND_TREE:0:12})" \
+  check step2 "the checkout is the EMQX candidate ($EMQX_CAND_REF ${EMQX_CAND:0:12}, tree ${EMQX_CAND_TREE:0:12})" \
     candidate_is emqx "$dir" "$EMQX_CAND" "$EMQX_CAND_TREE"
   check step2 'git status --porcelain is empty' tree_clean "$dir"
   (cd "$dir" && scripts/install.sh --dry-run) >"$RES/emqx-dryrun-before.log" 2>&1 || true # judged by the gate
@@ -1387,17 +1407,18 @@ phase_step3() {
   rm -f "$WORK/bridgewatch.stop"
   if [[ -n $br && -n $ns ]]; then
     setsid nohup sudo nsenter -t "$ns" -n python3 -I "$HERE/bridgewatch.py" watch --dev "$br" \
-      --out "$RES/nc-bridge-step3.jsonl" --stop "$WORK/bridgewatch.stop" --interval 0.1 >"$WORK/bridgewatch.log" 2>&1 &
+      --out "$RES/nc-bridge-step3.jsonl" --stop "$WORK/bridgewatch.stop" --interval 0.1 --heartbeat 1 \
+      >"$WORK/bridgewatch.log" 2>&1 &
     sleep 1
   fi
   t0=$(date +%s.%N)
   printf '%s\n' "$t0" >"$WORK/step3.t0"
   rec marker --step step3 --event start
-  say "step 3: the Nextcloud candidate = refs/pull/$NC_PR/merge $NC_CAND (tree $NC_CAND_TREE)"
-  fact nextcloud_candidate "refs/pull/$NC_PR/merge $NC_CAND tree $NC_CAND_TREE parents $NC_CAND_PARENTS"
+  say "step 3: the Nextcloud candidate = $NC_CAND_REF $NC_CAND (tree $NC_CAND_TREE)"
+  fact nextcloud_candidate "$NC_CAND_REF $NC_CAND tree $NC_CAND_TREE parents $NC_CAND_PARENTS"
   candidate_checkout nextcloud "$NC_REPO" "$NC_PR" "$NC_CAND" "$NC_CAND_TREE" "$NC_CAND_PARENTS" "$dir"
   git -C "$dir" log --oneline -4 | tee "$RES/nextcloud-candidate-log.txt"
-  check step3 "the checkout is the Nextcloud candidate (refs/pull/$NC_PR/merge ${NC_CAND:0:12}, tree ${NC_CAND_TREE:0:12})" \
+  check step3 "the checkout is the Nextcloud candidate ($NC_CAND_REF ${NC_CAND:0:12}, tree ${NC_CAND_TREE:0:12})" \
     candidate_is nextcloud "$dir" "$NC_CAND" "$NC_CAND_TREE"
   check step3 'git status --porcelain is empty' tree_clean "$dir"
   (cd "$dir" && scripts/install.sh --dry-run) >"$RES/nextcloud-dryrun-before.log" 2>&1 || true # judged by the gate
@@ -1450,15 +1471,17 @@ s = [r["t"] for r in rows if r.get("step") == "step3" and r["event"] == "start"]
 e = [r["t"] for r in rows if r.get("step") == "step3" and r["event"] == "end"]
 print(s[0] if s else 0, (e[-1] if e else 0) + float(sys.argv[2]))' "$RES/markers.jsonl" "$SETTLE")
   read -r br ns <"$WORK/step3.bridge"
-  # The bridge MAC address (the package fix: install.sh fixes it before it restarts anything, the gateway at its start)
-  check check3 'the bridge of nextcloud-network kept its MAC address through step 3 (polled every 0.1 s inside the rootless network namespace)' \
+  # The bridge MAC address (the package fix: install.sh fixes it before it restarts anything, the gateway at its start).
+  # The watcher writes a heartbeat line every second and a last line when it sees the stop file: a watcher that
+  # stopped before the end of the window (step 3 + the settle time) or left a gap above 5 s fails this check.
+  check check3 'the bridge of nextcloud-network kept its MAC address through step 3 (polled every 0.1 s inside the rootless network namespace; the watcher watched the whole window)' \
     python3 "$HERE/bridgewatch.py" analyze --file "$RES/nc-bridge-step3.jsonl" --start "$start" --end "$end" \
     --json "$RES/nc-bridge-step3.json"
   info check3 'bridge address before step 3 (addr_assign_type: 1 = left to the kernel, 3 = fixed)' \
     "bridge ${br:-none}: addr_assign_type $(cat "$WORK/step3.assign-before")"
   check check3 'the bridge address is fixed after step 3 (addr_assign_type 3)' same_value 3 "$(cat "$WORK/step3.assign-after")"
-  check check3 'install.sh fixed the bridge address before it restarted anything' \
-    log_has "$RES/nextcloud-install.log" 'keeps the MAC address'
+  check check3 "install.sh fixed the bridge address before it restarted anything (its 'keeps the MAC address' line comes before its first restart line)" \
+    python3 "$HERE/bridgewatch.py" pin-order --log "$RES/nextcloud-install.log"
   mac=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("mac_at_start") or "none")' "$RES/nc-bridge-step3.json" 2>/dev/null || echo none)
   check check3 "the gateway's start (ExecStartPre=) fixed the same address ($mac)" bash -c \
     "sudo journalctl --no-pager -o cat --since '@$(cut -c1-17 "$WORK/step3.t0")' SYSLOG_IDENTIFIER=nextcloud-gateway | grep -F 'keeps the MAC address $mac'"
@@ -1600,22 +1623,24 @@ repro_clients_start() { # 8 clients that connect as fast as they can (the first 
   setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
     --timeout 2 steady --out "$RES/probe-mqtt-steady.jsonl" --stop-file "$WORK/repro.stop" --interval 0.25 >/dev/null 2>&1 &
   setsid nohup python3 "$HERE/mqttlite.py" --host "$LAN_IP" --user "$(mqtt_user)" --password-file "$PRIV/mqtt-password" \
-    --timeout 2 badprobe --out "$RES/probe-mqtt-badlogin.jsonl" --stop-file "$WORK/repro.stop" --interval 0.1 >/dev/null 2>&1 &
+    --timeout 2 badprobe --wrong-password-file "$PRIV/mqtt-wrong-password" --out "$RES/probe-mqtt-badlogin.jsonl" \
+    --stop-file "$WORK/repro.stop" --interval 0.1 >/dev/null 2>&1 &
   sleep 3
 }
 repro_clients_stop() { touch "$WORK/repro.stop"; sleep 3; }
 
 phase_repro_emqx() {
-  local old=$HOME/woow-emqx-${EMQX_BEFORE:0:12} new n=0 found=0 i rc t0 steps='repro-upgrade'
+  local old=$HOME/woow-emqx-${EMQX_BEFORE:0:12} new n=0 found=0 i rc t0 tc0 tc1 steps='repro-upgrade'
   candidates_load
   say 'reproduction: MQTT clients keep connecting (as real devices do) while emqx.service restarts'
   write_mqtt_password
   write_emqx_dashboard_password
-  mask
+  write_wrong_password # masks every generated value, the bad-login probe's wrong password included
   check repro 'before: the MQTT password is neither in the emqx.service journal nor in the container log' mqtt_pw_absent
   # 1. The finding, as a positive control: the installed 937ab4b1 (EMQX 5.8.9 without the listener stop) logs a
   # connecting client's password when it stops.
   repro_clients_start control
+  tc0=$(date +%s.%6N)
   rec marker --step repro-control --event start
   while ((n < 5)); do
     n=$((n + 1))
@@ -1625,9 +1650,15 @@ phase_repro_emqx() {
     if mqtt_pw_present >/dev/null; then found=$n; break; fi
   done
   rec marker --step repro-control --event end
+  tc1=$(date +%s.%6N)
   repro_clients_stop
   fact repro_restarts_until_leak "$found"
   check repro "control: EMQX 937ab4b1 wrote a connecting client's password to its log during a restart (restart $n of at most 5)" mqtt_pw_present
+  # The count every sample relies on (emqxcheck.py pwcount: 0 means no password in any journal) must see this leak:
+  # run over the control's window only, it must count the MQTT password at least once.
+  check repro "control: emqxcheck.py pwcount over the control's restarts counts the MQTT password above 0 (positive control of the count the samples use)" \
+    python3 "$HERE/emqxcheck.py" pwcount --secret "mqtt=$PRIV/mqtt-password" --secret "dashboard=$EMQX_DASH_PW_FILE" \
+    --since "$tc0" --until "$tc1" --expect-found mqtt --json "$RES/emqx-pw-control.json"
   info repro 'control: the logged line, the password replaced by ***' "$(mqtt_pw_lines_masked)"
   (cd "$old" && tests/smoke.sh) >"$RES/repro-smoke-937ab4b.log" 2>&1 || true
   check repro "control: the installed package's own smoke test (937ab4b1) now fails on A8" \
@@ -1638,9 +1669,9 @@ phase_repro_emqx() {
   # upgrade.sh, then 5 restarts. Nothing may log a password, every start must open the listeners only through the
   # start gate, and no bad login may get in.
   new=$HOME/woow-emqx-${EMQX_CAND:0:12}
-  fact emqx_candidate "refs/pull/$EMQX_PR/merge $EMQX_CAND tree $EMQX_CAND_TREE parents $EMQX_CAND_PARENTS"
+  fact emqx_candidate "$EMQX_CAND_REF $EMQX_CAND tree $EMQX_CAND_TREE parents $EMQX_CAND_PARENTS"
   candidate_checkout emqx "$EMQX_REPO" "$EMQX_PR" "$EMQX_CAND" "$EMQX_CAND_TREE" "$EMQX_CAND_PARENTS" "$new"
-  check repro "the checkout is the EMQX candidate (refs/pull/$EMQX_PR/merge ${EMQX_CAND:0:12}, tree ${EMQX_CAND_TREE:0:12})" \
+  check repro "the checkout is the EMQX candidate ($EMQX_CAND_REF ${EMQX_CAND:0:12}, tree ${EMQX_CAND_TREE:0:12})" \
     candidate_is emqx "$new" "$EMQX_CAND" "$EMQX_CAND_TREE"
   repro_clients_start candidate
   t0=$(date +%s.%6N)
@@ -1851,8 +1882,7 @@ phase_final() {
     sudo journalctl --no-pager -o short-iso -t aardvark-dns -t netavark 2>&1
   } >"$RES/journal-netavark.log" || true
   cp "$WORK"/snap-*.json "$RES/" 2>/dev/null || true
-  python3 "$HERE/scrub.py" files "$RES" --secret-file "$PRIV/mqtt-password" --secret-file "$PRIV/nc-ci-user-password" \
-    --secret-file "$PRIV/cockpit-login-password"
+  python3 "$HERE/scrub.py" files "$RES" "${SECRET_FILE_ARGS[@]}"
   rec summary --run-url "${RUN_URL:-}" --step-summary "${GITHUB_STEP_SUMMARY:-}"
 }
 

@@ -5,7 +5,10 @@ CI only: it runs on a throwaway GitHub-hosted runner against the EMQX broker the
 
   probe           connect/CONNACK/disconnect in a loop, one JSON line per attempt (downtime measurement)
   badprobe        logins that must be refused, in a loop: the right user with a wrong password, no credentials at
-                  all, an unknown user; one JSON line per attempt (result accepted, refused or error)
+                  all, an unknown user; one JSON line per attempt (result accepted, refused or error). The wrong
+                  password is generated once by the job (--wrong-password-file, masked and scrubbed like the other
+                  generated values): a broker that logs a failed login's password (EMQX 5.8.9 while it stops)
+                  must not put a value into a public log that the job cannot mask
   steady          one long-lived connection with PINGREQ; JSON lines for connected/disconnected events
   retain-set      publish a retained QoS 1 message
   retain-get      subscribe with a new clean session and report the retained message
@@ -13,7 +16,7 @@ CI only: it runs on a throwaway GitHub-hosted runner against the EMQX broker the
   session-publish publish one QoS 1 message from another client
   session-check   reconnect with clean session off: session-present flag and the queued messages
 
-The password is read from a file (mode 0600, never printed). Results go to stdout as one JSON object (or to --out).
+The passwords are read from files (mode 0600, never printed). Results go to stdout as one JSON object (or to --out).
 """
 import argparse
 import hashlib
@@ -244,26 +247,36 @@ def cmd_probe(args):
 BAD_KINDS = ('wrong-password', 'anonymous', 'unknown-user')
 
 
-def bad_credentials(kind, user, real):
-    """(user, password) of one bad login: never the real password (a fresh random one is drawn until it differs)."""
+MIN_WRONG_LEN = 16  # the job's generated wrong password (24 characters); scrub.py masks values of 6 or more
+
+
+def check_wrong_password(wrong, real):
+    """The job's wrong password: long enough to be masked and scrubbed, and never the real one."""
+    if len(wrong) < MIN_WRONG_LEN:
+        raise ValueError(f'the wrong password must have at least {MIN_WRONG_LEN} characters')
+    if wrong == real:
+        raise ValueError('the wrong password is the real one')
+    return wrong
+
+
+def bad_credentials(kind, user, wrong):
+    """(user, password) of one bad login: the job's wrong password (masked and scrubbed), never a value made here."""
     if kind == 'anonymous':
         return None, None
-    password = secrets.token_urlsafe(18)
-    while password == real:
-        password = secrets.token_urlsafe(18)
     if kind == 'unknown-user':
-        return f'woow-ci-nobody-{secrets.token_hex(4)}', password
-    return user, password
+        return f'woow-ci-nobody-{secrets.token_hex(4)}', wrong
+    return user, wrong
 
 
 def cmd_badprobe(args):
     """Logins that the broker must refuse; an accepted one is recorded as such (and disconnected at once)."""
     real = read_secret(args.password_file)
+    wrong = check_wrong_password(read_secret(args.wrong_password_file), real)
     n = 0
     with open(args.out, 'a', encoding='utf-8', buffering=1) as out:
         while not stopped(args):
             kind = BAD_KINDS[n % len(BAD_KINDS)]
-            user, password = bad_credentials(kind, args.user, real)
+            user, password = bad_credentials(kind, args.user, wrong)
             started, result, code, err = time.time(), 'error', None, ''
             try:
                 conn = Conn(args.host, args.port, args.timeout)
@@ -409,6 +422,8 @@ def main(argv=None):
         p.add_argument('--interval', type=float, default=0.25)
         if name == 'steady':
             p.add_argument('--client-id', default='woow-ci-steady')
+        if name == 'badprobe':
+            p.add_argument('--wrong-password-file', required=True)
     p = sub.add_parser('retain-set')
     p.add_argument('--topic', required=True)
     p.add_argument('--payload', required=True)

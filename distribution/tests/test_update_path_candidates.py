@@ -155,6 +155,27 @@ class EmqxCheckTest(unittest.TestCase):
     def test_count_in_counts_lines(self):
         self.assertEqual(emqxcheck.count_in('a secretvalue b\nnone\nsecretvalue', 'secretvalue'), 2)
 
+    def test_pw_report_zero_counts_pass(self):
+        secrets = [('mqtt', 'mqttsecret-0123456789'), ('dashboard', 'dashsecret-0123456789')]
+        report = emqxcheck.pw_report(secrets, 2, {'journal': 'a\nb\n', 'container_log': 'c'})
+        self.assertTrue(report['ok'])
+        leak = emqxcheck.pw_report(secrets, 2, {'journal': 'x password => <<"mqttsecret-0123456789">>\nb'})
+        self.assertFalse(leak['ok'])
+        self.assertEqual(leak['counts']['journal']['mqtt'], 1)
+        self.assertFalse(emqxcheck.pw_report(secrets, 2, {'journal': ''})['ok'])  # nothing read: nothing measured
+        self.assertFalse(emqxcheck.pw_report(secrets[:1], 2, {'journal': 'a'})['ok'])  # a secret file was unusable
+
+    def test_pw_report_positive_control(self):
+        secrets = [('mqtt', 'mqttsecret-0123456789'), ('dashboard', 'dashsecret-0123456789')]
+        leak = {'journal': 'one\nx password => <<"mqttsecret-0123456789">>\ny mqttsecret-0123456789\n'}
+        report = emqxcheck.pw_report(secrets, 2, leak, expect_found='mqtt')
+        self.assertTrue(report['ok'])
+        self.assertEqual(report['found'], 2)
+        none = emqxcheck.pw_report(secrets, 2, {'journal': 'one\ntwo\n'}, expect_found='mqtt')
+        self.assertFalse(none['ok'])
+        self.assertEqual(none['found'], 0)
+        self.assertFalse(emqxcheck.pw_report(secrets, 2, leak, expect_found='other')['ok'])
+
     def test_gaps(self):
         row = {'step': 'step2', 'probes': {'mqtt-connect': {'measured': True, 'max_outage_s': 3.5},
                                            'emqx-dashboard': {'measured': True, 'max_outage_s': 4.0}},
@@ -166,29 +187,83 @@ class EmqxCheckTest(unittest.TestCase):
 
 class BridgeWatchTest(unittest.TestCase):
     PORTS = [[5, 'veth0', '7a:00:00:00:00:05'], [6, 'veth1', '0a:00:00:00:00:06']]
+    MAC = '3a:00:00:00:00:01'
+
+    def watched(self, until=10.0, mac=MAC, ports=None, stop=True, skip=()):
+        """The watcher's lines: one at 1.0, a heartbeat every second up to `until`, then its stop line."""
+        ports = self.PORTS if ports is None else ports
+        rows = [{'t': 1.0, 'mac': mac, 'ports': ports}]
+        rows += [{'t': float(t), 'mac': mac, 'ports': ports, 'hb': 1}
+                 for t in range(2, int(until) + 1) if t not in skip]
+        if stop:
+            rows.append({'t': until + 0.2, 'stopped': 'stop-file'})
+        return rows
 
     def test_kept(self):
-        rows = [{'t': 1.0, 'mac': '3a:00:00:00:00:01', 'ports': self.PORTS},
-                {'t': 5.0, 'mac': '3a:00:00:00:00:01', 'ports': self.PORTS[:1]}]
+        rows = self.watched()
+        for row in rows:  # a port left at 5.0 (a change line), the heartbeats after it show the one port left
+            if row['t'] >= 5.0 and 'mac' in row:
+                row['ports'] = self.PORTS[:1]
+        del rows[4]['hb']  # the line at 5.0 is the change line
         report = bridgewatch.analyze(rows, 2.0, 9.0)
-        self.assertTrue(report['ok'])
-        self.assertEqual(report['mac_at_end'], '3a:00:00:00:00:01')
+        self.assertTrue(report['ok'], report['why'])
+        self.assertEqual(report['mac_at_end'], self.MAC)
         self.assertEqual(report['lowest_port_at_end'], '7a:00:00:00:00:05')
         self.assertTrue(report['unpinned_would_have_moved'])
+        self.assertTrue(report['stopped_by_stop_file'])
+        self.assertLessEqual(report['max_gap_s'], 1.0)
 
     def test_moved(self):
-        rows = [{'t': 1.0, 'mac': '3a:00:00:00:00:01', 'ports': self.PORTS},
-                {'t': 5.0, 'mac': '0a:00:00:00:00:06', 'ports': self.PORTS}]
+        rows = self.watched()
+        for row in rows:  # the address moved to the lower port's at 5.0 (a change line), and stayed there
+            if row['t'] >= 5.0 and 'mac' in row:
+                row['mac'] = '0a:00:00:00:00:06'
+        del rows[4]['hb']
         report = bridgewatch.analyze(rows, 2.0, 9.0)
         self.assertFalse(report['ok'])
         self.assertEqual(len(report['changes']), 1)
         self.assertFalse(report['unpinned_would_have_moved'])
 
     def test_change_after_the_window_does_not_count_and_no_data_fails(self):
-        rows = [{'t': 1.0, 'mac': '3a:00:00:00:00:01', 'ports': []},
-                {'t': 20.0, 'mac': '0a:00:00:00:00:06', 'ports': []}]
+        rows = self.watched(until=20.0)
+        for row in rows:
+            if row['t'] > 12.0 and 'mac' in row:
+                row['mac'] = '0a:00:00:00:00:06'
         self.assertTrue(bridgewatch.analyze(rows, 2.0, 9.0)['ok'])
         self.assertFalse(bridgewatch.analyze([], 2.0, 9.0)['ok'])
+
+    def test_a_watcher_that_died_after_its_first_line_fails(self):
+        # the gap the old file format could not show: one line, then nothing (rows only on change, no heartbeat)
+        report = bridgewatch.analyze([{'t': 1.0, 'mac': self.MAC, 'ports': self.PORTS}], 2.0, 9.0)
+        self.assertFalse(report['ok'])
+        self.assertFalse(report['watched_until_ok'])
+        self.assertIn('stopped before the window ended', report['why'])
+
+    def test_a_watcher_that_died_inside_the_window_fails(self):
+        report = bridgewatch.analyze(self.watched(until=6.0, stop=False), 2.0, 9.0)
+        self.assertFalse(report['ok'])
+        self.assertEqual(report['watcher_last_line_t'], 6.0)
+        self.assertFalse(report['stopped_by_stop_file'])
+
+    def test_a_long_gap_fails_and_the_stop_line_counts(self):
+        report = bridgewatch.analyze(self.watched(skip=range(3, 10)), 2.0, 9.0)  # nothing from 2.0 to 10.0
+        self.assertFalse(report['ok'])
+        self.assertGreater(report['max_gap_s'], bridgewatch.MAX_GAP)
+        exact = bridgewatch.analyze(self.watched(until=9.0), 2.0, 9.2)  # only the stop line reaches the window end
+        self.assertTrue(exact['ok'], exact['why'])
+
+    def test_pin_order(self):
+        pin = 'install.sh: nextcloud-network: bridge podman2 keeps the MAC address 1e:00:00:00:00:01 (netavark < 1.9)'
+        restart = 'install.sh: restarting (changed): nextcloud-office.service nextcloud-gateway.service'
+        head = ['install.sh: changed: nextcloud-gateway.container nextcloud-office.container']
+        good = bridgewatch.pin_order(head + [pin, restart, 'install.sh: status.php: version 35.0.1'])
+        self.assertTrue(good['ok'])
+        self.assertEqual((good['pin_line_no'], good['first_restart_line_no']), (2, 3))
+        self.assertFalse(bridgewatch.pin_order(head + [restart, pin])['ok'])  # the pin came after the restart
+        self.assertFalse(bridgewatch.pin_order(head + [restart])['ok'])
+        self.assertFalse(bridgewatch.pin_order(head + [pin])['ok'])  # no restart line: nothing shows the order
+        started = bridgewatch.pin_order([pin, 'install.sh: starting: nextcloud-gateway.service'])
+        self.assertTrue(started['ok'])
 
     def test_lowest_is_by_bytes(self):
         self.assertLess(bridgewatch.mac_key('0a:ff:00:00:00:00'), bridgewatch.mac_key('7a:00:00:00:00:00'))
@@ -313,13 +388,29 @@ def make_sample(root, n, silent=False, failed=0, mac_ok=True):
     write(os.path.join(d, 'emqx-badlogins-all.json'), {'attempts': 4000, 'accepted': 0, 'refused': 3900})
 
 
+def make_repro(root, failed=0, control_found=149):
+    d = os.path.join(root, 'repro-emqx-password-log')
+    write(os.path.join(d, 'summary.json'), {'checks_total': 30, 'checks_passed': 30 - failed, 'checks_failed': failed,
+                                            'failed': [{'phase': 'repro', 'name': 'x', 'detail': ''}] * failed})
+    write(os.path.join(d, 'emqx-gate-repro.json'), {'ok': True, 'opened': 6, 'gate_starts': 6, 'errors': 0})
+    write(os.path.join(d, 'emqx-pw-repro.json'), {'counts': {'journal': {'mqtt': 0, 'dashboard': 0}}})
+    write(os.path.join(d, 'emqx-pw-control.json'), {'ok': control_found > 0, 'found': control_found,
+                                                     'counts': {'journal': {'mqtt': control_found, 'dashboard': 0}}})
+    write(os.path.join(d, 'emqx-badlogins-repro.json'), {'attempts': 1000, 'accepted': 0, 'refused': 800})
+    gap = {'step': 'repro-r1', 'connect_outage_s': 7.0, 'steady_disconnected_s': 7.1, 'steady_reconnects': 1}
+    write(os.path.join(d, 'emqx-gaps-repro.json'), {'restarts': [gap]})
+
+
 class AggregateTest(unittest.TestCase):
-    def build(self, silent_sample=None, failed_samples=(), mac_ok=True):
+    def build(self, silent_sample=None, failed_samples=(), mac_ok=True, repro=True, repro_failed=0, control_found=149,
+              samples=6, min_samples=5):
         with tempfile.TemporaryDirectory() as root:
-            for n in range(1, 7):
+            for n in range(1, samples + 1):
                 make_sample(root, n, silent=(n == silent_sample), failed=1 if n in failed_samples else 0, mac_ok=mac_ok)
+            if repro:
+                make_repro(root, failed=repro_failed, control_found=control_found)
             with contextlib.redirect_stdout(io.StringIO()):
-                data = aggregate.build(root, 5)
+                data = aggregate.build(root, min_samples)
                 text = aggregate.markdown(data)
         return data, text
 
@@ -344,17 +435,53 @@ class AggregateTest(unittest.TestCase):
         data, _ = self.build(mac_ok=False)
         self.assertFalse(data['ok'])
 
+    def test_a_missing_reproduction_artifact_fails(self):
+        data, text = self.build(repro=False)
+        self.assertFalse(data['ok'])
+        self.assertIsNone(data['totals']['repro_passed'])
+        self.assertFalse(data['totals']['repro_present'])
+        self.assertIn('no results', text)
+
+    def test_a_failed_reproduction_fails(self):
+        data, _ = self.build(repro_failed=1)
+        self.assertFalse(data['ok'])
+
+    def test_a_positive_control_that_counted_nothing_fails(self):
+        data, text = self.build(control_found=0)
+        self.assertFalse(data['ok'])
+        self.assertEqual(data['totals']['repro_pw_control_found'], 0)
+        self.assertIn('positive control', text)
+
+    def test_two_samples_with_min_two(self):
+        data, _ = self.build(samples=2, min_samples=2)
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['totals']['repro_pw_control_found'], 149)
+        data, _ = self.build(samples=2, min_samples=2, failed_samples=(2,))
+        self.assertFalse(data['ok'])
+
 
 class BadCredentialsTest(unittest.TestCase):
-    def test_never_the_real_password(self):
-        for _ in range(50):
-            user, password = mqttlite.bad_credentials('wrong-password', 'woow', 'real')
-            self.assertEqual(user, 'woow')
-            self.assertNotEqual(password, 'real')
-        self.assertEqual(mqttlite.bad_credentials('anonymous', 'woow', 'real'), (None, None))
-        user, password = mqttlite.bad_credentials('unknown-user', 'woow', 'real')
+    WRONG = 'generated-wrong-0123456789'
+
+    def test_only_the_jobs_wrong_password(self):
+        # the value the job generated and masked, never one made here (a 5.8.9 broker logs it while it stops)
+        for _ in range(5):
+            self.assertEqual(mqttlite.bad_credentials('wrong-password', 'woow', self.WRONG), ('woow', self.WRONG))
+        self.assertEqual(mqttlite.bad_credentials('anonymous', 'woow', self.WRONG), (None, None))
+        user, password = mqttlite.bad_credentials('unknown-user', 'woow', self.WRONG)
         self.assertTrue(user.startswith('woow-ci-nobody-'))
-        self.assertNotEqual(password, 'real')
+        self.assertEqual(password, self.WRONG)
+
+    def test_the_wrong_password_is_checked(self):
+        self.assertEqual(mqttlite.check_wrong_password(self.WRONG, 'real-password-0123456789'), self.WRONG)
+        with self.assertRaises(ValueError):
+            mqttlite.check_wrong_password(self.WRONG, self.WRONG)
+        with self.assertRaises(ValueError):
+            mqttlite.check_wrong_password('short', 'real-password-0123456789')
+
+    def test_badprobe_needs_the_wrong_password_file(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mqttlite.main(['--password-file', '/nonexistent', 'badprobe', '--out', '/nonexistent', '--stop-file', 'x'])
 
 
 if __name__ == '__main__':

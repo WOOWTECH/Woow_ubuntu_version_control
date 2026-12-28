@@ -4,8 +4,9 @@
   resolve [--out F] [--github-output F]
       git ls-remote + fetch of each candidate's refs/pull/<n>/merge: its commit, tree, parents (base, pull request
       head), the pull request head and the base branch head now, and the git object of every product path. Prints
-      the JSON (and writes it to --out); --github-output appends <name>_sha, <name>_tree and <name>_parents for the
-      jobs that test the candidates, so that every sample tests the same commits even when a merge ref moves on.
+      the JSON (and writes it to --out); --github-output appends <name>_sha, <name>_tree, <name>_parents and
+      <name>_ref for the jobs that test the candidates, so that every sample tests the same commits even when a merge
+      ref moves on.
       Once a pull request is merged, GitHub drops its merge ref: the candidate is then the base branch head, which
       holds the pull request head ("state": "merged"). A pull request without a merge ref that is not merged either
       (closed, or in conflict with its base) is an error.
@@ -130,7 +131,7 @@ def main(argv=None):
             with open(args.github_output, 'a', encoding='utf-8') as out:
                 for name, entry in data.items():
                     out.write(f'{name}_sha={entry["sha"]}\n{name}_tree={entry["tree"]}\n'
-                              f'{name}_parents={" ".join(entry["parents"])}\n')
+                              f'{name}_parents={" ".join(entry["parents"])}\n{name}_ref={entry["ref"]}\n')
         print(text)
         return 0
     with open(args.tested, encoding='utf-8') as handle:

@@ -6,13 +6,16 @@ name: Update path run (Cockpit, EMQX, Nextcloud)
 # sudo account (the Cockpit release it pins, the Apporo entrance installed again, the 9 package holds), EMQX, then
 # Nextcloud. EMQX and Nextcloud are the package candidates: the commits of two pull request merge refs (EMQX
 # refs/pull/24/merge: main + the start gate of the MQTT listeners; Nextcloud refs/pull/17/merge: maint/image-v1 + the
-# wait after restarts and the bridge MAC pin), resolved once by the job 'candidates' so that every job tests the same
-# commits. The whole path runs as 6 samples (at most 2 at a time); downtime probes, a bad-login probe and a bridge
-# watcher run the whole time. The reproduction job shows the EMQX password-in-log finding with the installed 937ab4b1
-# (control), then runs the EMQX candidate's upgrade and 5 restarts under the same client load. The last job puts
-# every sample into one table and checks that the merge refs' product paths are still the tested ones. Public sources
-# only (repos at pinned commits, images by digest, Node.js by checksum); generated throwaway credentials are masked;
-# artifacts hold logs and JSON results only. See distribution/ci/update-path/README.md.
+# wait after restarts and the bridge MAC pin), or the base branch head once a pull request is merged (EMQX PR #24 was
+# merged on 2026-12-28: EMQX = main), resolved once by the job 'candidates' so that every job tests the same commits.
+# The whole path runs as 2 samples here (a validation run of the harness fixes; run 52207324200 ran 6), at most 2 at a
+# time; downtime probes, a bad-login probe and a bridge watcher (with a heartbeat) run the whole time. The
+# reproduction job shows the EMQX password-in-log finding with the installed 937ab4b1 (control, also the positive
+# control of the password count), then runs the EMQX candidate's upgrade and 5 restarts under the same client load.
+# The last job puts every sample and the reproduction job into one table (both required) and checks that the
+# candidates' product paths are still the tested ones. Public sources only (repos at pinned commits, images by
+# digest, Node.js by checksum); generated throwaway credentials are masked; artifacts hold logs and JSON results only.
+# See distribution/ci/update-path/README.md.
 on:
   push:
     branches: [feat/update-path-e2e-20261227]
@@ -36,6 +39,8 @@ jobs:
       nextcloud_sha: ${{ steps.resolve.outputs.nextcloud_sha }}
       nextcloud_tree: ${{ steps.resolve.outputs.nextcloud_tree }}
       nextcloud_parents: ${{ steps.resolve.outputs.nextcloud_parents }}
+      emqx_ref: ${{ steps.resolve.outputs.emqx_ref }}
+      nextcloud_ref: ${{ steps.resolve.outputs.nextcloud_ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,7 +66,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        sample: [1, 2, 3, 4, 5, 6]
+        sample: [1, 2]
     env:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       CANDIDATE_EMQX_SHA: ${{ needs.candidates.outputs.emqx_sha }}
@@ -70,6 +75,8 @@ jobs:
       CANDIDATE_NC_SHA: ${{ needs.candidates.outputs.nextcloud_sha }}
       CANDIDATE_NC_TREE: ${{ needs.candidates.outputs.nextcloud_tree }}
       CANDIDATE_NC_PARENTS: ${{ needs.candidates.outputs.nextcloud_parents }}
+      CANDIDATE_EMQX_REF: ${{ needs.candidates.outputs.emqx_ref }}
+      CANDIDATE_NC_REF: ${{ needs.candidates.outputs.nextcloud_ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -144,6 +151,8 @@ jobs:
       CANDIDATE_NC_SHA: ${{ needs.candidates.outputs.nextcloud_sha }}
       CANDIDATE_NC_TREE: ${{ needs.candidates.outputs.nextcloud_tree }}
       CANDIDATE_NC_PARENTS: ${{ needs.candidates.outputs.nextcloud_parents }}
+      CANDIDATE_EMQX_REF: ${{ needs.candidates.outputs.emqx_ref }}
+      CANDIDATE_NC_REF: ${{ needs.candidates.outputs.nextcloud_ref }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -186,11 +195,11 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/all
-      - name: One table over every sample
+      - name: One table over every sample and the reproduction job (both samples must pass)
         run: |
           python3 distribution/ci/update-path/aggregate.py "$RUNNER_TEMP/all" --out "$RUNNER_TEMP/aggregate" \
-            --step-summary "$GITHUB_STEP_SUMMARY"
-      - name: The candidates' merge refs now - product paths still the tested ones?
+            --step-summary "$GITHUB_STEP_SUMMARY" --min-samples 2
+      - name: The candidates now - product paths still the tested ones?
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/aggregate"

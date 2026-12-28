@@ -14,10 +14,12 @@
       the answer of the broker to HOOKS_EVAL (run.sh): the authenticate hook of emqx_authn_chains and the authorize
       hook of emqx_authz are in place, their deny hooks are gone, an authenticator exists, the gate marked the
       listeners opened, boot_modules is back to EMQX's default, and tcp:default runs. Exit 1 otherwise.
-  pwcount --secret NAME=FILE... [--since EPOCH] [--container NAME] [--json OUT]
-      how often each secret value appears in the journal since EPOCH (every journal, read with sudo: CI only) and in
-      the container's log. Only counts are printed; the values never leave this process. Exit 1 when any count is
-      above 0.
+  pwcount --secret NAME=FILE... [--since EPOCH] [--until EPOCH] [--container NAME] [--expect-found NAME]
+          [--json OUT]
+      how often each secret value appears in the journal from --since to --until (every journal, read with sudo: CI
+      only) and in the container's log. Only counts are printed; the values never leave this process. Exit 1 when any
+      count is above 0. With --expect-found NAME (a positive control, e.g. the window in which the reproduction job's
+      control broker logs the password): exit 0 only when the count of NAME over all sources is above 0.
   gaps --res R --steps S1,S2 [--json OUT]
       the client gap of each step window (one broker restart each): the MQTT connect probe's longest outage and the
       steady client's longest disconnection, from downtime.jsonl (information only, exit 0).
@@ -168,17 +170,32 @@ def cmd_pwcount(args):
     journal_cmd = ['sudo', '-n', 'journalctl', '--no-pager', '-o', 'cat']
     if args.since:
         journal_cmd += ['--since', '@' + args.since]
+    if args.until:
+        journal_cmd += ['--until', '@' + args.until]
     sources = {'journal': subprocess.run(journal_cmd, capture_output=True, text=True, errors='replace').stdout}
     if args.container:
         proc = subprocess.run(['podman', 'logs', args.container], capture_output=True, text=True, errors='replace')
         sources['container_log'] = proc.stdout + proc.stderr
-    counts = {src: {name: count_in(text, value) for name, value in secrets} for src, text in sources.items()}
-    report = {'since': args.since or 'whole journal', 'container': args.container or None, 'secrets': len(secrets),
-              'journal_lines_read': len(sources['journal'].splitlines()), 'counts': counts}
-    report['ok'] = len(secrets) == len(args.secret) and report['journal_lines_read'] > 0 and \
-        all(n == 0 for per in counts.values() for n in per.values())
+    report = pw_report(secrets, len(args.secret), sources, args.expect_found or None)
+    report.update({'since': args.since or 'whole journal', 'until': args.until or None,
+                   'container': args.container or None})
     emit(report, args.json)
     return 0 if report['ok'] else 1
+
+
+def pw_report(secrets, wanted, sources, expect_found=None):
+    """Counts per source and secret (lines that hold the value). Without expect_found: ok when every count is 0;
+    with it: ok when that secret was found at least once (a positive control that the count can see a leak)."""
+    counts = {src: {name: count_in(text, value) for name, value in secrets} for src, text in sources.items()}
+    report = {'secrets': len(secrets), 'journal_lines_read': len(sources.get('journal', '').splitlines()),
+              'counts': counts, 'expect_found': expect_found}
+    usable = len(secrets) == wanted and report['journal_lines_read'] > 0
+    if expect_found:
+        report['found'] = sum(per.get(expect_found, 0) for per in counts.values())
+        report['ok'] = usable and expect_found in dict(secrets) and report['found'] > 0
+    else:
+        report['ok'] = usable and all(n == 0 for per in counts.values() for n in per.values())
+    return report
 
 
 # ---- client gap per restart --------------------------------------------------------------------------------------
@@ -226,7 +243,9 @@ def main(argv=None):
     p = sub.add_parser('pwcount')
     p.add_argument('--secret', action='append', required=True, help='NAME=FILE')
     p.add_argument('--since', default='')
+    p.add_argument('--until', default='')
     p.add_argument('--container', default='')
+    p.add_argument('--expect-found', default='', metavar='NAME')
     p.add_argument('--json')
     p = sub.add_parser('gaps')
     p.add_argument('--res', required=True)
