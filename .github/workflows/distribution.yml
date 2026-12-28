@@ -1,9 +1,9 @@
 name: Reproducible Ubuntu distribution
 on:
   push:
-    paths: ['README.md', 'distribution/**', '.github/workflows/distribution.yml']
+    paths: ['README.md', 'distribution/**', 'scripts/**', '.github/workflows/distribution.yml']
   pull_request:
-    paths: ['README.md', 'distribution/**', '.github/workflows/distribution.yml']
+    paths: ['README.md', 'distribution/**', 'scripts/**', '.github/workflows/distribution.yml']
 permissions:
   contents: read
 # One run per workflow and branch (or pull request): a newer push cancels the older run.
