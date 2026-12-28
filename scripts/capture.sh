@@ -26,11 +26,19 @@ repo_root="$(dirname "$here")"
 host="${1:?usage: capture.sh <host-folder-name>}"
 python3 "$lib/neutralize.py" --check-label "$host" || exit 2
 host_dir="$repo_root/$host"
-# Nothing raw reaches the working tree: steps 1-4 write to $out, a private staging copy that
-# moves into $host_dir only after the neutralize pass has succeeded (removed on every exit).
+# Nothing raw reaches the working tree: steps 1-4 write to $out, a private staging copy (mode 700)
+# that is copied into $host_dir only after the neutralize pass has succeeded, and is removed on every
+# exit. A failure in any step before that leaves the working tree as it was.
 stage=$(mktemp -d)
 work=""
 trap 'rm -rf "$stage"; if [ -n "$work" ]; then rm -rf "$work"; fi' EXIT
+stage_real=$(cd "$stage" && pwd -P)
+repo_real=$(cd "$repo_root" && pwd -P)
+case "$stage_real/" in
+  "$repo_real"/*)
+    echo "capture: the staging folder would be inside the repository; set TMPDIR to a folder outside it" >&2
+    exit 2 ;;
+esac
 out="$stage/$host"
 mkdir -p "$out/compose"
 if [ -d "$host_dir" ]; then
@@ -208,8 +216,8 @@ LST
   echo "  ↳ packing into $tar_path"
   tar --zstd -cf "$tar_path" \
     --files-from=<(grep -v '^$' "$work/files.list") \
-    -C "$work" pgdumps podman-volumes 2>/tmp/tar-warnings.$$ || {
-      echo "  ! tar warnings (see /tmp/tar-warnings.$$):"; head -20 /tmp/tar-warnings.$$ >&2
+    -C "$work" pgdumps podman-volumes 2>"$work/tar-warnings" || {
+      echo "  ! tar warnings:" >&2; head -20 "$work/tar-warnings" >&2
     }
 
   # 4f. Restart services if we stopped them

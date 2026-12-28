@@ -12,7 +12,8 @@ Masked by default:
   every domain name outside a short list of public vendor domains -> <domain> (CAPTURE_ALLOW_DOMAINS adds more)
   e-mail addresses -> <email>
 Everywhere:
-  values of keys named like PASSWORD, SECRET, TOKEN, *_KEY, AUTH, PAT -> <redacted>
+  values of keys named like PASSWORD, SECRET, TOKEN, *_KEY, AUTH, PAT -> <redacted>, dotted keys too
+    (spring.datasource.password, db.pw); a host name in the place of a key (auth.example.com:<address>) is not one
   Authorization/Bearer/Basic credentials, --token/--password/--api-key/--secret ... values, -u user:password
   URL passwords, query and fragment values and random-looking path segments
   JWTs, base64 JSON blobs, private key blocks, password hashes, known token formats (ghp_, github_pat_, sk- ...)
@@ -23,6 +24,14 @@ Read from this host at run time:
   this host's addresses (hostname -I) -> 192.0.2.10, ... and 2001:db8::10, ...;
   the domains of the hostnames in ~/.cloudflared/config.yml -> <domain>, whatever their TLD;
   CAPTURE_REDACT (space-separated literals) -> <redacted>
+  Names and literals shorter than 4 characters match whole words only; 1-character ones are not replaced
+  (a warning says so). Nothing is replaced inside a placeholder such as <machine-id>.
+Not caught (examples; this is why the diff needs a review):
+  passwords behind options whose names do not say so (redis-server --requirepass, redis-cli -a, mysql -p,
+  sshpass -p, docker login -p) or given as plain arguments (htpasswd -b <file> <user> <password>);
+  values under neutral keys outside environment blocks (Kubernetes-style name:/value: pairs);
+  public addresses outside environment values; names of people, companies and products;
+  files with a NUL byte, which are skipped as binary.
 """
 import ipaddress
 import os
@@ -70,10 +79,26 @@ def key_parts(key):
     return [p.lower() for p in parts if p]
 
 
-def secret_key(key):
-    if key.lower() in NOT_SECRET_KEYS or FQDN_KEY.fullmatch(key):
+def secret_label(label):
+    return bool(SECRET_WORDS.search(label)) or any(p in SECRET_PARTS for p in key_parts(label))
+
+
+def host_name_key(key):
+    """A host name in the place of a key (extra_hosts "auth.example.com:<address>", --add-host, a site and its
+    port), not a setting: two labels or more, a known top-level domain last and no secret word after the first
+    label. Dotted settings such as spring.datasource.password, db.pw or traefik...basicauth.users do not pass."""
+    if not FQDN_KEY.fullmatch(key):
         return False
-    return bool(SECRET_WORDS.search(key)) or any(p in SECRET_PARTS for p in key_parts(key))
+    labels = key.lower().split('.')
+    if labels[-1] not in GTLDS and (labels[-1] not in CCTLDS or labels[-1] in NOT_TLDS):
+        return False
+    return not any(secret_label(label) for label in labels[1:])
+
+
+def secret_key(key):
+    if key.lower() in NOT_SECRET_KEYS or host_name_key(key):
+        return False
+    return secret_label(key)
 
 
 def harmless_key(key):
@@ -359,19 +384,19 @@ def host_facts(environ=os.environ):
     for name in (socket.gethostname(), run('hostname'), run('hostname', '-f'),
                  run('hostnamectl', '--static')):
         hosts |= {name, name.split('.')[0]}
-    if any(len(n) == 1 for n in users | hosts):
-        print('neutralize: warning: a one-character user or host name is not replaced; check the folder by hand',
-              file=sys.stderr)
+    extra = environ.get('CAPTURE_REDACT', '').split()
+    if any(len(n) == 1 for n in users | hosts | set(extra)):
+        print('neutralize: warning: a one-character user name, host name or CAPTURE_REDACT value is not replaced;'
+              ' check the folder by hand', file=sys.stderr)
     machine_ids = set()
     for path in ('/etc/machine-id', '/var/lib/dbus/machine-id'):
         try:
             machine_ids.add(Path(path).read_text().strip())
         except OSError:
             pass
-    extra = environ.get('CAPTURE_REDACT', '').split()
     return {'homes': homes, 'users': {u for u in users if replaceable(u)},
             'hosts': {h for h in hosts if replaceable(h)}, 'machine_ids': {m for m in machine_ids if len(m) >= 16},
-            'addresses': run('hostname', '-I').split(), 'extra': {e for e in extra if len(e) >= 3},
+            'addresses': run('hostname', '-I').split(), 'extra': {e for e in extra if len(e) >= 2},
             'domains': cloudflared_domains(os.path.join(home, '.cloudflared', 'config.yml')) if home else set(),
             'allow_domains': set(environ.get('CAPTURE_ALLOW_DOMAINS', '').lower().split())}
 
@@ -380,10 +405,26 @@ def bounded(name):
     return re.compile(r'(?<![A-Za-z0-9])' + re.escape(name) + r'(?![A-Za-z0-9])', re.I)
 
 
+def literal_pattern(value):
+    """A CAPTURE_REDACT value of 4 characters or more matches anywhere (a domain inside a longer host name);
+    a shorter one only as a whole word, so that a short nickname does not cut through other words."""
+    return re.compile(re.escape(value), re.I) if len(value) >= 4 else bounded(value)
+
+
+OWN_PLACEHOLDER = re.compile('(' + PLACEHOLDERS.pattern + ')')
+
+
+def outside_placeholders(pattern, replacement, text):
+    """pattern.sub() that leaves the placeholders already written alone: a short name such as "id" must not
+    turn <machine-id> into <machine-<user>>."""
+    parts = OWN_PLACEHOLDER.split(text)
+    return ''.join(part if i % 2 else pattern.sub(replacement, part) for i, part in enumerate(parts))
+
+
 class Neutralizer:
     def __init__(self, facts):
         self.allow = ALLOWED_DOMAINS | set(facts.get('allow_domains', ()))
-        self.extra = [(re.compile(re.escape(e), re.I), R) for e in sorted(facts.get('extra', ()), key=len, reverse=True)]
+        self.extra = [(literal_pattern(e), R) for e in sorted(facts.get('extra', ()), key=len, reverse=True)]
         self.domains = [(re.compile(r'(?i)(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]+\.)*' + re.escape(d) +
                                     r'(?![A-Za-z0-9_-])'), '<domain>')
                         for d in sorted(facts.get('domains', ()), key=len, reverse=True)]
@@ -538,11 +579,11 @@ class Neutralizer:
         text = EMAIL.sub(self._email, text)
         text = TAILNET.sub('<tailnet-name>', text)  # before the names: tailnet names often hold them
         for pattern, placeholder in self.extra + self.domains:
-            text = pattern.sub(placeholder, text)
+            text = outside_placeholders(pattern, placeholder, text)
         text = FQDN.sub(self._fqdn, text)
         text = UUID.sub('<uuid>', text)
         for pattern, placeholder in self.literals:
-            text = pattern.sub(placeholder, text)
+            text = outside_placeholders(pattern, placeholder, text)
         for pattern, placeholder in self.v6:
             text = pattern.sub(placeholder, text)
         text = TAILNET_V6.sub(self._tailnet_v6, text)

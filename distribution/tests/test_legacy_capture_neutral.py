@@ -58,9 +58,9 @@ def url_token():
 
 CAPTURE_TOOLS = ('bash', 'python3', 'git', 'cat', 'cp', 'mkdir', 'mktemp', 'rm', 'ls', 'date', 'dirname',
                  'basename', 'head', 'tail', 'tr', 'wc', 'sort', 'sed', 'awk', 'grep', 'find', 'lscpu', 'nproc',
-                 'free', 'df', 'uname')
+                 'free', 'df', 'uname', 'sha256sum')
 RESTORE_TOOLS = ('dirname', 'basename', 'grep', 'sha256sum', 'awk', 'mktemp', 'rm', 'mkdir', 'cp', 'find',
-                 'chmod', 'tail', 'head', 'cat')
+                 'chmod', 'tail', 'head', 'cat', 'ls')
 CAPTURE_STUBS = {
     'hostname': f'case "$1" in -I) echo "{LAN_OWN} {VPN_OWN} {V6_OWN}" ;;'
                 ' -f) echo "$FAKE_HOST.lan" ;; *) echo "$FAKE_HOST" ;; esac',
@@ -70,6 +70,7 @@ CAPTURE_STUBS = {
     'dpkg-query': 'echo 1.0-1',
     'apt-cache': 'echo "  Candidate: 1.0-1"',
     'ss': '[ -n "$FAIL_SS" ] && exit 1; exit 0',
+    'tar': 'exit 2',  # the backup tar is never written, as on a full disk: step 4 then fails
     'systemctl': 'case "$2" in is-enabled) echo enabled ;; is-active) echo active ;; esac; exit 0',
     'podman': r'''case "$1 $2" in
   "images --format") printf 'docker.io/library/demo\tlatest\t1 MB\tsha256:%064d\n' 0 ;;
@@ -91,7 +92,10 @@ RESTORE_STUBS = {
     'curl': 'exit 0',
     'zstd': 'exit 0',
     'tar': 'while [ $# -gt 0 ]; do [ "$1" = -C ] && dir="$2"; shift; done; cp -a "$FAKE_TAR_TREE/." "$dir/"',
-    'git': 'echo "git $*" >> "$STUB_LOG"; [ "$1" = clone ] && mkdir -p "$3/.git"; exit 0',
+    # like git clone: a folder that already has files in it is refused
+    'git': 'echo "git $*" >> "$STUB_LOG"; [ "$1" = clone ] || exit 0\n'
+           'if [ -e "$3" ] && [ -n "$(ls -A "$3")" ]; then echo "fatal: $3 is not empty" >&2; exit 128; fi\n'
+           'mkdir -p "$3/.git"',
     'systemctl': 'echo "systemctl $*" >> "$STUB_LOG"; exit 0',
 }
 
@@ -126,12 +130,14 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
         cls.repo, cls.home, cls.tmpdir = root / 'repo', root / 'home' / USER, root / 'tmp'
+        cls.backups = root / 'backups'
         shutil.copytree(REPO / 'scripts', cls.repo / 'scripts')
         cls.tmpdir.mkdir()
         # stubs and tool links live under the fake home, so their paths in the output become ~ too
         stubs = cls.home / '.local/stub-bin'
         path = sandbox_path(stubs, cls.home / '.local/tool-bin', CAPTURE_STUBS, CAPTURE_TOOLS)
-        cls.unsafe = sandbox_problem(path, stubs, ('systemctl', 'podman', 'loginctl', 'hostname', 'hostnamectl'))
+        cls.unsafe = sandbox_problem(path, stubs, ('systemctl', 'podman', 'loginctl', 'hostname', 'hostnamectl',
+                                                   'tar'))
         cls.secret = {'token': secrets.token_hex(32), 'password': secrets.token_urlsafe(12),
                       'unit_password': secrets.token_urlsafe(12), 'url_password': secrets.token_hex(8),
                       'uuid': str(uuid.uuid4()), 'tunnel_uuid': str(uuid.uuid4()),
@@ -308,14 +314,53 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
         self.assertEqual({p.relative_to(self.out).as_posix(): p.read_text()
                           for p in sorted(self.out.rglob('*')) if p.is_file()}, before)
 
-    def test_a_failed_capture_leaves_nothing_raw_in_the_repository(self):
-        # step 2 fails after step 1 has copied the unit and compose files: they were in a staging folder only
-        failed = self.capture('1-N100-failed', dict(self.env, FAIL_SS='1'))
+    def tree(self):
+        """Every file of the test repository outside scripts/, with its bytes."""
+        return {p.relative_to(self.repo).as_posix(): p.read_bytes() for p in sorted(self.repo.rglob('*'))
+                if p.is_file() and p.relative_to(self.repo).parts[0] != 'scripts'}
+
+    def raw_hits(self):
+        raw = [USER, HOST, str(self.home), self.tmp.name, LAN_OWN, LAN_OTHER, TEN_OTHER, VPN_OWN, VPN_OTHER, V6_OWN,
+               V6_OTHER, DEPLOY, TUNNEL_DOMAIN, *self.secret.values()]
+        return [(name, value) for name, data in self.tree().items() for value in raw if value.encode() in data]
+
+    def assert_failed_without_a_trace(self, failed, step, before):
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertIn('[2/6]', failed.stdout)
+        self.assertIn(step, failed.stdout)
+        self.assertNotIn('[5/6]', failed.stdout)
+        self.assertEqual(self.tree(), before, 'the failed capture changed the working tree')
+        self.assertEqual(self.raw_hits(), [])
+        self.assertEqual(list(self.tmpdir.iterdir()), [], 'a staging or work folder was left')
+
+    def test_a_capture_that_fails_in_step_2_leaves_no_folder(self):
+        # step 2 fails after step 1 has copied the raw unit and written the raw inventory: both were staged only
+        before = self.tree()
+        failed = self.capture('1-N100-failed', dict(self.env, FAIL_SS='1'))
+        self.assert_failed_without_a_trace(failed, '[2/6]', before)
         self.assertFalse((self.repo / '1-N100-failed').exists())
-        self.assertEqual(sorted(p.name for p in self.repo.iterdir()), ['1-N100-demo', 'scripts'])
-        self.assertEqual(list(self.tmpdir.iterdir()), [], 'the staging folder was not removed')
+
+    def test_a_failed_recapture_leaves_the_existing_folder_as_it_was(self):
+        # step 2 fails with raw files staged; step 4 fails with every raw file staged, just before the pass
+        for step, env in (('[2/6]', dict(self.env, FAIL_SS='1')),
+                          ('[4/6]', dict(self.env, SKIP_TAR='0', BACKUP_DEST=str(self.backups)))):
+            with self.subTest(step=step):
+                before = self.tree()
+                self.assertIn('1-N100-demo/install-list.md', before)
+                failed = self.capture('1-N100-demo', env)
+                self.assert_failed_without_a_trace(failed, step, before)
+
+    def test_a_staging_folder_inside_the_repository_is_refused(self):
+        inside = self.repo / 'tmp-inside'
+        inside.mkdir()
+        try:
+            before = self.tree()
+            refused = self.capture('1-N100-staged', dict(self.env, TMPDIR=str(inside)))
+            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+            self.assertIn('staging folder would be inside the repository', refused.stderr)
+            self.assertEqual(list(inside.iterdir()), [])
+            self.assertEqual(self.tree(), before)
+        finally:
+            inside.rmdir()
 
     def test_folder_names_with_the_user_name_or_a_path_are_refused(self):
         for label in ('1-N100-' + USER.upper(), '1-N100-' + HOST, '1-N100-zqx-tunnel', '../escape', 'a/b'):
@@ -326,18 +371,75 @@ class LegacyCaptureWritesNeutralFiles(unittest.TestCase):
                 self.assertFalse((self.repo / label).exists())
         self.assertFalse((self.repo.parent / 'escape').exists())
 
-    def test_short_host_names_are_replaced_and_refused_in_labels(self):
+    def test_short_names_match_whole_words_only_and_are_refused_in_labels(self):
         self.assertTrue(neutralize.replaceable('k7q'))
         self.assertTrue(neutralize.replaceable('q7'))
         self.assertFalse(neutralize.replaceable('ubuntu'))
         n = neutralize.Neutralizer(dict(EMPTY, hosts={'k7q'}, users={'q7'}))
-        self.assertEqual(n.text('| hostname | k7q |\nk7q.lan q7 k7qx pi-q7'),
-                         '| hostname | <host> |\n<host>.lan <user> k7qx pi-<user>')
-        facts = dict(EMPTY, hosts={'k7q'})
-        self.assertTrue(neutralize.label_problem('1-N100-k7q', facts))
-        self.assertFalse(neutralize.label_problem('1-N100-k7qx', facts))  # short names match whole words only
-        refused = self.capture('1-N100-k7q', dict(self.env, FAKE_HOST='k7q'))
-        self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+        self.assertEqual(n.text('| hostname | k7q |\nk7q.lan q7 k7qx pi-q7 K7Q'),
+                         '| hostname | <host> |\n<host>.lan <user> k7qx pi-<user> <host>')
+        # short CAPTURE_REDACT values are whole words too, and nothing changes inside a placeholder
+        mid = '0123456789abcdef' * 2
+        n = neutralize.Neutralizer(dict(EMPTY, users={'id'}, extra={'pq1', 'zq'}, machine_ids={mid}))
+        line = 'machine ' + mid + ' id x-id ids pq1 api1 pq1x zq zqx <uuid> <tunnel-id>'
+        want = 'machine <machine-id> <user> x-<user> ids <redacted> api1 pq1x <redacted> zqx <uuid> <tunnel-id>'
+        self.assertEqual(n.text(line), want)
+        self.assertEqual(n.text(want), want)
+        for facts in (dict(EMPTY, hosts={'k7q'}), dict(EMPTY, users={'k7q'}), dict(EMPTY, extra={'k7q'})):
+            with self.subTest(facts=facts):
+                self.assertTrue(neutralize.label_problem('1-N100-k7q', facts))
+                self.assertTrue(neutralize.label_problem('1-N100-K7Q', facts))
+                self.assertTrue(neutralize.label_problem('k7q-N100', facts))
+                self.assertFalse(neutralize.label_problem('1-N100-k7qx', facts))
+        for env in (dict(self.env, FAKE_HOST='k7q'), dict(self.env, CAPTURE_REDACT='pq')):
+            label = '1-N100-' + ('k7q' if env['FAKE_HOST'] == 'k7q' else 'pq')
+            with self.subTest(label=label):
+                refused = self.capture(label, env)
+                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                self.assertFalse((self.repo / label).exists())
+
+    def test_short_names_of_this_host_are_read_and_replaced(self):
+        folder = Path(self.tmp.name) / 'short-names'
+        folder.mkdir()
+        (folder / 'notes.md').write_text('host k7q (k7q.lan) at k7q.local, user q7x, nick pq; words k7qa apq q7xy\n')
+        env = dict(self.env, FAKE_HOST='k7q', USER='q7x', LOGNAME='q7x', CAPTURE_REDACT='pq z')
+        done = subprocess.run(['python3', str(self.repo / 'scripts/lib/neutralize.py'), str(folder)], env=env,
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # the stub's hostname -f answers k7q.lan: a host name of its own, replaced whole
+        self.assertEqual((folder / 'notes.md').read_text(),
+                         'host <host> (<host>) at <host>.local, user <user>, nick <redacted>; words k7qa apq q7xy\n')
+        self.assertIn('one-character', done.stderr)  # "z" is too short to replace safely: it is reported
+
+
+# One repository unit per kind of placeholder the capture pass writes; restore.sh must install none of them.
+PLACEHOLDER_UNITS = {
+    'redacted': 'Environment=DEMO_TOKEN=<redacted>', 'user': 'Description=Demo of <user>',
+    'host': 'Environment=PEER=<host>.lan', 'machine-id': 'Environment=MID=<machine-id>',
+    'uuid': 'Environment=TUNNEL=<uuid>', 'tunnel-id': 'ExecStart=/usr/bin/cloudflared tunnel run <tunnel-id>',
+    'tailnet-name': 'Environment=PEER=<tailnet-name>', 'private-address': 'Environment=PEER=<private-address>',
+    'domain': 'Environment=ORIGIN=https://<domain>', 'email': 'Environment=ADMIN=<email>',
+    'home-path': 'ExecStart=~/bin/demo --serve', 'home-dir': 'WorkingDirectory=~',
+    'home-in-list': 'Environment=PATH=/usr/bin:~/.local/bin', 'doc-v4': 'Environment=PEER=192.0.2.10:80',
+    'doc-v4-b': 'Environment=PEER=198.51.100.10', 'doc-v4-c': 'Environment=PEER=203.0.113.10',
+    'doc-v6': 'Environment=PEER=[2001:db8::10]:80', 'example-domain': 'Environment=ORIGIN=https://app.example.com',
+}
+# Real units do not look like that: these are installed from the repository copy.
+PLAIN_UNITS = {
+    'zqx-plain.service': '[Service]\nExecStart=/usr/bin/sleep infinity\n',
+    'zqx-plain-home.service': ('[Unit]\nDescription=Backup~ rotation\n[Service]\nWorkingDirectory=%h\n'
+                               'Environment=PATH=%h/.local/bin:/usr/bin TZ=Asia/Taipei BIND=127.0.0.1:8080\n'
+                               'ExecStart=%h/.local/bin/demo --config %h/.config/demo.yml\n'),
+}
+
+
+def restore_folder(folder, rows, units):
+    (folder / 'systemd-units').mkdir(parents=True)
+    (folder / 'install-list.md').write_text(
+        '## User Repos Cloned\n\n| Path | Remote | Branch | Commit |\n|------|--------|--------|--------|\n'
+        + ''.join('| %s | %s | main | abc1234 |\n' % row for row in rows))
+    for name, text in units.items():
+        (folder / 'systemd-units' / name).write_text(text)
 
 
 class RestoreReadsTheNeutralFolderSafely(unittest.TestCase):
@@ -348,38 +450,54 @@ class RestoreReadsTheNeutralFolderSafely(unittest.TestCase):
         cls.repo, cls.home, cls.tmpdir = root / 'repo', root / 'home' / USER, root / 'tmp'
         shutil.copytree(REPO / 'scripts', cls.repo / 'scripts')
         cls.tmpdir.mkdir()
-        folder = cls.repo / '1-N100-restoredemo'
-        (folder / 'systemd-units').mkdir(parents=True)
-        (folder / 'install-list.md').write_text(
-            '## User Repos Cloned\n\n| Path | Remote | Branch | Commit |\n|------|--------|--------|--------|\n'
-            '| ~/Woow_demo | https://github.com/WOOWTECH/Woow_demo.git | main | abc1234 |\n'
-            '| ~/no-remote | - | main | abc1234 |\n')
-        (folder / 'systemd-units/zqx-backed.service').write_text(
-            '[Service]\nEnvironment=DEMO_TOKEN=<redacted>\nExecStart=~/bin/demo\n')
-        cls.plain_unit = '[Service]\nExecStart=/usr/bin/sleep infinity\n'
-        (folder / 'systemd-units/zqx-plain.service').write_text(cls.plain_unit)
-        (folder / 'systemd-units/zqx-placeholder.service').write_text(
-            '[Service]\nExecStart=~/bin/other --peer 192.0.2.10\n')
+        cls.units = cls.home / '.config/systemd/user'
+        cls.placeholder_units = {'zqx-ph-%s.service' % kind: '[Service]\n%s\n' % line
+                                 for kind, line in PLACEHOLDER_UNITS.items()}
+        restore_folder(cls.repo / '1-N100-restoredemo', [
+            ('~/Woow_demo', 'https://github.com/WOOWTECH/Woow_demo.git'), ('~/no-remote', '-'),
+            ('~/zqx-hand', 'https://github.com/WOOWTECH/zqx-hand.git')], {
+            'zqx-backed.service': '[Service]\nEnvironment=DEMO_TOKEN=<redacted>\nExecStart=~/bin/demo\n',
+            'zqx-present.service': '[Service]\nExecStart=/usr/bin/true\n',
+            'zqx-present-ph.service': '[Service]\nExecStart=~/bin/present --peer 192.0.2.10\n',
+            **PLAIN_UNITS, **cls.placeholder_units})
+        restore_folder(cls.repo / '1-N100-cleandemo', [], {'zqx-clean.service': PLAIN_UNITS['zqx-plain.service']})
+        # the private backup: a real unit and a real .env file inside a listed repository folder
         cls.real_unit = '[Service]\nEnvironment=DEMO_TOKEN=' + secrets.token_hex(8) + '\nExecStart=/opt/demo/bin/demo\n'
+        cls.real_env = 'DEMO_TOKEN=' + secrets.token_hex(8) + '\n'
         tar_tree = root / 'tar-tree'
-        backed = tar_tree / str(cls.home).lstrip('/') / '.config/systemd/user/zqx-backed.service'
-        backed.parent.mkdir(parents=True)
-        backed.write_text(cls.real_unit)
+        in_tar = tar_tree / str(cls.home).lstrip('/')
+        (in_tar / '.config/systemd/user').mkdir(parents=True)
+        (in_tar / '.config/systemd/user/zqx-backed.service').write_text(cls.real_unit)
+        (in_tar / 'Woow_demo').mkdir()
+        (in_tar / 'Woow_demo/.env').write_text(cls.real_env)
+        # already on this host before the restore: two units and a folder with files but no .git
+        cls.units.mkdir(parents=True)
+        cls.present = {'zqx-present.service': '[Service]\nExecStart=/opt/present/bin/a\n',
+                       'zqx-present-ph.service': '[Service]\nExecStart=/opt/present/bin/b\n'}
+        for name, text in cls.present.items():
+            (cls.units / name).write_text(text)
+        (cls.home / 'zqx-hand').mkdir()
+        (cls.home / 'zqx-hand/notes.txt').write_text('kept\n')
         backup = root / 'backup.tar.zst'
         backup.write_bytes(b'stub')
         stubs = cls.home / '.local/stub-bin'
         path = sandbox_path(stubs, cls.home / '.local/tool-bin', RESTORE_STUBS, RESTORE_TOOLS)
-        cls.log = root / 'stub.log'
+        cls.log, cls.clean_log = root / 'stub.log', root / 'clean.log'
         cls.env = {'PATH': path, 'HOME': str(cls.home), 'USER': USER, 'TAR': str(backup),
                    'FAKE_TAR_TREE': str(tar_tree), 'STUB_LOG': str(cls.log), 'TMPDIR': str(cls.tmpdir),
                    'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
         # restore.sh changes systemd and podman state: run it only when every such command is a stub
         cls.unsafe = sandbox_problem(path, stubs, ('systemctl', 'podman', 'podman-compose', 'git', 'tar', 'curl', 'zstd'))
-        cls.result = None
+        cls.result = cls.clean = None
         if not cls.unsafe:
-            cls.result = subprocess.run([shutil.which('bash'), 'scripts/restore.sh', '1-N100-restoredemo'],
-                                        cwd=cls.repo, env=cls.env, capture_output=True, text=True, timeout=120)
+            cls.result = cls.restore('1-N100-restoredemo', cls.env)
+            cls.clean = cls.restore('1-N100-cleandemo', dict(cls.env, STUB_LOG=str(cls.clean_log)))
         cls.calls = cls.log.read_text().splitlines() if cls.log.is_file() else []
+
+    @classmethod
+    def restore(cls, folder, env):
+        return subprocess.run([shutil.which('bash'), 'scripts/restore.sh', folder], cwd=cls.repo, env=env,
+                              capture_output=True, text=True, timeout=120)
 
     @classmethod
     def tearDownClass(cls):
@@ -389,25 +507,50 @@ class RestoreReadsTheNeutralFolderSafely(unittest.TestCase):
         if self.unsafe:
             self.fail('test sandbox not safe: ' + self.unsafe)
 
-    def test_restore_finishes_and_cleans_up(self):
-        self.assertEqual(self.result.returncode, 0, self.result.stdout[-2000:] + self.result.stderr[-2000:])
-        self.assertIn('restore done', self.result.stdout)
+    def test_a_restore_with_units_left_to_copy_by_hand_ends_with_status_4_and_lists_them(self):
+        self.assertEqual(self.result.returncode, 4, self.result.stdout[-2000:] + self.result.stderr[-2000:])
+        self.assertIn('restore incomplete', self.result.stderr)
+        self.assertNotIn('restore done', self.result.stdout)
+        listed = self.result.stderr[self.result.stderr.index('restore incomplete'):]
+        for unit in self.placeholder_units:
+            with self.subTest(unit=unit):
+                self.assertIn('  ' + unit + '\n', listed)
+        self.assertIn('Not installed: %d unit(s)' % len(self.placeholder_units), listed)
         self.assertEqual(list(self.tmpdir.iterdir()), [])
 
-    def test_listed_repositories_are_cloned_from_their_remote_into_their_path(self):
-        self.assertIn(f'git clone https://github.com/WOOWTECH/Woow_demo.git {self.home}/Woow_demo', self.calls)
+    def test_a_restore_with_nothing_left_to_copy_ends_with_status_0(self):
+        self.assertEqual(self.clean.returncode, 0, self.clean.stdout[-2000:] + self.clean.stderr[-2000:])
+        self.assertIn('restore done', self.clean.stdout)
+        self.assertEqual((self.units / 'zqx-clean.service').read_text(), PLAIN_UNITS['zqx-plain.service'])
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_listed_repositories_are_cloned_before_the_backup_files_land_in_them(self):
+        # step 3a puts the private .env into ~/Woow_demo: the clone must come first, or git refuses the folder
         self.assertEqual([c for c in self.calls if c.startswith('git ')], [
             f'git clone https://github.com/WOOWTECH/Woow_demo.git {self.home}/Woow_demo'])
+        self.assertTrue((self.home / 'Woow_demo/.git').is_dir())
+        self.assertEqual((self.home / 'Woow_demo/.env').read_text(), self.real_env)
+        self.assertIn(f'{self.home}/zqx-hand already has files but no .git: not cloned', self.result.stderr)
+        self.assertEqual(sorted(p.name for p in (self.home / 'zqx-hand').iterdir()), ['notes.txt'])
+        self.assertFalse((self.home / 'no-remote').exists())
 
-    def test_units_from_the_backup_win_and_copies_with_placeholders_are_skipped(self):
-        units = self.home / '.config/systemd/user'
-        self.assertEqual((units / 'zqx-backed.service').read_text(), self.real_unit)
-        self.assertEqual((units / 'zqx-plain.service').read_text(), self.plain_unit)
-        self.assertFalse((units / 'zqx-placeholder.service').exists())
-        self.assertIn('zqx-placeholder.service: skipped', self.result.stderr)
-        enabled = [c for c in self.calls if c.startswith('systemctl --user enable ')]
-        self.assertEqual(sorted(enabled), ['systemctl --user enable zqx-backed.service',
-                                           'systemctl --user enable zqx-plain.service'])
+    def test_installed_units_are_never_replaced_by_repository_copies(self):
+        self.assertEqual((self.units / 'zqx-backed.service').read_text(), self.real_unit)  # from the backup tar
+        for name, text in self.present.items():  # there before the restore, with or without placeholders here
+            with self.subTest(unit=name):
+                self.assertEqual((self.units / name).read_text(), text)
+
+    def test_copies_with_placeholders_are_not_installed_and_plain_ones_are(self):
+        for name in self.placeholder_units:
+            with self.subTest(unit=name):
+                self.assertFalse((self.units / name).exists())
+                self.assertIn(name + ': not installed, the repository copy still has placeholders', self.result.stderr)
+        for name, text in PLAIN_UNITS.items():
+            with self.subTest(unit=name):
+                self.assertEqual((self.units / name).read_text(), text)
+        enabled = sorted(c for c in self.calls if c.startswith('systemctl --user enable '))
+        self.assertEqual(enabled, sorted('systemctl --user enable ' + name for name in
+                                         ['zqx-backed.service', *self.present, *PLAIN_UNITS]))
 
 
 class SecretValues(unittest.TestCase):
@@ -481,6 +624,36 @@ class SecretValues(unittest.TestCase):
                 '    environment:\n      PLAIN: <redacted>\n      SESSION_BLOB: |\n        <redacted>\n'
                 '      LOG_LEVEL: info\nx-env: &env\n  SHARED: <redacted>\n')
         self.check({text: want})
+
+    def test_dotted_keys_with_a_secret_word_are_secret(self):
+        for key in ('spring.datasource.password', 'smtp.auth.password', 'jwt.secret', 'ssl.keystore.password',
+                    'db.pw', 'traefik.http.middlewares.auth.basicauth.users', 'stripe.key.live', 'app.secret.io'):
+            with self.subTest(key=key):
+                self.assertTrue(neutralize.secret_key(key))
+        t = [secrets.token_hex(8) for _ in range(3)]
+        users = 'admin:$$apr1$$' + secrets.token_hex(4) + '$$' + secrets.token_urlsafe(16)  # htpasswd in a label
+        self.check({
+            'spring.datasource.password=' + t[0]: 'spring.datasource.password=<redacted>',
+            '  smtp.auth.password: "' + t[1] + '"': '  smtp.auth.password: "<redacted>"',
+            '  jwt.secret: 12345678': '  jwt.secret: <redacted>',  # numbers are kept only under harmless keys
+            '      - "traefik.http.middlewares.auth.basicauth.users=' + users + '"':
+                '      - "traefik.http.middlewares.auth.basicauth.users=<redacted>"',
+        })
+        self.assertNotIn(t[2], self.n.text('  db.pw: ' + t[2]))
+
+    def test_host_names_in_the_place_of_a_key_keep_their_values(self):
+        for key in ('auth.example.com', 'token.example.org', 'pat.example.net', 'auth.' + DEPLOY,
+                    'API-KEY.Example.COM'):
+            with self.subTest(key=key):
+                self.assertFalse(neutralize.secret_key(key))
+        lan = dotted(('192', '168', '77', '40'))
+        self.check({
+            '      - "auth.example.com:' + lan + '"': '      - "auth.example.com:192.0.2.100"',
+            '  token.example.org: ' + lan: '  token.example.org: 192.0.2.100',
+            'podman run --add-host=pat.example.net:' + lan + ' img':
+                'podman run --add-host=pat.example.net:192.0.2.100 img',
+            'proxy auth.' + DEPLOY + ':443': 'proxy <domain>:443',
+        })
 
     def test_private_key_blocks_are_masked(self):
         begin, end = '-----BEGIN ' + 'OPENSSH PRIVATE' + ' KEY-----', '-----END ' + 'OPENSSH PRIVATE' + ' KEY-----'

@@ -19,8 +19,11 @@ export HOST=1-N100-second-host
 ```
 
 公開的 host folder 已把帳號、主機名稱、位址、網域與環境變數值換成占位字（`<user>`、`<host>`、
-`192.0.2.x`、`example.com`、`<domain>`、`<redacted>`）。`restore.sh` 安裝 systemd unit 時，以 backup tar
-還原的版本為準；repo 中仍含占位字的 unit 會略過並列出，請從原主機的私人備份取回。
+`192.0.2.x`、`example.com`、`<domain>`、`<redacted>`）。這是 `scripts/lib/neutralize.py` 的啟發式遮蔽，
+不保證完整，例如抓不到 `redis-server --requirepass`、`redis-cli -a`、`mysql -p` 這類參數後的密碼（完整
+例子見 [README](README.md)）：capture 的結果要逐行檢查 `git diff` 才能 commit。`restore.sh` 不會用 repo 的
+副本覆蓋已安裝的 systemd unit（backup tar 還原的或原本就有的）；repo 中仍含占位字的 unit 不安裝，腳本最後
+列出它們並以狀態 4 結束，請從原主機的私人備份取回。
 
 ---
 
@@ -86,12 +89,12 @@ bash scripts/restore.sh $HOST
 腳本會：
 1. Preflight（`podman`, `podman-compose`, `zstd` etc.）
 2. 校驗 `/tmp/backup-$HOST.tar.zst` sha256
-3. 解開 tar，把 `~/.config/systemd/user/`、`~/.cloudflared/`、`~/ha-config/`、
+3. 先依 install-list.md 的 repo 列把各 repo `git clone` 回原路徑（已有檔案但沒有 `.git` 的資料夾不動，
+   只提示），再解開 tar，把 `~/.config/systemd/user/`、`~/.cloudflared/`、`~/ha-config/`、
    `~/matter-server-data/`、各服務 `.env` 復原
-4. 從 install-list.md 抓出所有 cloned repos 的 remote URL，`git clone` 回來
-5. 匯入 podman volumes（來自 tar 內 `podman-volumes/*.tar`）
-6. 按順序 `podman-compose up -d`（cf-tunnel → webgui → immich → n8n → ha-mcp → hermes → vibe-kanban）
-7. `systemctl --user enable --now` 全部 unit
+4. 匯入 podman volumes（來自 tar 內 `podman-volumes/*.tar`）
+5. 按順序 `podman-compose up -d`（cf-tunnel → webgui → immich → n8n → ha-mcp → hermes → vibe-kanban）
+6. `systemctl --user enable` unit：已安裝的不覆蓋，repo 中仍含占位字的不安裝（最後列出，狀態 4）
 
 ---
 

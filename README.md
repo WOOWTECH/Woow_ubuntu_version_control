@@ -54,13 +54,19 @@ rc1 基底包含 15 個來源提交、37 個映像與 47 個正式容器，另�
 - **snapshot-manifest.md** 記錄最新 backup tar 的 sha256 與存放位置；tar 本身**不進 git**
   （敏感資料），得由使用者自行搬運到目標機。
 - **wish-list.md** 由人手動維護。
-- 資料夾只用中性代稱命名，不用帳號、使用者或主機名稱。`scripts/capture.sh` 先寫進暫存資料夾，以
-  `scripts/lib/neutralize.py` 遮蔽後才複製進 repo：家目錄換成 `~`，使用者、主機名稱與 machine-id 換成
-  `<user>`、`<host>`、`<machine-id>`，本機與私有位址換成文件範例位址（`192.0.2.0/24`、`198.51.100.0/24`、
+- 資料夾只用中性代稱命名，不用帳號、使用者或主機名稱。`scripts/capture.sh` 先寫進私人暫存資料夾，以
+  `scripts/lib/neutralize.py` 遮蔽後才複製進 repo；任何一步失敗，repo 的工作目錄都維持原狀。遮蔽內容：
+  家目錄換成 `~`，使用者、主機名稱與 machine-id 換成 `<user>`、`<host>`、`<machine-id>`（少於 4 個字元的
+  名稱只比對完整單字），本機與私有位址換成文件範例位址（`192.0.2.0/24`、`198.51.100.0/24`、
   `2001:db8::/32`），公開廠商以外的網域換成 `<domain>`，e-mail 換成 `<email>`；環境變數值預設一律換成
   `<redacted>`（布林、數字、路徑、`${VAR}` 參照與已知無害的鍵除外），憑證樣式的字串（Authorization、
-  `--token` 等參數、URL 密碼與 query、JWT、雜湊、私鑰）也換成 `<redacted>`。這是啟發式的安全網，
-  不保證完整：commit 前逐行檢查 `git diff`。其他字串用 `CAPTURE_REDACT` 指定。
+  `--token` 等參數、URL 密碼與 query、JWT、雜湊、私鑰）也換成 `<redacted>`。其他字串（包括短的代稱）
+  用 `CAPTURE_REDACT` 指定。
+- 這個遮蔽是**啟發式**的安全網，不是證明：commit 前一定要逐行檢查 `git diff`。它抓不到的例子：名稱看不出
+  是密碼的參數（`redis-server --requirepass`、`redis-cli -a`、`mysql -p`、`sshpass -p`、`docker login -p`）、
+  以一般參數傳入的密碼（`htpasswd -b 檔案 帳號 密碼`）、environment 區塊以外中性鍵名下的值（例如
+  Kubernetes 式的 `name:`／`value:`）、環境變數值以外的公開 IP、人名、公司與產品名稱，以及含 NUL 位元組
+  而被當成二進位略過的檔案。
 
 ## 版本控制方式
 
