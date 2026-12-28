@@ -56,8 +56,9 @@ DOWNLOADS = '.cache/woow-image/downloads'
 # also given, and a scoped build is never release eligible. A scope keeps every
 # step of the kinds it names (builtin and apt always; vendor and remote: the
 # vendor packages of provenance.json, Node.js 20, Tailscale and RustDesk), the
-# release actions it names and no component; first boot then re-runs only the
-# release actions the scoped image contains.
+# release actions and the build components it names (components: never one
+# whose image is private only, never woowtechbot); first boot then re-runs only
+# the release actions the scoped image contains.
 CI_SCOPES = {
     'stage1': {
         'summary': 'platform packages, Node.js 20 (vendor), remote access (Tailscale, RustDesk), native Pi Agent '

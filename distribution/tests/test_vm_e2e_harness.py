@@ -116,6 +116,10 @@ def dynamic_checks(stage=1):
               check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'), secrets,
               dict(check('http-entry-points', 'pass', f'not asked, outside CI scope stage{stage}: ' + ', '.join(OUTSIDE[stage])),
                    outside_ci_scope=list(OUTSIDE[stage]))]
+    left_out = (['mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress'] if stage == 1 else []) + \
+        ['woowtechbot (internal-only image)']
+    checks.append(dict(check('build-components', 'pass', f'not installed by CI scope stage{stage}: ' + ', '.join(left_out)),
+                       outside_ci_scope=left_out))
     if stage == 2:  # the build components of stage 2 (verify.py component checks)
         checks += [check('component-hc-watchdog', 'pass', 'podman-hc-watchdog.timer active, podman-hc-watchdog.path active'),
                    dict(check('component-mcp-edge-tokens', 'pass', 'the edge is installed; this CI scope has no MCP product'),
@@ -863,6 +867,15 @@ class ComponentRowsTest(unittest.TestCase):
             _, rows = self.rows(folder)
             self.assertEqual(rows['B11']['result'], 'fail')
             self.assertEqual(rows['B2']['result'], 'fail')
+        with tempfile.TemporaryDirectory() as folder:  # verify.py leaving out a component the stage installs: no excuse
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot2/verify-dynamic.json'
+            data = json.loads(path.read_text())
+            next(c for c in data['output']['checks'] if c['name'] == 'build-components')['outside_ci_scope'] = [
+                'hc-watchdog', 'woowtechbot (internal-only image)']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['I3']['result'], 'fail', rows['I3']['detail'])
         with tempfile.TemporaryDirectory() as folder:  # verify.py leaving out what the stage installs: no excuse
             stage2_results(folder)
             path = Path(folder) / 'device/boot1/verify-dynamic.json'

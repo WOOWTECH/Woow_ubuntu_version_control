@@ -9,7 +9,10 @@ static   a sealed tree before capture (the build disk mounted read-only from the
 dynamic  a flashed device after its first boot (run with sudo on the device):
          new identities, SSH still masked with nothing listening on port 22,
          services healthy, account services still off, no image pulled, no
-         build-machine address left. A device flashed from a CI-scoped image
+         build-machine address left, and the build components: the watchdog
+         active, the MCP edge's path tokens this device's own (salted
+         fingerprints, never values), the account-gated units off with the
+         reason named, woowtechbot there exactly when the image says so. A device flashed from a CI-scoped image
          (build.py --ci-scope, CI virtual machines only) warns 'ci-scoped-image';
          the application entry points and service secrets its scope does not
          install are named in the check (outside_ci_scope), not asked for.
@@ -88,6 +91,9 @@ GATED_COMPONENTS = (('component-headscale-ngrok', 'headscale-ngrok.container', '
 WOOWTECHBOT_UNIT = 'woowtechbot.container'
 # outside_ci_scope of component-mcp-edge-tokens on a CI device: no CI scope installs an MCP product
 NO_MCP_PRODUCT = 'MCP products (private images)'
+# outside_ci_scope names of the build components a CI scope leaves out (check build-components); woowtechbot is
+# named like the other private images: its image is internal only and never built or pulled in public CI
+COMPONENT_OUTSIDE_NAMES = {'component-woowtechbot': 'woowtechbot (internal-only image)'}
 # woow-release.py's record of the components step, below the service account's home
 COMPONENTS_RECORD = '.local/state/woow-release/{release}/components.json'
 
@@ -882,6 +888,12 @@ def component_checks_dynamic(ctx, report, scope):
     for step, state in steps.items():
         if state != 'done' and not (scope is not None and state == 'outside-ci-scope'):
             report.add('build-step:' + step, 'fail', f'the build record says {state!r}: the image lacks this build component')
+    left_out = [COMPONENT_OUTSIDE_NAMES.get(step, step.removeprefix('component-'))
+                for step, state in steps.items() if state == 'outside-ci-scope']
+    if scope is not None and left_out:
+        # a CI-scoped device names the components its scope does not install, never asks for them
+        report.add('build-components', 'pass', f'not installed by CI scope {scope[0]}: ' + ', '.join(left_out),
+                   outside_ci_scope=left_out)
     if steps['component-hc-watchdog'] == 'done':
         states = {unit: user_unit_state(ctx, unit)[0] for unit in WATCHDOG_UNITS}
         report.ok('component-hc-watchdog', all(s == 'active' for s in states.values()),

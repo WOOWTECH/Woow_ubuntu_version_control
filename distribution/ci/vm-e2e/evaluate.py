@@ -28,8 +28,12 @@ APPS_OUT_OF_SCOPE = {1: ('ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'),
 # What verify.py dynamic leaves out on a device flashed from the image of each stage (the checks that carry
 # outside_ci_scope), no more and no less: the entry points of the applications outside the stage, and in
 # stage 1, which installs no application, the service secrets.
-OUTSIDE_CI_SCOPE = {1: {'http-entry-points': list(APPS_OUT_OF_SCOPE[1]), 'podman-secrets-created': ['every application']},
+OUTSIDE_CI_SCOPE = {1: {'http-entry-points': list(APPS_OUT_OF_SCOPE[1]), 'podman-secrets-created': ['every application'],
+                        'build-components': ['mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress',
+                                             'woowtechbot (internal-only image)']},
                     2: {'http-entry-points': list(APPS_OUT_OF_SCOPE[2]),
+                        # woowtechbot: internal only, never built or pulled in public CI
+                        'build-components': ['woowtechbot (internal-only image)'],
                         # stage 2 installs the MCP edge without an MCP product (private images) and the Apporo
                         # tunnel without its image (private material): verify.py names both instead of asking
                         'component-mcp-edge-tokens': ['MCP products (private images)'],

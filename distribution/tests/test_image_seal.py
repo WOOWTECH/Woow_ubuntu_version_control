@@ -1426,6 +1426,11 @@ class DynamicComponentTests(unittest.TestCase):
                          ('pass', ['apporo-cockpit-tunnel image (private material)']))
         self.assertEqual((tokens['status'], tokens['outside_ci_scope']), ('pass', [verify.NO_MCP_PRODUCT]))
         self.assertFalse({'component-woowtechbot', 'build-step:component-woowtechbot'} & set(checks))
+        # woowtechbot is named outside the CI scope like the other private images, never asked for
+        left = checks['build-components']
+        self.assertEqual((left['status'], left['outside_ci_scope']), ('pass', ['woowtechbot (internal-only image)']))
+        # a full image names nothing outside a scope
+        self.assertNotIn('build-components', self.checks())
 
 
 class AcceptanceChecklistTests(unittest.TestCase):
