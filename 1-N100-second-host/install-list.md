@@ -1,4 +1,4 @@
-# Home Assistant Resources — 1-N100-toypark1234
+# Home Assistant Resources — 1-N100-second-host
 
 Last scanned: 2026-07-11T18:47:27+08:00
 
@@ -138,37 +138,37 @@ Count: 71
 
 | Container | Source → Dest | RW |
 |-----------|---------------|----|
-| cf-tunnel-webgui | /home/toypark1234/.local/share/containers/storage/volumes/cf_tunnel_webgui_data/_data → /data | rw |
+| cf-tunnel-webgui | ~/.local/share/containers/storage/volumes/cf_tunnel_webgui_data/_data → /data | rw |
 
 
-| hermes-agent | /home/toypark1234/.local/share/containers/storage/volumes/podman_hermes-data/_data → /opt/data | rw |
+| hermes-agent | ~/.local/share/containers/storage/volumes/podman_hermes-data/_data → /opt/data | rw |
 
-| hermes-postgresql | /home/toypark1234/.local/share/containers/storage/volumes/podman_postgres-data/_data → /var/lib/postgresql/data | rw |
+| hermes-postgresql | ~/.local/share/containers/storage/volumes/podman_postgres-data/_data → /var/lib/postgresql/data | rw |
 
-| hermes-redis | /home/toypark1234/.local/share/containers/storage/volumes/podman_redis-data/_data → /data | rw |
+| hermes-redis | ~/.local/share/containers/storage/volumes/podman_redis-data/_data → /data | rw |
 
-| hermes-webui | /home/toypark1234/.local/share/containers/storage/volumes/podman_hermes-data/_data → /home/hermeswebui/.hermes | rw |
+| hermes-webui | ~/.local/share/containers/storage/volumes/podman_hermes-data/_data → /home/hermeswebui/.hermes | rw |
 
-| homeassistant | /home/toypark1234/ha-config → /config | rw |
+| homeassistant | ~/ha-config → /config | rw |
 
-| immich_machine_learning | /home/toypark1234/.local/share/containers/storage/volumes/immich_model-cache/_data → /cache | rw |
+| immich_machine_learning | ~/.local/share/containers/storage/volumes/immich_model-cache/_data → /cache | rw |
 
-| immich_postgres | /home/toypark1234/Woow_immich_docker_compose_all/postgres → /var/lib/postgresql/data | rw |
+| immich_postgres | ~/Woow_immich_docker_compose_all/postgres → /var/lib/postgresql/data | rw |
 
 
-| immich_server | /home/toypark1234/Woow_immich_docker_compose_all/library → /data | rw |
+| immich_server | ~/Woow_immich_docker_compose_all/library → /data | rw |
 | immich_server | /etc/localtime → /etc/localtime | ro |
 
-| matter-server | /home/toypark1234/.local/share/containers/storage/volumes/069c270e57c3c2a641e01315746e8f714d76518cdeda84a26baa84cca9157d3d/_data → /data | rw |
+| matter-server | ~/.local/share/containers/storage/volumes/069c270e57c3c2a641e01315746e8f714d76518cdeda84a26baa84cca9157d3d/_data → /data | rw |
 
-| n8n | /home/toypark1234/.local/share/containers/storage/volumes/n8n_n8n_data/_data → /home/node/.n8n | rw |
+| n8n | ~/.local/share/containers/storage/volumes/n8n_n8n_data/_data → /home/node/.n8n | rw |
 
-| n8n-postgres | /home/toypark1234/.local/share/containers/storage/volumes/n8n_postgres_data/_data → /var/lib/postgresql/data | rw |
+| n8n-postgres | ~/.local/share/containers/storage/volumes/n8n_postgres_data/_data → /var/lib/postgresql/data | rw |
 
-| vibe-kanban-stack_electric_1 | /home/toypark1234/.local/share/containers/storage/volumes/vibe-kanban-stack_electric-data/_data → /app/persistent | rw |
+| vibe-kanban-stack_electric_1 | ~/.local/share/containers/storage/volumes/vibe-kanban-stack_electric-data/_data → /app/persistent | rw |
 
 
-| vibe-kanban-stack_remote-db_1 | /home/toypark1234/.local/share/containers/storage/volumes/vibe-kanban-stack_remote-db-data/_data → /var/lib/postgresql/data | rw |
+| vibe-kanban-stack_remote-db_1 | ~/.local/share/containers/storage/volumes/vibe-kanban-stack_remote-db-data/_data → /var/lib/postgresql/data | rw |
 
 
 
@@ -176,17 +176,17 @@ Count: 71
 
 | Name | Driver | Mountpoint |
 |------|--------|------------|
-| 069c270e57c3c2a641e01315746e8f714d76518cdeda84a26baa84cca9157d3d | local | /home/toypark1234/.local/share/containers/storage/volumes/069c270e57c3c2a641e01315746e8f714d76518cdeda84a26baa84cca9157d3d/_data |
-| 07e5780073125f5912844214325799d36f046ff7e8abc7489a7fa115b2308cf8 | local | /home/toypark1234/.local/share/containers/storage/volumes/07e5780073125f5912844214325799d36f046ff7e8abc7489a7fa115b2308cf8/_data |
-| cf_tunnel_webgui_data | local | /home/toypark1234/.local/share/containers/storage/volumes/cf_tunnel_webgui_data/_data |
-| immich_model-cache | local | /home/toypark1234/.local/share/containers/storage/volumes/immich_model-cache/_data |
-| n8n_n8n_data | local | /home/toypark1234/.local/share/containers/storage/volumes/n8n_n8n_data/_data |
-| n8n_postgres_data | local | /home/toypark1234/.local/share/containers/storage/volumes/n8n_postgres_data/_data |
-| podman_hermes-data | local | /home/toypark1234/.local/share/containers/storage/volumes/podman_hermes-data/_data |
-| podman_postgres-data | local | /home/toypark1234/.local/share/containers/storage/volumes/podman_postgres-data/_data |
-| podman_redis-data | local | /home/toypark1234/.local/share/containers/storage/volumes/podman_redis-data/_data |
-| vibe-kanban-stack_electric-data | local | /home/toypark1234/.local/share/containers/storage/volumes/vibe-kanban-stack_electric-data/_data |
-| vibe-kanban-stack_remote-db-data | local | /home/toypark1234/.local/share/containers/storage/volumes/vibe-kanban-stack_remote-db-data/_data |
+| 069c270e57c3c2a641e01315746e8f714d76518cdeda84a26baa84cca9157d3d | local | ~/.local/share/containers/storage/volumes/069c270e57c3c2a641e01315746e8f714d76518cdeda84a26baa84cca9157d3d/_data |
+| 07e5780073125f5912844214325799d36f046ff7e8abc7489a7fa115b2308cf8 | local | ~/.local/share/containers/storage/volumes/07e5780073125f5912844214325799d36f046ff7e8abc7489a7fa115b2308cf8/_data |
+| cf_tunnel_webgui_data | local | ~/.local/share/containers/storage/volumes/cf_tunnel_webgui_data/_data |
+| immich_model-cache | local | ~/.local/share/containers/storage/volumes/immich_model-cache/_data |
+| n8n_n8n_data | local | ~/.local/share/containers/storage/volumes/n8n_n8n_data/_data |
+| n8n_postgres_data | local | ~/.local/share/containers/storage/volumes/n8n_postgres_data/_data |
+| podman_hermes-data | local | ~/.local/share/containers/storage/volumes/podman_hermes-data/_data |
+| podman_postgres-data | local | ~/.local/share/containers/storage/volumes/podman_postgres-data/_data |
+| podman_redis-data | local | ~/.local/share/containers/storage/volumes/podman_redis-data/_data |
+| vibe-kanban-stack_electric-data | local | ~/.local/share/containers/storage/volumes/vibe-kanban-stack_electric-data/_data |
+| vibe-kanban-stack_remote-db-data | local | ~/.local/share/containers/storage/volumes/vibe-kanban-stack_remote-db-data/_data |
 
 ## Podman Networks
 
@@ -225,14 +225,14 @@ Copies of unit files: `systemd-units/*.service`
 
 | Tool | Version | Path |
 |------|---------|------|
-| nvm | 0.40.1 | /home/toypark1234/.nvm |
+| nvm | 0.40.1 | ~/.nvm |
 | node (nvm default) | *) | - |
-| node | v22.23.1 | /home/toypark1234/.nvm/versions/node/v22.23.1/bin/node |
-| pnpm | 11.9.0 | /home/toypark1234/.nvm/versions/node/v22.23.1/bin/pnpm |
-| corepack | 0.34.6 | /home/toypark1234/.nvm/versions/node/v22.23.1/bin/corepack |
-| rustup | rustup 1.29.0 (28d1352db 2026-03-05) | /home/toypark1234/.cargo/bin/rustup |
+| node | v22.23.1 | ~/.nvm/versions/node/v22.23.1/bin/node |
+| pnpm | 11.9.0 | ~/.nvm/versions/node/v22.23.1/bin/pnpm |
+| corepack | 0.34.6 | ~/.nvm/versions/node/v22.23.1/bin/corepack |
+| rustup | rustup 1.29.0 (28d1352db 2026-03-05) | ~/.cargo/bin/rustup |
 | cargo | error: rustup could not choose a version of cargo to run, because one wasn't specified explicitly, and no default is configured.
-- | /home/toypark1234/.cargo/bin/cargo |
+- | ~/.cargo/bin/cargo |
 | python3 | Python 3.12.3 | /usr/bin/python3 |
 | uv | - | - |
 | pipx | - | - |

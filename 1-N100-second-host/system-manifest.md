@@ -1,12 +1,12 @@
-# System Manifest — 1-N100-toypark1234
+# System Manifest — 1-N100-second-host
 
 ## Host Identity
 
 | Key | Value |
 |-----|-------|
-| hostname | toypark1234-Default-string |
-| static hostname | toypark1234-Default-string |
-| machine-id | 9df0df2a758647828917d3a71f4239bf |
+| hostname | <host> |
+| static hostname | <host> |
+| machine-id | <machine-id> |
 | CPU | Intel(R) N100 |
 | Cores | 4 |
 | RAM | 15Gi |

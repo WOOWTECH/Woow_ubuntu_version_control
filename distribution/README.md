@@ -2,7 +2,7 @@
 
 這個目錄建立**全新設備**的 Ubuntu＋Podman／Quadlet＋品牌 Cockpit 與應用組合。它不是來源設備的磁碟複製或客戶資料還原，也不使用根目錄舊的 `scripts/restore.sh`。
 
-第一個候選版是 `2026.11.15-rc1`。來源為 woowtechopenclaw 的正式服務組合，排除 Immich、測試容器、舊回退容器及私人登入。驗收狀態以同版 `releases/` 目錄中的紀錄為準；版本清單本身不是驗收通過的證明。
+第一個候選版是 `2026.11.15-rc1`；安裝器目前安裝 `2026.12.27-rc1`（[版本說明](releases/2026.12.27-rc1/README.zh-TW.md)），`plan --release 2026.11.15-rc1` 仍可檢視舊版鎖。來源為參考機器的正式服務組合，排除 Immich、測試容器、舊回退容器及私人登入。驗收狀態以同版 `releases/` 目錄中的紀錄為準；版本清單本身不是驗收通過的證明。
 
 既有實體設備的後續 Nextcloud／Immich ML 維護與 Cockpit 備份導覽同步，見[維護收尾紀錄](docs/maintenance-closeout.md)。
 

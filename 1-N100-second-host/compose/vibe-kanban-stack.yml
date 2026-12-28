@@ -1,12 +1,12 @@
-# vibe-kanban 單機版 remote 架構 — 192.168.1.146 (toypark1234, rootless podman)
+# vibe-kanban 單機版 remote 架構 — 192.0.2.10 (<user>, rootless podman)
 # 來源: 官方 crates/remote/docker-compose.yml + docs/self-hosting/deploy-docker.mdx
 #       @ tag v0.1.43-20260417125614 (BloopAI/vibe-kanban, Apache-2.0)
 # 單機改法: 移除 caddy(TLS 由 Cloudflare edge 終結), 只 bind 127.0.0.1,
 #           image 預先用 podman build 好並 tag, restart: always 補 Quadlet 缺的自動重啟。
 #
-# 對外: 現有 CF tunnel bccf15fb-... 加兩條路由
-#   https://toypark1234-vibekanban.woowtech.io        -> 127.0.0.1:8081 (remote-server)
-#   https://toypark1234-vibekanban-relay.woowtech.io  -> 127.0.0.1:8082 (relay-server)
+# 對外: 現有 CF tunnel <tunnel-id> 加兩條路由
+#   https://vibekanban.example.com        -> 127.0.0.1:8081 (remote-server)
+#   https://vibekanban-relay.example.com  -> 127.0.0.1:8082 (relay-server)
 #
 # 密鑰全部由 .env 提供(見 .env.example);.env 權限 600,不進 git、不貼對話。
 
@@ -17,7 +17,7 @@ services:
     restart: always
     environment:
       POSTGRES_DB: remote
-      POSTGRES_USER: remote
+      POSTGRES_USER: <redacted>
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     volumes:
       - remote-db-data:/var/lib/postgresql/data
@@ -59,10 +59,10 @@ services:
     working_dir: /app
     restart: always
     environment:
-      DATABASE_URL: postgresql://electric_sync:${ELECTRIC_ROLE_PASSWORD}@remote-db:5432/remote?sslmode=disable
+      DATABASE_URL: postgresql://electric_sync:${ELECTRIC_ROLE_PASSWORD}@remote-db:5432/remote?sslmode=<redacted>
       PG_PROXY_PORT: "65432"
       LOGICAL_PUBLISHER_HOST: electric
-      AUTH_MODE: insecure
+      AUTH_MODE: <redacted>
       ELECTRIC_INSECURE: "true"
       ELECTRIC_MANUAL_TABLE_PUBLISHING: "true"
       ELECTRIC_USAGE_REPORTING: "false"

@@ -8,6 +8,13 @@
 #      Its sha256 will be verified against snapshot-manifest.md.
 #   3. External secrets have been collected — run scripts/list-secrets.sh first.
 #
+# The host folder is a neutralized public copy (placeholders such as <redacted>, <user>, ~, 192.0.2.x,
+# example.com): a file from it is never installed over a real one, and a unit that still has placeholders
+# is not installed at all. The script then ends with exit status 4 and lists those units, to be copied
+# from the private backup of the source host. The non-zero status is meant: it is the refusal that stops a
+# caller from treating such a restore as complete. A folder without install-list.md clones nothing (a message
+# says so) and the restore goes on.
+#
 # Usage:
 #   restore.sh <host-folder>
 set -euo pipefail
@@ -54,8 +61,32 @@ if [ -n "$want" ] && [ "$have" != "$want" ]; then
 fi
 echo "  ↳ ok ($have)"
 
-# ── 3. Extract tar
-echo "[3/6] extracting"
+# ── 3. Re-clone the code repos listed in install-list.md, then extract the tar
+# Clone first: step 3a restores .env and compose files into some of these folders, and git clone
+# refuses a folder that already has files in it.
+# Rows: | ~/<path> | <remote> | <branch> | <commit> |  (columns 1 and 2 once the pipes are blanked)
+echo "[3/6] cloning the listed repositories, then extracting"
+list="$host_dir/install-list.md"
+if [ ! -f "$list" ] || [ ! -r "$list" ]; then
+  # without this check awk failed quietly here and set -e with pipefail ended the restore with status 2
+  echo "  ! $list is missing or unreadable: no repositories cloned; clone them by hand if the host needs them" >&2
+else
+  awk '/^\| ~\// {gsub(/\|/," "); print $1, $2}' "$list" \
+    | while read -r rel remote; do
+        [ -z "${rel:-}" ] && continue
+        dir="${HOME}/${rel#\~/}"   # the escaped tilde is literal; an unescaped one would expand to $HOME
+        if [ -d "$dir/.git" ] || [ "$remote" = "-" ] || [ -z "$remote" ]; then
+          continue
+        fi
+        if [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+          echo "  ! $dir already has files but no .git: not cloned; clone $remote there by hand" >&2
+        elif git clone "$remote" "$dir" 2>/dev/null; then
+          echo "  ↳ cloned $remote → $dir"
+        else
+          echo "  ! git clone $remote → $dir failed" >&2
+        fi
+      done
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tar --zstd -xf "$TAR" -C "$tmp"
@@ -94,18 +125,8 @@ if [ -d "$tmp/podman-volumes" ]; then
   done
 fi
 
-# ── 5. Pull images and start each compose stack
+# ── 5. Pull images and start each compose stack (the repositories were cloned in step 3)
 echo "[5/6] deploying services"
-# Re-clone the code repos listed in install-list.md if their dirs don't exist.
-awk '/^\| ~\// {gsub(/\|/," "); print $2, $3}' "$host_dir/install-list.md" 2>/dev/null \
-  | while read -r rel remote; do
-      [ -z "${rel:-}" ] && continue
-      dir="${HOME}/${rel#~/}"
-      if [ ! -d "$dir/.git" ] && [ "$remote" != "-" ] && [ -n "$remote" ]; then
-        git clone "$remote" "$dir" 2>/dev/null && echo "  ↳ cloned $remote → $dir"
-      fi
-    done
-
 # For every compose file discovered, run `podman-compose up -d`.
 # Order matters: cf-tunnel & webgui first, then apps, then vibe-kanban.
 run_compose() {
@@ -122,15 +143,44 @@ for d in Woow_cloudflare_tunnel_webgui Woow_immich_docker_compose_all \
 done
 
 # ── 6. Install systemd user units
+# The repository copies are neutralized, so they never replace a unit that is already installed (restored
+# from the backup tar in step 3a, or there before), and a copy that still has a placeholder is not
+# installed: <word>, a documentation address (192.0.2.x, 198.51.100.x, 203.0.113.x, 2001:db8:),
+# example.com/net/org, or a path that starts with ~.
 echo "[6/6] enabling systemd user units"
+placeholders='<[a-z][a-z-]*>|(^|[^0-9])(192[.]0[.]2|198[.]51[.]100|203[.]0[.]113)[.][0-9]|2001:[dD][bB]8:'
+placeholders="$placeholders"'|example[.](com|net|org)|(^|[^[:alnum:]_.~-])~(/|$|[^[:alnum:]_.-])'
+units="$HOME/.config/systemd/user"
+mkdir -p "$units"
 systemctl --user daemon-reload
+not_installed=()
 for f in "$host_dir/systemd-units/"*.service; do
   [ -f "$f" ] || continue
-  cp -f "$f" "$HOME/.config/systemd/user/"
-  systemctl --user enable "$(basename "$f")" 2>/dev/null || true
+  unit="$(basename "$f")"
+  if [ -e "$units/$unit" ] || [ -L "$units/$unit" ]; then
+    echo "  ↳ ${unit}: keeping the installed copy (from the backup tar or already there)"
+  elif grep -Eq "$placeholders" "$f"; then
+    echo "  ! ${unit}: not installed, the repository copy still has placeholders" >&2
+    not_installed+=("$unit")
+    continue
+  else
+    cp "$f" "$units/$unit"
+    echo "  ↳ ${unit}: installed from the repository copy"
+  fi
+  systemctl --user enable "$unit" 2>/dev/null || true
 done
 systemctl --user daemon-reload
 
 echo
+if [ "${#not_installed[@]}" -gt 0 ]; then
+  {
+    echo "═══ restore incomplete ═══"
+    echo "Not installed: ${#not_installed[@]} unit(s) whose only copy here is the neutralized repository copy:"
+    printf '  %s\n' "${not_installed[@]}"
+    echo "Copy them from the private backup of the source host into $units/,"
+    echo "then run systemctl --user daemon-reload and enable them, then scripts/verify.sh $host_dir_arg."
+  } >&2
+  exit 4
+fi
 echo "═══ restore done ═══"
 echo "Next: bash scripts/verify.sh $host_dir_arg"

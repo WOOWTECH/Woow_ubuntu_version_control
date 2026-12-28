@@ -32,8 +32,8 @@ services:
       - HERMES_DASHBOARD_TUI=1
       - HERMES_DASHBOARD_INSECURE=1
       - HERMES_DASHBOARD_HOST=0.0.0.0
-      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${DASHBOARD_USERNAME:-admin}
-      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${DASHBOARD_PASSWORD:-admin}
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${DASHBOARD_USERNAME:-<redacted>}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${DASHBOARD_PASSWORD:-<redacted>}
       - HERMES_TUI_DIR=/opt/data/ui-tui
       - API_SERVER_ENABLED=true
       - API_SERVER_HOST=0.0.0.0
@@ -83,7 +83,7 @@ services:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
       - WANTED_UID=${HERMES_UID:-1000}
       - WANTED_GID=${HERMES_GID:-1000}
-      - HERMES_WEBUI_PASSWORD=${WEBUI_PASSWORD:-admin}
+      - HERMES_WEBUI_PASSWORD=${WEBUI_PASSWORD:-<redacted>}
       - PATH=/home/hermeswebui/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     volumes:
       - hermes-data:/home/hermeswebui/.hermes
@@ -106,7 +106,7 @@ services:
     restart: unless-stopped
     environment:
       - POSTGRES_DB=hermes
-      - POSTGRES_USER=hermes
+      - POSTGRES_USER=<redacted>
       - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
       - PGDATA=/var/lib/postgresql/data/pgdata
     volumes:

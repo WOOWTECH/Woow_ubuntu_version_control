@@ -12,11 +12,24 @@
 
 ## Step 0 — 決定要復現哪一台
 
-`ls -d */` 列出所有 host folder。挑一個作為 `HOST`（例如 `1-N100-toypark1234`）。
+`ls -d */` 列出所有 host folder。挑一個作為 `HOST`（例如 `1-N100-second-host`）。
 
 ```bash
-export HOST=1-N100-toypark1234
+export HOST=1-N100-second-host
 ```
+
+公開的 host folder 已把帳號、主機名稱、位址、網域與環境變數值換成占位字（`<user>`、`<host>`、
+`192.0.2.x`、`example.com`、`<domain>`、`<redacted>`）。這是 `scripts/lib/neutralize.py` 的啟發式遮蔽，
+不保證完整，例如抓不到 `redis-server --requirepass`、`redis-cli -a`、`mysql -p` 這類參數後的密碼、
+第一段是機密字眼而形狀像主機名稱的鍵下 1 到 65535 的數字（`password.reset.app: 8080` 的 `8080` 保留），
+以及與占位字同名、寫在角括號裡的使用者、主機或 `CAPTURE_REDACT` 名稱（名稱是 `domain` 時 `<domain>` 原樣
+保留，與占位字無從分辨）；同樣形狀的鍵下，位址與連接埠以外的無害值反而會多遮（例如
+`--add-host=auth.example.com:host-gateway` 與 `extra_hosts` 寫法裡的 `host-gateway` 換成 `<redacted>`），
+多遮比少遮安全，這是刻意接受的（完整例子見 [README](README.md)）：capture 的結果要逐行檢查 `git diff`
+才能 commit。`restore.sh` 不會用 repo 的
+副本覆蓋已安裝的 systemd unit（backup tar 還原的或原本就有的）；repo 中仍含占位字的 unit 不安裝，腳本最後
+列出它們並以狀態 4 結束，請從原主機的私人備份取回。狀態 4 是刻意的非零結束（拒絕把還原當成已完成），
+不是要「修好再繼續」的腳本錯誤，作法見 Step 4。
 
 ---
 
@@ -26,7 +39,7 @@ export HOST=1-N100-toypark1234
 交給姊妹 repo：
 
 ```bash
-[ -d ~/ubuntu-skills ] || git clone https://github.com/toypark1234/ubuntu-skills ~/ubuntu-skills
+[ -d ~/ubuntu-skills ] || git clone "${UBUNTU_SKILLS_REPO:?先設定 ubuntu-skills 的 clone 網址}" ~/ubuntu-skills
 bash ~/ubuntu-skills/podman-host-bootstrap/verify.sh || \
   echo "→ 先跑 ubuntu-skills/podman-host-bootstrap/SKILL.md 的 Step 1–5 再回來"
 ```
@@ -82,12 +95,15 @@ bash scripts/restore.sh $HOST
 腳本會：
 1. Preflight（`podman`, `podman-compose`, `zstd` etc.）
 2. 校驗 `/tmp/backup-$HOST.tar.zst` sha256
-3. 解開 tar，把 `~/.config/systemd/user/`、`~/.cloudflared/`、`~/ha-config/`、
-   `~/matter-server-data/`、各服務 `.env` 復原
-4. 從 install-list.md 抓出所有 cloned repos 的 remote URL，`git clone` 回來
-5. 匯入 podman volumes（來自 tar 內 `podman-volumes/*.tar`）
-6. 按順序 `podman-compose up -d`（cf-tunnel → webgui → immich → n8n → ha-mcp → hermes → vibe-kanban）
-7. `systemctl --user enable --now` 全部 unit
+3. 先依 install-list.md 的 repo 列把各 repo `git clone` 回原路徑（已有檔案但沒有 `.git` 的資料夾不動，
+   只提示；資料夾沒有 install-list.md 時提示後不 clone，繼續下一步），再解開 tar，把
+   `~/.config/systemd/user/`、`~/.cloudflared/`、`~/ha-config/`、`~/matter-server-data/`、各服務 `.env` 復原
+4. 匯入 podman volumes（來自 tar 內 `podman-volumes/*.tar`）
+5. 按順序 `podman-compose up -d`（cf-tunnel → webgui → immich → n8n → ha-mcp → hermes → vibe-kanban）
+6. `systemctl --user enable` unit：已安裝的不覆蓋，repo 中仍含占位字的不安裝（最後列出，狀態 4）
+
+以狀態 4 結束是刻意的：還原尚未完成。停下來向使用者取得原主機私人備份裡的那些 unit（腳本已列出），放進
+`~/.config/systemd/user/`，執行 `systemctl --user daemon-reload` 並 enable 後，再進 Step 5。
 
 ---
 
