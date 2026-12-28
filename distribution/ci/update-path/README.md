@@ -29,7 +29,9 @@ tests those commits; when a merge ref has moved on meanwhile, a job fetches the 
 the same two parents again and requires the same tree (`candidates-used.json` says which). The last job,
 `aggregate`, puts every sample into one table (`aggregate.py`; at least 5 passed samples, and over all of them no
 silent `install.sh` stop, no bridge MAC change, no accepted bad login, no password in a log, no start gate error)
-and resolves the merge refs again (`candidates.py compare`): their product paths must still be the tested ones.
+and resolves the candidates again (`candidates.py compare`): their product paths must still be the tested ones. Once
+a pull request is merged, GitHub drops its merge ref; `candidates.py` then takes the base branch head, which holds the
+pull request head (EMQX PR #24 was merged during run 52207324200: main `cdc9036` has the tested tree).
 
 Before state: the platform packages at the lock versions (apt still offers all nine; a missing one would be
 recorded), Cockpit add-ons 2026.12.12.2 with the two apps page files the reference machine got by hand, an Apporo
@@ -87,7 +89,7 @@ Files:
 | File | What it does |
 |---|---|
 | `run.sh <phase>` | the phases of the workflow, one per step (`repro-emqx`: the reproduction job; `measure-nextcloud`: the retired measurement job) |
-| `candidates.py` | resolves the package candidates (pull request merge commits, trees, parents, product paths) once per run; compares the merge refs' product paths with the tested ones |
+| `candidates.py` | resolves the package candidates (pull request merge commits, or the base branch head of a merged pull request; trees, parents, product paths) once per run; compares the candidates' product paths now with the tested ones |
 | `emqxcheck.py` | EMQX checks: start gate journal lines, the hooks after the open, password counts in the logs, bad logins, client gap per restart |
 | `bridgewatch.py` | the bridge MAC address of `nextcloud-network` around step 3 (watch inside the rootless network namespace, analyze) |
 | `aggregate.py` | one table over every sample of a run and the run's acceptance |
