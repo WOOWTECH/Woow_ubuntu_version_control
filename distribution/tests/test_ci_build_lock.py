@@ -468,8 +468,8 @@ class Workflows(unittest.TestCase):
                     self.assertTrue(minutes and 0 < int(minutes[1]) <= 330, job)
 
     def test_distribution_yml_keeps_its_triggers(self):
-        # The public-hygiene change (PR #17) adds 'scripts/**' to both path lists; either form keeps the triggers,
-        # so main stays green whichever of the two lands first.
+        # Both path lists name 'scripts/**' again (PR #17 had dropped it); the form without it stays accepted,
+        # so either form keeps the triggers.
         head = self.text('distribution.yml').split('\npermissions:', 1)[0]
         forms = []
         for scripts in ("", "'scripts/**', "):
