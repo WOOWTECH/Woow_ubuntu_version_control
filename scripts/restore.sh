@@ -11,7 +11,9 @@
 # The host folder is a neutralized public copy (placeholders such as <redacted>, <user>, ~, 192.0.2.x,
 # example.com): a file from it is never installed over a real one, and a unit that still has placeholders
 # is not installed at all. The script then ends with exit status 4 and lists those units, to be copied
-# from the private backup of the source host.
+# from the private backup of the source host. The non-zero status is meant: it is the refusal that stops a
+# caller from treating such a restore as complete. A folder without install-list.md clones nothing (a message
+# says so) and the restore goes on.
 #
 # Usage:
 #   restore.sh <host-folder>
@@ -64,21 +66,27 @@ echo "  ↳ ok ($have)"
 # refuses a folder that already has files in it.
 # Rows: | ~/<path> | <remote> | <branch> | <commit> |  (columns 1 and 2 once the pipes are blanked)
 echo "[3/6] cloning the listed repositories, then extracting"
-awk '/^\| ~\// {gsub(/\|/," "); print $1, $2}' "$host_dir/install-list.md" 2>/dev/null \
-  | while read -r rel remote; do
-      [ -z "${rel:-}" ] && continue
-      dir="${HOME}/${rel#\~/}"   # the escaped tilde is literal; an unescaped one would expand to $HOME
-      if [ -d "$dir/.git" ] || [ "$remote" = "-" ] || [ -z "$remote" ]; then
-        continue
-      fi
-      if [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
-        echo "  ! $dir already has files but no .git: not cloned; clone $remote there by hand" >&2
-      elif git clone "$remote" "$dir" 2>/dev/null; then
-        echo "  ↳ cloned $remote → $dir"
-      else
-        echo "  ! git clone $remote → $dir failed" >&2
-      fi
-    done
+list="$host_dir/install-list.md"
+if [ ! -f "$list" ] || [ ! -r "$list" ]; then
+  # without this check awk failed quietly here and set -e with pipefail ended the restore with status 2
+  echo "  ! $list is missing or unreadable: no repositories cloned; clone them by hand if the host needs them" >&2
+else
+  awk '/^\| ~\// {gsub(/\|/," "); print $1, $2}' "$list" \
+    | while read -r rel remote; do
+        [ -z "${rel:-}" ] && continue
+        dir="${HOME}/${rel#\~/}"   # the escaped tilde is literal; an unescaped one would expand to $HOME
+        if [ -d "$dir/.git" ] || [ "$remote" = "-" ] || [ -z "$remote" ]; then
+          continue
+        fi
+        if [ -e "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+          echo "  ! $dir already has files but no .git: not cloned; clone $remote there by hand" >&2
+        elif git clone "$remote" "$dir" 2>/dev/null; then
+          echo "  ↳ cloned $remote → $dir"
+        else
+          echo "  ! git clone $remote → $dir failed" >&2
+        fi
+      done
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tar --zstd -xf "$TAR" -C "$tmp"

@@ -461,6 +461,9 @@ class RestoreReadsTheNeutralFolderSafely(unittest.TestCase):
             'zqx-present-ph.service': '[Service]\nExecStart=~/bin/present --peer 192.0.2.10\n',
             **PLAIN_UNITS, **cls.placeholder_units})
         restore_folder(cls.repo / '1-N100-cleandemo', [], {'zqx-clean.service': PLAIN_UNITS['zqx-plain.service']})
+        # a folder without install-list.md: nothing to clone, the restore must still go on
+        restore_folder(cls.repo / '1-N100-nolistdemo', [], {'zqx-nolist.service': PLAIN_UNITS['zqx-plain.service']})
+        (cls.repo / '1-N100-nolistdemo/install-list.md').unlink()
         # the private backup: a real unit and a real .env file inside a listed repository folder
         cls.real_unit = '[Service]\nEnvironment=DEMO_TOKEN=' + secrets.token_hex(8) + '\nExecStart=/opt/demo/bin/demo\n'
         cls.real_env = 'DEMO_TOKEN=' + secrets.token_hex(8) + '\n'
@@ -482,16 +485,17 @@ class RestoreReadsTheNeutralFolderSafely(unittest.TestCase):
         backup.write_bytes(b'stub')
         stubs = cls.home / '.local/stub-bin'
         path = sandbox_path(stubs, cls.home / '.local/tool-bin', RESTORE_STUBS, RESTORE_TOOLS)
-        cls.log, cls.clean_log = root / 'stub.log', root / 'clean.log'
+        cls.log, cls.clean_log, cls.nolist_log = root / 'stub.log', root / 'clean.log', root / 'nolist.log'
         cls.env = {'PATH': path, 'HOME': str(cls.home), 'USER': USER, 'TAR': str(backup),
                    'FAKE_TAR_TREE': str(tar_tree), 'STUB_LOG': str(cls.log), 'TMPDIR': str(cls.tmpdir),
                    'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
         # restore.sh changes systemd and podman state: run it only when every such command is a stub
         cls.unsafe = sandbox_problem(path, stubs, ('systemctl', 'podman', 'podman-compose', 'git', 'tar', 'curl', 'zstd'))
-        cls.result = cls.clean = None
+        cls.result = cls.clean = cls.nolist = None
         if not cls.unsafe:
             cls.result = cls.restore('1-N100-restoredemo', cls.env)
             cls.clean = cls.restore('1-N100-cleandemo', dict(cls.env, STUB_LOG=str(cls.clean_log)))
+            cls.nolist = cls.restore('1-N100-nolistdemo', dict(cls.env, STUB_LOG=str(cls.nolist_log)))
         cls.calls = cls.log.read_text().splitlines() if cls.log.is_file() else []
 
     @classmethod
@@ -522,6 +526,20 @@ class RestoreReadsTheNeutralFolderSafely(unittest.TestCase):
         self.assertEqual(self.clean.returncode, 0, self.clean.stdout[-2000:] + self.clean.stderr[-2000:])
         self.assertIn('restore done', self.clean.stdout)
         self.assertEqual((self.units / 'zqx-clean.service').read_text(), PLAIN_UNITS['zqx-plain.service'])
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_a_folder_without_install_list_is_reported_and_the_restore_goes_on(self):
+        # before: awk failed quietly on the missing file and set -e with pipefail ended the restore with status 2
+        out = self.nolist.stdout[-2000:] + self.nolist.stderr[-2000:]
+        self.assertEqual(self.nolist.returncode, 0, out)
+        self.assertIn('install-list.md is missing or unreadable: no repositories cloned', self.nolist.stderr)
+        for step in ('[3/6]', '[4/6]', '[5/6]', '[6/6]', 'restore done'):
+            with self.subTest(step=step):
+                self.assertIn(step, self.nolist.stdout, out)
+        calls = self.nolist_log.read_text().splitlines() if self.nolist_log.is_file() else []
+        self.assertEqual([c for c in calls if c.startswith('git ')], [])
+        self.assertIn('systemctl --user enable zqx-nolist.service', calls)
+        self.assertEqual((self.units / 'zqx-nolist.service').read_text(), PLAIN_UNITS['zqx-plain.service'])
         self.assertEqual(list(self.tmpdir.iterdir()), [])
 
     def test_listed_repositories_are_cloned_before_the_backup_files_land_in_them(self):
@@ -641,11 +659,32 @@ class SecretValues(unittest.TestCase):
         })
         self.assertNotIn(t[2], self.n.text('  db.pw: ' + t[2]))
 
+    def test_a_secret_word_and_a_top_level_domain_alone_are_a_setting(self):
+        # a secret word first and a TLD-like word last, with no registrable name between: not a host name
+        for key in ('token.app', 'secret.dev', 'password.io', 'auth.co', 'pin.app', 'secret.live', 'pass.me',
+                    'key.id', 'dbPass.io', 'token.co.uk', 'auth.com.tw'):
+            with self.subTest(key=key):
+                self.assertFalse(neutralize.host_name_key(key))
+                self.assertTrue(neutralize.secret_key(key))
+        t = [secrets.token_hex(8) for _ in range(5)]
+        self.check({  # the key itself reads like a domain, so the domain rule rewrites it too
+            '  token.app: ' + t[0]: '  <domain>: <redacted>',
+            'secret.dev=' + t[1]: '<domain>=<redacted>',
+            '  password.io: "' + t[2] + '"': '  <domain>: "<redacted>"',
+            '  auth.co: 4711': '  <domain>: <redacted>',
+            '  pin.app: 1234': '  <domain>: <redacted>',
+            # shaped like a host name, but only an address or a port is kept under such a key
+            '  password.reset.app: ' + t[3]: '  <domain>: <redacted>',
+            '  auth.client.id: ' + t[4]: '  <domain>: <redacted>',
+            '  auth.example.com: backend7': '  auth.example.com: <redacted>',
+            '  auth.example.com: 70000': '  auth.example.com: <redacted>',
+        })
+
     def test_host_names_in_the_place_of_a_key_keep_their_values(self):
         for key in ('auth.example.com', 'token.example.org', 'pat.example.net', 'auth.' + DEPLOY,
-                    'API-KEY.Example.COM'):
+                    'API-KEY.Example.COM', 'token.example.co.uk', 'secret.example.io'):
             with self.subTest(key=key):
-                self.assertFalse(neutralize.secret_key(key))
+                self.assertTrue(neutralize.host_name_key(key))
         lan = dotted(('192', '168', '77', '40'))
         self.check({
             '      - "auth.example.com:' + lan + '"': '      - "auth.example.com:192.0.2.100"',
@@ -653,11 +692,33 @@ class SecretValues(unittest.TestCase):
             'podman run --add-host=pat.example.net:' + lan + ' img':
                 'podman run --add-host=pat.example.net:192.0.2.100 img',
             'proxy auth.' + DEPLOY + ':443': 'proxy <domain>:443',
+            '  token.example.co.uk: ' + lan: '  <domain>: 192.0.2.100',
+            'secret.example.io:8443 {': '<domain>:8443 {',
         })
 
     def test_private_key_blocks_are_masked(self):
         begin, end = '-----BEGIN ' + 'OPENSSH PRIVATE' + ' KEY-----', '-----END ' + 'OPENSSH PRIVATE' + ' KEY-----'
         self.check({begin + '\n' + secrets.token_urlsafe(24) + '\n' + end: begin + '\n<redacted>\n' + end})
+
+
+class ConfiguredNames(unittest.TestCase):
+    def test_names_written_in_angle_brackets_are_replaced(self):
+        # lowercase letters and hyphens only, like many account names: such a <name> is not a placeholder
+        n = neutralize.Neutralizer(dict(EMPTY, users={'zeus'}, hosts={'kronos-box'}, extra={'acme', 'pq'}))
+        line = 'owner <zeus>, host <kronos-box>, nick <pq>, co <acme>, data <zeus-data>, plain zeus pq'
+        want = ('owner <<user>>, host <<host>>, nick <<redacted>>, co <<redacted>>, data <<user>-data>,'
+                ' plain <user> <redacted>')
+        self.assertEqual(n.text(line), want)
+        self.assertEqual(n.text(want), want)
+
+    def test_names_never_break_the_placeholders_of_this_flow(self):
+        own = ' '.join('<%s>' % word for word in neutralize.OWN_PLACEHOLDERS)
+        names = set(neutralize.OWN_PLACEHOLDERS) | {part for word in neutralize.OWN_PLACEHOLDERS
+                                                    for part in word.split('-')} | {'mail', 'chine', 'nnel'}
+        for name in sorted(names):
+            for kind in ('users', 'hosts', 'extra'):
+                with self.subTest(name=name, kind=kind):
+                    self.assertEqual(neutralize.Neutralizer(dict(EMPTY, **{kind: {name}})).text(own), own)
 
 
 if __name__ == '__main__':

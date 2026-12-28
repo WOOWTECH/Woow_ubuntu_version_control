@@ -13,7 +13,8 @@ Masked by default:
   e-mail addresses -> <email>
 Everywhere:
   values of keys named like PASSWORD, SECRET, TOKEN, *_KEY, AUTH, PAT -> <redacted>, dotted keys too
-    (spring.datasource.password, db.pw); a host name in the place of a key (auth.example.com:<address>) is not one
+    (spring.datasource.password, db.pw, token.app); under a host name in the place of a key
+    (auth.example.com:<address>, a site and its port) only an address or a port is kept
   Authorization/Bearer/Basic credentials, --token/--password/--api-key/--secret ... values, -u user:password
   URL passwords, query and fragment values and random-looking path segments
   JWTs, base64 JSON blobs, private key blocks, password hashes, known token formats (ghp_, github_pat_, sk- ...)
@@ -25,7 +26,8 @@ Read from this host at run time:
   the domains of the hostnames in ~/.cloudflared/config.yml -> <domain>, whatever their TLD;
   CAPTURE_REDACT (space-separated literals) -> <redacted>
   Names and literals shorter than 4 characters match whole words only; 1-character ones are not replaced
-  (a warning says so). Nothing is replaced inside a placeholder such as <machine-id>.
+  (a warning says so). Nothing is replaced inside this flow's own placeholders (<machine-id>, <tunnel-id> ...);
+  a name written in angle brackets is replaced like anywhere else (<name> -> <<user>>).
 Not caught (examples; this is why the diff needs a review):
   passwords behind options whose names do not say so (redis-server --requirepass, redis-cli -a, mysql -p,
   sshpass -p, docker login -p) or given as plain arguments (htpasswd -b <file> <user> <password>);
@@ -85,20 +87,28 @@ def secret_label(label):
 
 def host_name_key(key):
     """A host name in the place of a key (extra_hosts "auth.example.com:<address>", --add-host, a site and its
-    port), not a setting: two labels or more, a known top-level domain last and no secret word after the first
-    label. Dotted settings such as spring.datasource.password, db.pw or traefik...basicauth.users do not pass."""
+    port), not a setting: two labels or more, a known top-level domain last, no secret word after the first label,
+    and after a secret word in the first label a registrable name (auth.example.com, token.example.co.uk).
+    Dotted settings such as spring.datasource.password, db.pw, traefik...basicauth.users, token.app, secret.dev,
+    password.io, auth.co or token.co.uk do not pass. Even under a key that passes, literal() keeps only an
+    address or a port: password.reset.app has the same shape as auth.example.com."""
     if not FQDN_KEY.fullmatch(key):
         return False
-    labels = key.lower().split('.')
-    if labels[-1] not in GTLDS and (labels[-1] not in CCTLDS or labels[-1] in NOT_TLDS):
+    labels = key.split('.')
+    lower = [label.lower() for label in labels]
+    if lower[-1] not in GTLDS and (lower[-1] not in CCTLDS or lower[-1] in NOT_TLDS):
         return False
-    return not any(secret_label(label) for label in labels[1:])
+    if any(secret_label(label) for label in labels[1:]):
+        return False
+    if secret_label(labels[0]):
+        rest = lower[1:]
+        if len(rest) < 2 or (len(rest) == 2 and len(rest[1]) == 2 and rest[0] in SECOND_LEVEL):
+            return False
+    return True
 
 
 def secret_key(key):
-    if key.lower() in NOT_SECRET_KEYS or host_name_key(key):
-        return False
-    return secret_label(key)
+    return key.lower() not in NOT_SECRET_KEYS and secret_label(key)
 
 
 def harmless_key(key):
@@ -113,6 +123,7 @@ _PATH_ITEM = r'(?:~|\.{1,2}|%[A-Za-z]|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)?/[^\s:@?#,
 PATH_VALUE = re.compile(_PATH_ITEM + r'(?::' + _PATH_ITEM + r')*')
 NUMBER = re.compile(r'[+-]?\d{1,8}(?:\.\d+)?(?:[kKmMgGtT]i?[bB]?|ms|[smhd%])?')
 VERSION = re.compile(r'v?\d+(?:\.\d+){1,3}(?:[-+][0-9A-Za-z.-]{1,20})?')
+PORT = re.compile(r'[1-9][0-9]{0,4}')
 REF = re.compile(r'\$\{(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?[-=?+])(?P<arg>[^}]*))?\}'
                  r'|\$(?P<bare>[A-Za-z_][A-Za-z0-9_]*)')
 URL_VALUE = re.compile(r'[a-z][a-z0-9+.-]*://\S*', re.I)
@@ -161,6 +172,12 @@ def literal(key, value):
         return value
     if all(URL_VALUE.fullmatch(item) for item in value.split(',')):
         return value  # sanitized by the URL pass
+    if host_name_key(key):  # extra_hosts "auth.example.com:<address>", --add-host, a site and its port
+        ip = address(value)
+        if ip is not None:
+            return value if not ip.is_global else R
+        if PORT.fullmatch(value) and int(value) <= 65535:
+            return value
     if not secret_key(key):
         ip = address(value)
         if ip is not None:
@@ -411,12 +428,17 @@ def literal_pattern(value):
     return re.compile(re.escape(value), re.I) if len(value) >= 4 else bounded(value)
 
 
-OWN_PLACEHOLDER = re.compile('(' + PLACEHOLDERS.pattern + ')')
+# The placeholders this capture flow writes itself (this file and lib/inventory-cloudflared.sh). It is a fixed
+# list on purpose: any other <word> may hold a configured name (owner <name>) and is replaced like plain text.
+OWN_PLACEHOLDERS = ('redacted', 'user', 'host', 'machine-id', 'uuid', 'domain', 'email', 'tailnet-name',
+                    'private-address', 'tunnel-id')
+OWN_PLACEHOLDER = re.compile('(<(?:' + '|'.join(OWN_PLACEHOLDERS) + ')>)')
 
 
 def outside_placeholders(pattern, replacement, text):
-    """pattern.sub() that leaves the placeholders already written alone: a short name such as "id" must not
-    turn <machine-id> into <machine-<user>>."""
+    """pattern.sub() that leaves this flow's own placeholders alone: a short name such as "id" must not turn
+    <machine-id> into <machine-<user>>. A user, host or CAPTURE_REDACT name in angle brackets is still replaced:
+    <name> becomes <<user>>."""
     parts = OWN_PLACEHOLDER.split(text)
     return ''.join(part if i % 2 else pattern.sub(replacement, part) for i, part in enumerate(parts))
 

@@ -23,7 +23,8 @@ export HOST=1-N100-second-host
 不保證完整，例如抓不到 `redis-server --requirepass`、`redis-cli -a`、`mysql -p` 這類參數後的密碼（完整
 例子見 [README](README.md)）：capture 的結果要逐行檢查 `git diff` 才能 commit。`restore.sh` 不會用 repo 的
 副本覆蓋已安裝的 systemd unit（backup tar 還原的或原本就有的）；repo 中仍含占位字的 unit 不安裝，腳本最後
-列出它們並以狀態 4 結束，請從原主機的私人備份取回。
+列出它們並以狀態 4 結束，請從原主機的私人備份取回。狀態 4 是刻意的非零結束（拒絕把還原當成已完成），
+不是要「修好再繼續」的腳本錯誤，作法見 Step 4。
 
 ---
 
@@ -90,11 +91,14 @@ bash scripts/restore.sh $HOST
 1. Preflight（`podman`, `podman-compose`, `zstd` etc.）
 2. 校驗 `/tmp/backup-$HOST.tar.zst` sha256
 3. 先依 install-list.md 的 repo 列把各 repo `git clone` 回原路徑（已有檔案但沒有 `.git` 的資料夾不動，
-   只提示），再解開 tar，把 `~/.config/systemd/user/`、`~/.cloudflared/`、`~/ha-config/`、
-   `~/matter-server-data/`、各服務 `.env` 復原
+   只提示；資料夾沒有 install-list.md 時提示後不 clone，繼續下一步），再解開 tar，把
+   `~/.config/systemd/user/`、`~/.cloudflared/`、`~/ha-config/`、`~/matter-server-data/`、各服務 `.env` 復原
 4. 匯入 podman volumes（來自 tar 內 `podman-volumes/*.tar`）
 5. 按順序 `podman-compose up -d`（cf-tunnel → webgui → immich → n8n → ha-mcp → hermes → vibe-kanban）
 6. `systemctl --user enable` unit：已安裝的不覆蓋，repo 中仍含占位字的不安裝（最後列出，狀態 4）
+
+以狀態 4 結束是刻意的：還原尚未完成。停下來向使用者取得原主機私人備份裡的那些 unit（腳本已列出），放進
+`~/.config/systemd/user/`，執行 `systemctl --user daemon-reload` 並 enable 後，再進 Step 5。
 
 ---
 
