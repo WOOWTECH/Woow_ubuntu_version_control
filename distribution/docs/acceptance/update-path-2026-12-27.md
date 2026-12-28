@@ -10,10 +10,14 @@ new one-command pin refresh; the whole path was run again each time (see
 [Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28) and
 [Cockpit release 2026.12.28.1](#cockpit-release-202612281-2026-12-28)).
 
-**Result: the procedure works, with two product problems: EMQX step 2 (a client that connects while the old broker
-stops gets its password written to the journal, and `upgrade.sh` then rolls the update back) and Nextcloud step 3
-(`install.sh` can exit 1 without a message while the Nextcloud app stalls for 20 to 40 s after its restart of Office
-and the gateway: 1 of 3 full runs with 2026.12.28.1, and 1 of 35 such restarts in CI in all).** Six full runs passed
+**Result (2026-12-28, [package candidates](#package-candidates-2026-12-28)): the procedure works, and the two product
+problems these runs found are fixed in the packages: with EMQX PR #24 (merged into main on 2026-12-28) and Nextcloud
+PR #17 (a draft that waits for the owner), the whole path passed 6 of 6 times on fresh runners, with no password in
+any log, no accepted bad login, no stop of `install.sh` and the bridge's MAC address kept in every step 3.** Before the
+fixes: EMQX step 2 (a client that connects while the old broker stops gets its password written to the journal, and
+`upgrade.sh` then rolls the update back) and Nextcloud step 3 (`install.sh` can exit 1 without a message while the
+Nextcloud app stalls for 20 to 40 s after its restart of Office and the gateway: 1 of 3 full runs with 2026.12.28.1,
+and 1 of 35 such restarts in CI in all). Six full runs passed
 every check: three with Cockpit 2026.12.27.1, the last of them after a fix round of the harness (see
 [Fix round](#fix-round-2026-12-28)), one with Cockpit 2026.12.27.2 (see
 [Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28)) and two with Cockpit 2026.12.28.1 (see
@@ -25,7 +29,8 @@ separate job reproduced it on the first restart, in six runs (see
 
 | | |
 | --- | --- |
-| Latest full run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>, commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c` (Cockpit 2026.12.28.1, the [second fix round](#second-fix-round-2026-12-28)): 217 checks, 204 passed, 0 failed, 13 recorded for information |
+| Package candidates run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200>, commit `15d0e712f16b7efcd82c4f4b991085c3ce01487d`: 6 samples of the whole path, each 244 checks, 227 passed, 0 failed, 17 recorded; the reproduction job 42 passed, 0 failed; EMQX = `refs/pull/24/merge` `76e3df83` (now main `cdc90363`, the same tree), Nextcloud = `refs/pull/17/merge` `3fac49c1` (see [Package candidates](#package-candidates-2026-12-28)) |
+| Latest full run before the candidates | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>, commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c` (Cockpit 2026.12.28.1, the [second fix round](#second-fix-round-2026-12-28)): 217 checks, 204 passed, 0 failed, 13 recorded for information |
 | Earlier full run (Cockpit 2026.12.28.1) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>, commit `b69a7c4`: 215 checks, 204 passed, 0 failed, 11 recorded |
 | Nextcloud step-3 measurement | job `measure-nextcloud-stall` of run 52172716787 (12 `install.sh` runs) and run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288>, commit `42bba68` (16 runs and a forced stop; the other jobs skipped on purpose): passed, 39 checks each |
 | Earlier full run (Cockpit 2026.12.27.2) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489>, commit `f30452a`: 213 checks, 203 passed, 0 failed, 10 recorded |
@@ -33,7 +38,7 @@ separate job reproduced it on the first restart, in six runs (see
 | EMQX finding | run <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081> (commit `72179e3`) failed in step 2; reproduced by job `repro-emqx-password-log` of runs 52130839828, 52137807532, 52145126489, 52161599630, 52164090132 and 52172716787 |
 | Workflow | `.github/workflows/update-path-e2e.yml`, harness `distribution/ci/update-path/` (branch `feat/update-path-e2e-20261227`) |
 | Runner | GitHub-hosted `ubuntu-24.04`: Ubuntu 24.04.5, 4 CPUs, 16 GB, systemd 255, podman 4.9.3 (aardvark-dns 1.4.0-5, netavark 1.4.0-4); kernel 7.0.0-1020-azure (runs 52130839828, 52145126489 and 52164090132, both measurement jobs), 7.0.0-1018-aws (runs 52137807532, 52161599630 and 52172716787) |
-| EMQX main at run time | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5` (all runs) |
+| EMQX main at run time | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5` (all runs up to 52175936288); the candidates run tested `refs/pull/24/merge` `76e3df8322894b4a8f8a1bd967e93272d0109ad9` instead, the tree of main `cdc9036307f7` after the merge |
 | Owner block | `distribution/ci/update-path/owner-sudo-step.sh`, sha256 `845cd08909ec3cd93757d1c5e9e186228fe8df6c50e350e0dcbf02051c10cc44` since `1e93348` (Cockpit 2026.12.28.1, the same bytes as the block in the owner's instructions); `d87dcb1764a624d92c11c04e3ac313862d6f77cc383c4a762bf57a3205f9c932` in run 52145126489 (Cockpit 2026.12.27.2); `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8` in the runs before (Cockpit 2026.12.27.1) |
 | Cockpit release in the owner block | 2026.12.28.1: commit `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45` (main's merge of Woow_cockpit PR #60), tree `902bcf94deb8a1aa1659a903dbed33319f508887`, since run 52161599630; 2026.12.27.2 (`f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e`, tree `7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a`) in run 52145126489; 2026.12.27.1 (`f6f74cd53efb1f6603b0c501944d1bd17eb8c0df`, tree `74f6515661970aa9872733d83fa00e23c4dc6d97`) in the runs before |
 
@@ -458,6 +463,81 @@ without a message, and in run 52164090132 the app stalled for 20 s without conse
 - The measurement job's workflow step is still named "install.sh 12 times"; it runs 16 since `42bba68` (renaming it
   would start another run).
 
+## Package candidates (2026-12-28)
+
+Both product problems are fixed in the packages, by two pull requests that waited for the owner when this run
+started: Woow_podman_emqx PR #24 (main + the start gate of the MQTT listeners; it brings PR #23 into main) and
+Woow_podman_nextcloud PR #17 (maint/image-v1 + the bridge MAC pin, the wait after restarts and occ calls retried with
+their error shown; draft). Commit `15d0e71` points steps 2 and 3 at them: the job `candidates` resolves both pull
+request merge refs once per run (commit, tree, parents, product paths) and every job tests those commits. Update-path
+run [52207324200](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200) ran the whole path
+6 times, each on a fresh runner (at most 2 at a time), plus the EMQX reproduction job and a job that puts every sample
+into one table: **all 6 samples and the reproduction job passed** (244 checks per sample: 227 passed, 0 failed, 17
+recorded). The table job's own verdict was PASS; only its last step failed: PR #24 was merged during the run (02:50
+UTC), GitHub dropped its merge ref, and the comparison treated the missing ref as an error. Commit `df03744` (no
+workflow run, `[skip ci]`) makes it take the base branch head of a merged pull request; its live comparison afterwards
+confirmed both candidates (below). Step 1 (Cockpit 2026.12.28.1, the owner block, sha256 `845cd089...`) did not change and passed in
+every sample.
+
+| Candidate | Tested commit | Tree | Parents | Now (02:57 UTC) |
+| --- | --- | --- | --- | --- |
+| EMQX: Woow_podman_emqx `refs/pull/24/merge` | `76e3df8322894b4a8f8a1bd967e93272d0109ad9` | `ba1f9c4d0ddba55d4d879cebf3f4e581994ee2f3` | main `acb6b232` + PR head `c00b7523` | **merged**: main `cdc9036307f7344c97ad962ecc50d662c9e856e5`, the same tree |
+| Nextcloud: Woow_podman_nextcloud `refs/pull/17/merge` | `3fac49c1d91f2da095d0ebfdf687eb41d5c36401` | `51ca9a674f7a44c56520774d16d4c7252d95d4dc` | maint/image-v1 `5fc9e732` + PR head `ec25659c` | still open (draft); the merge ref is the same commit |
+
+Product paths (what an install runs or installs) of the tested commits, the same now: EMQX `scripts`
+`1dd3ee37c154`, `quadlet` `250dcb77021d`, `config` `892c5ef2ea50` (no `systemd`, no `Containerfile`); Nextcloud
+`scripts` `1925904e9a34`, `quadlet` `b4cd2e0ea814`, `systemd` `0c94956082d3`, `config` `79788d5453a7`, `Containerfile`
+`e0bb3de996e5`. The Nextcloud merge ref moved once before this run (the other lane merged maint/image-v1 into PR #17
+and changed its CI and README): its product paths stayed the same as those of the earlier merge ref `32a6b5dd`.
+
+| Sample (kernel) | Step 2 MQTT connect / steady client / dashboard (s) | Settings save (s) | Start gate opened after (s) | Passwords found | Bad logins accepted / tried | Step 3 `install.sh` | status.php / Collabora (s) | Bridge MAC | An unfixed bridge would have moved |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 (aws) | 4.75 / 4.02 / 5.50 | 4.75 / 4.87 / 5.50 | 3.2, 3.1 | 0 | 0 / 1347 | exit 0, no retry | 0.50 / 2.0 | kept, fixed after | yes |
+| 2 (azure) | 5.75 / 5.44 / 6.75 | 6.50 / 5.91 / 7.50 | 3.9, 4.7 | 0 | 0 / 989 | exit 0, no retry | 1.25 / 4.5 | kept, fixed after | no |
+| 3 (azure) | 4.75 / 4.54 / 5.50 | 4.75 / 4.55 / 5.75 | 3.2, 3.1 | 0 | 0 / 946 | exit 0, no retry | 0.50 / 4.0 | kept, fixed after | no |
+| 4 (azure) | 4.75 / 4.20 / 5.75 | 5.00 / 4.25 / 6.00 | 3.2, 3.2 | 0 | 0 / 973 | exit 0, no retry | 0.50 / 4.0 | kept, fixed after | yes |
+| 5 (aws) | 4.75 / 4.64 / 5.50 | 4.75 / 4.81 / 5.50 | 3.2, 3.2 | 0 | 0 / 932 | exit 0, no retry | 0.50 / 2.0 | kept, fixed after | no |
+| 6 (azure) | 5.00 / 4.22 / 5.75 | 6.50 / 6.19 / 7.50 | 3.2, 4.7 | 0 | 0 / 983 | exit 0, no retry | 0.50 / 4.5 | kept, fixed after | yes |
+
+- **Step 2, EMQX (6 of 6):** the dry run printed exactly the predicted lines (the rehearsed ones plus
+  `[dry-run] would write ~/.config/emqx/listener-gate.sh` and `changed: emqx.container config/listener-gate.sh`);
+  `upgrade.sh` completed (full smoke 16 passed, 0 failed); its A8 counted the journal since `upgrade.sh` started. Per
+  broker start (the upgrade and the Cockpit settings save): the gate's journal lines show one gate start and one open
+  "authentication and authorization are ready: opened the MQTT listeners" 3.1-4.7 s after the start, no ERROR; the
+  broker's hooks afterwards: the authenticate hook of `emqx_authn_chains` and the authorize hook of `emqx_authz` in
+  place, their deny hooks gone, an authenticator configured, `boot_modules` back to the default, `tcp:default`
+  running; `NRestarts` 0. The MQTT and dashboard passwords were counted (never shown) in every journal since each step
+  started, in the whole journal at the end and in the broker's container log: 0 everywhere. A bad-login probe (the
+  right user with a wrong password, no credentials, an unknown user, every 0.25 s from the probes start to the end):
+  6170 attempts, 0 accepted, 5920 refused (the rest met the closed listeners during the restarts). Units restarted:
+  `emqx.service` and `emqx-entrance.service` only, as before.
+- **Client gap per restart is about 1-2 s longer than before** (MQTT connect 4.75-6.50 s, steady client 4.02-6.19 s,
+  dashboard 5.50-7.50 s over the 12 restarts, against 3.5-4.25 s, 2.9-4.44 s and 4.0-4.75 s in the last two runs with
+  main 25a2352, 52164090132 and 52172716787): the listeners close before the broker stops and open only once
+  authentication and authorization are ready.
+- **Step 3, Nextcloud (6 of 6):** the dry run printed exactly the predicted lines (`changed: nextcloud-gateway.container
+  nextcloud-office.container`, both `would write` lines, `would install ~/.config/nextcloud/gateway.conf`);
+  `install.sh` exited 0 at its first run in every sample (no stop at all, so no silent stop and no second run), no occ
+  call needed a retry, and it waited 5-6 s for the app (`occ status runs (two checks in a row)`). The bridge of
+  `nextcloud-network`, polled every 0.1 s inside the rootless network namespace, kept its MAC address in all 6 samples
+  (`addr_assign_type` 1 before, 3 after); both `install.sh` and the gateway's start logged the pin of that address. In
+  3 of the 6 samples the restart would have moved a bridge without the fix (its lowest port address differed from the
+  bridge's at the end). status.php was unreachable for 0.50-1.25 s (the gateway restart; the stall of the earlier runs,
+  14-38 s, did not occur), Collabora discovery 2.0-4.5 s; nextcloud-app was not restarted; Office edit test and the
+  gateway codes (200 200 404 404 404 404) passed.
+- **Reproduction job:** the control with the installed 937ab4b1 reproduced the finding again (the password in 149
+  journal lines on restart 1; its smoke test failed A8) and showed the boot window: 11 of 50 bad logins were accepted
+  while it restarted. Then, on that machine and under the same load of 8 clients connecting as fast as they can, the
+  EMQX candidate: `upgrade.sh` passed (full smoke 16 passed, 0 failed; A8 reported the control's password as one of an
+  earlier broker run, not counted), then 5 restarts: the gate opened at all 6 starts (5.0-5.2 s after the start), 0
+  errors, hooks as above, passwords 0, bad logins 1174 tried and 0 accepted, `NRestarts` 0, final smoke 16 passed, 0
+  failed. Client gap per start under that load: MQTT connect 7.0-9.8 s, steady client 6.95-7.33 s.
+- Plain-text count in the public job logs of this run (all 9 jobs): 0 lines shaped like the EMQX bootstrap user line
+  (counted, never printed).
+- Unit tests: 285 passed on `15d0e71` (distribution workflow, push and pull request). `df03744` adds 4 tests (28 in
+  `distribution/tests/test_update_path_candidates.py`, run once locally); the distribution workflow runs them on the
+  next documentation commit.
+
 ## Runner and reference machine: differences
 
 - A fresh GitHub VM, not the reference hardware; fresh installs of the start versions instead of a machine that
@@ -514,10 +594,12 @@ without a message, and in run 52164090132 the app stalled for 20 s without conse
 | [52164090132](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132) | `b69a7c4` | **passed**, all steps with Cockpit 2026.12.28.1 (`6c24bd78`); the reproduction job confirmed the EMQX finding again |
 | [52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) | `dbd8af8` | **passed**, all steps with Cockpit 2026.12.28.1 ([second fix round](#second-fix-round-2026-12-28): probes inside the Nextcloud app, `--check` exit 4); the reproduction job confirmed the EMQX finding again; the measurement job: 12 `install.sh` runs, 2 stalls of 22 s, none stopped |
 | [52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) | `42bba68` | measurement job only (`[measure-only]`): **passed**; 16 `install.sh` runs, 1 stall over 10 s, none stopped; the forced 30 s name-server stop did not stop `install.sh`, and the second `install.sh` ended healthy |
+| [52207324200](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200) | `15d0e71` | [package candidates](#package-candidates-2026-12-28) (EMQX `refs/pull/24/merge`, Nextcloud `refs/pull/17/merge`): **all 6 samples and the reproduction job passed**; the table job's verdict PASS, its last step (comparison with the merge refs) failed because PR #24 was merged during the run. `df03744` (`[skip ci]`, no run) fixes that step; its live comparison passed |
 
 Each run's artifact (logs and JSON only, kept 7 days) holds every check with its output, the probe logs, the owner
 terminal transcript and the owner block's log; the reproduction job's artifact is `repro-emqx-password-log`, the
-measurement job's `measure-nextcloud-stall`.
+measurement job's `measure-nextcloud-stall`; since the candidates run: `candidates`, `update-path-results-<n>` per
+sample and `update-path-aggregate` (the table).
 
 ## Not covered by these runs
 
@@ -530,7 +612,19 @@ measurement job's `measure-nextcloud-stall`.
 - A second `install.sh` right after a real step-3 stop like the one in run 52161599630: none of the 28 measured runs
   stopped, and the forced 30 s stop of the name server did not make `install.sh` stop. A second `install.sh` on the
   already updated system ran (healthy); see the [second fix round](#second-fix-round-2026-12-28).
-- Why replacing two containers on the Podman network makes the container name lookups fail for up to about 40 s.
+- Why replacing two containers on the Podman network makes the container name lookups fail for up to about 40 s
+  (answered after these runs by the Nextcloud package's CI: the bridge moves its MAC address; see
+  [Package candidates](#package-candidates-2026-12-28)).
 - If a release newer than 2026.12.28.1 exists when the owner approves: `refresh-cockpit-pin.py` in
   `distribution/ci/update-path/` moves the pins (or says what a person must read first), and a push runs this
   workflow again before the new block is handed out.
+- The commit that merging Nextcloud PR #17 will create: the candidates run tested its merge ref; the written procedure
+  checks the product paths of maint/image-v1 after the merge against the tested ones before step 3. EMQX main after
+  the merge of PR #24 (`cdc9036307f7`) has exactly the tested tree.
+- A stop of the fixed `install.sh`: none of the 6 step-3 samples stopped, no occ call needed a retry, so the retry and
+  the error output (shown in the Nextcloud package's own CI, PR #17) and the procedure's one-retry safety net did not
+  run here.
+- The Nextcloud package's own known limits of the pin (its README): at a start of the whole stack (boot) office can
+  join after the app with a lower address before the gateway starts; a restart of the gateway or office by hand on a
+  bridge that nothing has fixed yet. Neither is part of step 3.
+- The longer EMQX client gap (about 1-2 s) with real devices and their reconnect timing.

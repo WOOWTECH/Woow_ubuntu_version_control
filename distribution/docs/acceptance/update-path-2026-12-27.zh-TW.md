@@ -8,10 +8,12 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 （這次用新的一行指令更新固定版本），每次都把整條路徑再跑一次（見
 [Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28) 和 [Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)）。
 
-**結論：程序可行，但有兩個產品問題：EMQX 第 2 步（舊的 broker 停止時連進來的用戶端，密碼會被寫進 journal，
-`upgrade.sh` 因此把更新回退）和 Nextcloud 第 3 步（`install.sh` 重新啟動 Office 和閘道之後，Nextcloud 本體會停頓
-20 到 40 秒，這時 `install.sh` 可能沒有任何訊息就以結束碼 1 結束：用 2026.12.28.1 的 3 次完整執行裡有 1 次，CI 裡
-同樣的重新啟動總共 35 次裡有 1 次）。** 六次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後一次是在
+**結論（2026-12-28，[套件候選版](#套件候選版2026-12-28)）：程序可行，這幾次執行找到的兩個產品問題都已經在套件裡
+修好：用 EMQX PR #24（2026-12-28 已合併進 main）和 Nextcloud PR #17（草稿，等擁有者決定），整條路徑在全新的機器上
+6 次都通過，任何紀錄裡都沒有密碼、沒有錯誤登入被接受、`install.sh` 沒有停下來，每次第 3 步 bridge 的 MAC 位址都沒有
+變。** 修正之前：EMQX 第 2 步（舊的 broker 停止時連進來的用戶端，密碼會被寫進 journal，`upgrade.sh` 因此把更新回退）
+和 Nextcloud 第 3 步（`install.sh` 重新啟動 Office 和閘道之後，Nextcloud 本體會停頓 20 到 40 秒，這時 `install.sh`
+可能沒有任何訊息就以結束碼 1 結束：用 2026.12.28.1 的 3 次完整執行裡有 1 次，CI 裡同樣的重新啟動總共 35 次裡有 1 次）。 六次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後一次是在
 測試工具的修正回合之後，見[修正回合](#修正回合2026-12-28)），一次用 Cockpit 2026.12.27.2（見
 [Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)），兩次用 Cockpit 2026.12.28.1（見
 [Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)；用這一版的第一次執行停在 Nextcloud 那一步，說明也在那一節，
@@ -21,7 +23,8 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 
 | | |
 | --- | --- |
-| 最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>，commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c`（Cockpit 2026.12.28.1，[第二次修正回合](#第二次修正回合2026-12-28)）：217 項檢查，204 項通過、0 項失敗、13 項只記錄不判定 |
+| 套件候選版的執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200>，commit `15d0e712f16b7efcd82c4f4b991085c3ce01487d`：整條路徑 6 個樣本，每個 244 項檢查，227 項通過、0 項失敗、17 項只記錄；重現 job 42 項通過、0 項失敗；EMQX = `refs/pull/24/merge` `76e3df83`（現在是 main `cdc90363`，tree 相同），Nextcloud = `refs/pull/17/merge` `3fac49c1`（見[套件候選版](#套件候選版2026-12-28)） |
+| 候選版之前最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>，commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c`（Cockpit 2026.12.28.1，[第二次修正回合](#第二次修正回合2026-12-28)）：217 項檢查，204 項通過、0 項失敗、13 項只記錄不判定 |
 | 先前的完整執行（Cockpit 2026.12.28.1） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>，commit `b69a7c4`：215 項檢查，204 項通過、0 項失敗、11 項只記錄 |
 | Nextcloud 第 3 步的量測 | 執行 52172716787 的 `measure-nextcloud-stall` job（`install.sh` 跑 12 次）和執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288>，commit `42bba68`（跑 16 次再加一次刻意製造的停止；其他 job 刻意跳過）：都通過，各 39 項檢查 |
 | 先前的完整執行（Cockpit 2026.12.27.2） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52145126489>，commit `f30452a`：213 項檢查，203 項通過、0 項失敗、10 項只記錄 |
@@ -29,7 +32,7 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 | EMQX 的發現 | 執行 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52127384081>（commit `72179e3`）在第 2 步失敗；由執行 52130839828、52137807532、52145126489、52161599630、52164090132 和 52172716787 的 `repro-emqx-password-log` job 重現 |
 | Workflow | `.github/workflows/update-path-e2e.yml`，測試工具在 `distribution/ci/update-path/`（分支 `feat/update-path-e2e-20261227`） |
 | 執行機器 | GitHub 託管 `ubuntu-24.04`：Ubuntu 24.04.5、4 顆 CPU、16 GB、systemd 255、podman 4.9.3（aardvark-dns 1.4.0-5、netavark 1.4.0-4）；kernel 7.0.0-1020-azure（執行 52130839828、52145126489 和 52164090132，以及兩次量測 job）、7.0.0-1018-aws（執行 52137807532、52161599630 和 52172716787） |
-| 執行當下的 EMQX main | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5`（每一次都是） |
+| 執行當下的 EMQX main | `25a2352d24a7973b200a1abdfa431c87ecfe1fe5`（到 52175936288 為止每一次都是）；候選版的執行改測 `refs/pull/24/merge` `76e3df8322894b4a8f8a1bd967e93272d0109ad9`，也就是合併之後 main `cdc9036307f7` 的 tree |
 | 擁有者那段指令 | `distribution/ci/update-path/owner-sudo-step.sh`，從 `1e93348` 起 sha256 是 `845cd08909ec3cd93757d1c5e9e186228fe8df6c50e350e0dcbf02051c10cc44`（Cockpit 2026.12.28.1，和給擁有者的說明裡那段一模一樣）；執行 52145126489 是 `d87dcb1764a624d92c11c04e3ac313862d6f77cc383c4a762bf57a3205f9c932`（Cockpit 2026.12.27.2）；更早的執行是 `ec94d9391608ab51d95664ba3d1e51bdd960d39805a69328706f08ec92dc7dc8`（Cockpit 2026.12.27.1） |
 | 擁有者那段用的 Cockpit 發行版 | 從執行 52161599630 起是 2026.12.28.1：commit `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45`（main 合併 Woow_cockpit PR #60 的那個 commit），tree `902bcf94deb8a1aa1659a903dbed33319f508887`；執行 52145126489 是 2026.12.27.2（`f26173a7df1ebad0c0dcf7d224e0e3fa505f9d6e`，tree `7ad2f133b8514fe55cac2f3fcae879a74fcc3d6a`）；更早的執行是 2026.12.27.1（`f6f74cd53efb1f6603b0c501944d1bd17eb8c0df`，tree `74f6515661970aa9872733d83fa00e23c4dc6d97`） |
 
@@ -408,6 +411,74 @@ main 的 `upgrade.sh` 兩次都在 A8 失敗並回退；broker 一直是健康�
 - 這份紀錄和 PR 的結論都寫出兩個產品問題。
 - 量測 job 的 workflow 步驟名稱還寫著「install.sh 12 times」；從 `42bba68` 起實際跑 16 次（改名會再觸發一次執行）。
 
+## 套件候選版（2026-12-28）
+
+兩個產品問題都已經在套件裡修好，修正是兩個在這次執行開始時還在等擁有者的 pull request：Woow_podman_emqx PR #24
+（main 加上 MQTT listener 的啟動閘門；它把 PR #23 帶進 main）和 Woow_podman_nextcloud PR #17（maint/image-v1 加上固定
+bridge 的 MAC 位址、重新啟動後等 app 回應、occ 指令失敗會重試並印出錯誤；草稿）。Commit `15d0e71` 把第 2、3 步改成
+用它們：`candidates` 這個 job 每次執行只解析一次兩個 pull request 的合併參照（commit、tree、父 commit、產品路徑），
+每個 job 都測同一組 commit。更新路徑執行
+[52207324200](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200) 把整條路徑跑了 6 次，
+每次都在全新的機器上（最多同時 2 台），再加上 EMQX 重現 job 和一個把所有樣本整理成一張表的 job：**6 個樣本和重現
+job 全部通過**（每個樣本 244 項檢查：227 項通過、0 項失敗、17 項只記錄）。整理表的 job 自己的判定是 PASS，只有最後
+一步失敗：PR #24 在執行途中（02:50 UTC）被合併，GitHub 因此拿掉它的合併參照，比對那一步把找不到參照當成錯誤。
+Commit `df03744`（沒有跑 workflow，`[skip ci]`）讓它在 pull request 已合併時改用 base 分支的最新 commit；之後用它即時
+比對，兩個候選版都確認無誤（下面）。第 1 步（Cockpit 2026.12.28.1、擁有者那段，sha256 `845cd089...`）沒有改，每個
+樣本都再通過一次。
+
+| 候選版 | 測的 commit | Tree | 父 commit | 現在（02:57 UTC） |
+| --- | --- | --- | --- | --- |
+| EMQX：Woow_podman_emqx `refs/pull/24/merge` | `76e3df8322894b4a8f8a1bd967e93272d0109ad9` | `ba1f9c4d0ddba55d4d879cebf3f4e581994ee2f3` | main `acb6b232` + PR head `c00b7523` | **已合併**：main `cdc9036307f7344c97ad962ecc50d662c9e856e5`，tree 相同 |
+| Nextcloud：Woow_podman_nextcloud `refs/pull/17/merge` | `3fac49c1d91f2da095d0ebfdf687eb41d5c36401` | `51ca9a674f7a44c56520774d16d4c7252d95d4dc` | maint/image-v1 `5fc9e732` + PR head `ec25659c` | 還沒合併（草稿）；合併參照還是同一個 commit |
+
+測過的 commit 的產品路徑（安裝時會執行或裝上的檔案），現在也一樣：EMQX `scripts` `1dd3ee37c154`、`quadlet`
+`250dcb77021d`、`config` `892c5ef2ea50`（沒有 `systemd`、沒有 `Containerfile`）；Nextcloud `scripts` `1925904e9a34`、
+`quadlet` `b4cd2e0ea814`、`systemd` `0c94956082d3`、`config` `79788d5453a7`、`Containerfile` `e0bb3de996e5`。Nextcloud 的
+合併參照在這次執行之前變過一次（另一條線把 maint/image-v1 併進 PR #17，並改了它的 CI 和 README）：產品路徑和之前的
+合併參照 `32a6b5dd` 完全一樣。
+
+| 樣本（kernel） | 第 2 步 MQTT 連線 / 常駐用戶端 / 儀表板（秒） | 存設定（秒） | 啟動閘門開啟（啟動後秒數） | 找到的密碼 | 錯誤登入被接受 / 嘗試 | 第 3 步 `install.sh` | status.php / Collabora（秒） | Bridge MAC | 沒有修正時 bridge 會不會移動 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1（aws） | 4.75 / 4.02 / 5.50 | 4.75 / 4.87 / 5.50 | 3.2、3.1 | 0 | 0 / 1347 | 結束碼 0，沒有重試 | 0.50 / 2.0 | 不變，事後已固定 | 會 |
+| 2（azure） | 5.75 / 5.44 / 6.75 | 6.50 / 5.91 / 7.50 | 3.9、4.7 | 0 | 0 / 989 | 結束碼 0，沒有重試 | 1.25 / 4.5 | 不變，事後已固定 | 不會 |
+| 3（azure） | 4.75 / 4.54 / 5.50 | 4.75 / 4.55 / 5.75 | 3.2、3.1 | 0 | 0 / 946 | 結束碼 0，沒有重試 | 0.50 / 4.0 | 不變，事後已固定 | 不會 |
+| 4（azure） | 4.75 / 4.20 / 5.75 | 5.00 / 4.25 / 6.00 | 3.2、3.2 | 0 | 0 / 973 | 結束碼 0，沒有重試 | 0.50 / 4.0 | 不變，事後已固定 | 會 |
+| 5（aws） | 4.75 / 4.64 / 5.50 | 4.75 / 4.81 / 5.50 | 3.2、3.2 | 0 | 0 / 932 | 結束碼 0，沒有重試 | 0.50 / 2.0 | 不變，事後已固定 | 不會 |
+| 6（azure） | 5.00 / 4.22 / 5.75 | 6.50 / 6.19 / 7.50 | 3.2、4.7 | 0 | 0 / 983 | 結束碼 0，沒有重試 | 0.50 / 4.5 | 不變，事後已固定 | 會 |
+
+- **第 2 步 EMQX（6 次都通過）：** dry run 印出的正好是預測的那幾行（演練時的那幾行，再加上
+  `[dry-run] would write ~/.config/emqx/listener-gate.sh` 和 `changed: emqx.container config/listener-gate.sh`）；
+  `upgrade.sh` 完成（完整 smoke 16 項通過、0 項失敗）；它的 A8 從 `upgrade.sh` 開始時算起檢查 journal。每一次 broker
+  啟動（升級本身和透過 Cockpit 存設定）：閘門在 journal 裡的紀錄是啟動一次、開啟一次（「authentication and
+  authorization are ready: opened the MQTT listeners」，啟動後 3.1 到 4.7 秒），沒有 ERROR；之後 broker 的 hook：
+  `emqx_authn_chains` 的 authenticate hook 和 `emqx_authz` 的 authorize hook 都在、拒絕用的 deny hook 都已經拿掉、
+  有設定 authenticator、`boot_modules` 回到預設、`tcp:default` 在跑；`NRestarts` 是 0。MQTT 和儀表板的密碼在每一步
+  開始後的所有 journal、最後整份 journal 和 broker 的容器紀錄裡都數過（只數、不顯示）：全部是 0。錯誤登入探測（帳號對
+  但密碼錯、沒有帳密、不存在的帳號，從探測開始到最後每 0.25 秒一次）：6170 次，被接受 0 次，被拒絕 5920 次（其餘是
+  重新啟動時 listener 關著連不上）。重新啟動的只有 `emqx.service` 和 `emqx-entrance.service`，和以前一樣。
+- **每次重新啟動時用戶端斷線的時間比以前長大約 1 到 2 秒**（12 次重新啟動：MQTT 連線 4.75 到 6.50 秒、常駐用戶端
+  4.02 到 6.19 秒、儀表板 5.50 到 7.50 秒；用 main 25a2352 的最後兩次執行 52164090132 和 52172716787 是 3.5 到 4.25 秒、
+  2.9 到 4.44 秒、4.0 到 4.75 秒）：broker 停止前先關 listener，啟動後要等 authentication 和 authorization 都好了才開。
+- **第 3 步 Nextcloud（6 次都通過）：** dry run 印出的正好是預測的那幾行（`changed: nextcloud-gateway.container
+  nextcloud-office.container`、兩行 `would write`、`would install ~/.config/nextcloud/gateway.conf`）；每個樣本的
+  `install.sh` 第一次就以結束碼 0 結束（完全沒有停下來，所以沒有無聲的停止，也不用跑第二次），沒有任何 occ 指令需要
+  重試，它等 app 回應等了 5 到 6 秒（`occ status runs (two checks in a row)`）。`nextcloud-network` 的 bridge（在 rootless
+  網路命名空間裡每 0.1 秒看一次）在 6 個樣本裡 MAC 位址都沒有變（`addr_assign_type` 之前是 1、之後是 3）；`install.sh`
+  和閘道啟動時都記錄了固定這個位址。6 個樣本裡有 3 個，要是沒有這個修正，bridge 會被移到別的位址（結束時最低的連接埠
+  位址和 bridge 的不同）。status.php 連不上的時間是 0.50 到 1.25 秒（閘道重新啟動；以前那種 14 到 38 秒的停頓沒有
+  發生），Collabora discovery 是 2.0 到 4.5 秒；nextcloud-app 沒有重新啟動；Office 編輯測試和閘道回應碼（200 200 404
+  404 404 404）都通過。
+- **重現 job：** 對照組（裝著的 937ab4b1）又重現了問題（第 1 次重新啟動就有 149 行 journal 含密碼；它的 smoke 測試 A8
+  失敗），也看到了開機時的空窗：它重新啟動時 50 次錯誤登入裡有 11 次被接受。接著在同一台機器、同樣 8 個用戶端全速
+  連線的負載下跑 EMQX 候選版：`upgrade.sh` 通過（完整 smoke 16 項通過、0 項失敗；A8 把對照組留下的密碼當成先前 broker
+  執行留下的、不計入），再重新啟動 5 次：6 次啟動閘門都開啟（啟動後 5.0 到 5.2 秒），0 個錯誤，hook 同上，密碼 0，錯誤
+  登入 1174 次被接受 0 次，`NRestarts` 0，最後的 smoke 16 項通過、0 項失敗。這個負載下每次啟動的用戶端斷線時間：MQTT
+  連線 7.0 到 9.8 秒、常駐用戶端 6.95 到 7.33 秒。
+- 這次執行公開的 job 紀錄（全部 9 個 job）裡，長得像 EMQX bootstrap 使用者那一行的行數是 0（只數、不印出）。
+- 單元測試：`15d0e71` 上 285 項通過（distribution workflow，push 和 pull request 各一次）。`df03744` 加了 4 項（
+  `distribution/tests/test_update_path_candidates.py` 共 28 項，本機跑過一次）；下一次文件 commit 時 distribution
+  workflow 會跑它們。
+
 ## 測試機器和參考機器的差異
 
 - 全新的 GitHub 虛擬機器，不是參考機器的硬體；起點版本是全新安裝的，不是用了很久的機器；只有這個程序用到的
@@ -458,9 +529,11 @@ main 的 `upgrade.sh` 兩次都在 A8 失敗並回退；broker 一直是健康�
 | [52164090132](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132) | `b69a7c4` | **全部通過**，用 Cockpit 2026.12.28.1（`6c24bd78`）；重現 job 再次確認了 EMQX 的發現 |
 | [52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) | `dbd8af8` | **全部通過**，用 Cockpit 2026.12.28.1（[第二次修正回合](#第二次修正回合2026-12-28)：Nextcloud app 裡面的探測、`--check` 結束碼 4）；重現 job 再次確認了 EMQX 的發現；量測 job：`install.sh` 跑 12 次，停頓 2 次（各 22 秒），沒有一次停下來 |
 | [52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) | `42bba68` | 只跑量測 job（`[measure-only]`）：**通過**；`install.sh` 跑 16 次，超過 10 秒的停頓 1 次，沒有一次停下來；刻意把名稱伺服器停住 30 秒也沒有讓 `install.sh` 停下來，第二次 `install.sh` 結果健康 |
+| [52207324200](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200) | `15d0e71` | [套件候選版](#套件候選版2026-12-28)（EMQX `refs/pull/24/merge`、Nextcloud `refs/pull/17/merge`）：**6 個樣本和重現 job 全部通過**；整理表的 job 判定 PASS，最後一步（和合併參照比對）因為 PR #24 在執行途中被合併而失敗。`df03744`（`[skip ci]`，沒有跑）修好那一步；之後即時比對通過 |
 
 每一次執行的附件（只有紀錄和 JSON，保留 7 天）裡有每一項檢查和它的輸出、探測紀錄、擁有者終端機的完整畫面文字和
-擁有者那段的紀錄檔；重現 job 的附件叫 `repro-emqx-password-log`，量測 job 的叫 `measure-nextcloud-stall`。
+擁有者那段的紀錄檔；重現 job 的附件叫 `repro-emqx-password-log`，量測 job 的叫 `measure-nextcloud-stall`；從候選版
+的執行開始還有 `candidates`、每個樣本一個 `update-path-results-<n>`，以及 `update-path-aggregate`（那張整理表）。
 
 ## 這幾次執行沒有涵蓋的
 
@@ -472,6 +545,14 @@ main 的 `upgrade.sh` 兩次都在 A8 失敗並回退；broker 一直是健康�
 - 第 3 步像執行 52161599630 那樣真的停下來之後，馬上再跑一次 `install.sh`：量測的 28 次執行沒有一次停下來，刻意把
   名稱伺服器停住 30 秒也沒有讓 `install.sh` 停下來。在已經更新好的系統上再跑一次 `install.sh` 有跑過（結果健康），見
   [第二次修正回合](#第二次修正回合2026-12-28)。
-- 為什麼在 Podman 網路上換掉兩個容器，會讓容器名稱查詢失敗最長大約 40 秒。
+- 為什麼在 Podman 網路上換掉兩個容器，會讓容器名稱查詢失敗最長大約 40 秒（這幾次執行之後，Nextcloud 套件自己的 CI
+  找到了原因：bridge 的 MAC 位址會跟著移動；見[套件候選版](#套件候選版2026-12-28)）。
 - 如果擁有者同意時已經有比 2026.12.28.1 更新的發行版：用 `distribution/ci/update-path/` 裡的 `refresh-cockpit-pin.py`
   換固定版本（或由它說明哪些改動要先有人讀過），推上去讓這個 workflow 重新跑過，才把新的那段交出去。
+- 合併 Nextcloud PR #17 之後產生的那個 commit：候選版的執行測的是它的合併參照；書面程序在第 3 步之前會先比對合併後
+  maint/image-v1 的產品路徑和測過的一不一樣。EMQX 合併 PR #24 之後的 main（`cdc9036307f7`）tree 和測過的完全相同。
+- 修正後的 `install.sh` 停下來的情況：6 個第 3 步樣本沒有一個停下來，也沒有任何 occ 指令需要重試，所以重試、錯誤輸出
+  （Nextcloud 套件自己的 CI，PR #17，有測過）和程序裡「再跑一次」的保險都沒有在這裡跑到。
+- Nextcloud 套件自己寫明的固定位址限制（它的 README）：整個服務一起啟動（開機）時，閘道啟動前 office 可能在 app
+  之後用較低的位址加入；在還沒有被固定過的 bridge 上手動重新啟動閘道或 office。這兩種都不是第 3 步。
+- EMQX 斷線時間變長（大約 1 到 2 秒）對真實裝置和它們重新連線時機的影響。
