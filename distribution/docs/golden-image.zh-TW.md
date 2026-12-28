@@ -91,6 +91,25 @@ LVM、加密、NTFS、exFAT、看不出內容的）都沒辦法不帶著刪掉�
 | 3 | 把安裝拆成「做母片時」和「新機器第一次開機時」兩段 | 這次的程式就是做這件事；還要在備用 N100 上實際跑過才算數 |
 | 4 | 真的做出母片，燒到第二台 N100 測試 | 等第 2、3 階段完成後，照驗收清單逐項做 |
 
+## 母片裡的五個「建置元件」
+
+版本清單裡有幾個程式不是用一般的應用程式安裝步驟（`release-apps`）裝的，叫做「建置元件」。
+做母片時每個元件一個步驟（`component-<名稱>`），由 `woow-release.py components` 安裝：
+程式來自版本清單固定的 commit，映像來自版本清單固定的映像（核對內容編號），服務檔固定成 `Pull=never`
+（開機時不會去網路下載）。每台機器自己的資料（token、帳號、通道憑證）都不會放進母片。
+
+| 元件 | 母片裡裝成什麼樣子 | 每台機器自己做的事 |
+| --- | --- | --- |
+| `mcp-edge`（MCP 入口） | 用套件自己的安裝程式裝好、在跑 | 入口本身不存 token：網址 `/<產品>/private_<token>/mcp` 裡的 token 是每個 MCP 產品自己的，產品在新機器第一次啟動時自己產生。清場會刪掉入口的設定檔，第一次開機重裝；接著 `mcp-edge-tokens` 這一步確認每個 MCP 產品都已產生自己的 token，只記錄加鹽後的指紋（不記 token 本身）；如果和做母片那台的一樣，第一次開機會停下來 |
+| `hc-watchdog`（健康檢查看門狗） | 用套件自己的安裝程式裝好，定時器和路徑監看都啟用，不加閘門 | 不用做什麼；清場會刪掉做母片時留下的事件紀錄 |
+| `headscale-ngrok` | 用套件自己的產生程式產生服務檔，加上帳號閘門，不啟動 | 用這台自己的 ngrok 帳號：用套件的 `scripts/set-ngrok-token.sh` 存 token、設 `HEADSCALE_NGROK_ENABLED=true`、建立 `~/.config/woow-image/accounts/headscale-ngrok.ready`、再跑套件的 `scripts/install.sh` |
+| `apporo-ingress`（Apporo 入口） | 通道程式 `apporo-cockpit-tunnel` 裝好、加上帳號閘門，不啟動（參考機上的服務檔沒有上游範本，所以用這個專案審查過的 `overlays/apporo-cockpit-tunnel.container`） | 把這台自己的 Apporo 通道 token 放進 `~/.config/apporo-cockpit-tunnel/token`，再建立 `apporo-tunnel.ready`；Apporo 手機版（`apporo-cockpit-pwa`）要用這台自己的網址和 Pi 入口，所以由每台機器用 `parallel-ingress.py` 自己裝（映像已經在母片裡） |
+| `woowtechbot` | 只有材料裡有它的私有映像時才裝（沒有時記錄 `not-in-materials`）；連同 Cockpit 頁面 | 第一次開機產生新的設定和資料；不會帶著做母片那台的 Google 登入。母片裡有它時就是「**只限內部**」：安裝紀錄、`image.json`、清場紀錄都會標記，翻模和燒錄時會印出 `INTERNAL-ONLY`。公開的 CI 絕不建置、下載或複製它 |
+
+需要帳號的服務，安裝時會先放好和清場程式一樣的帳號閘門檔，再放服務檔，所以沒有 `.ready` 檔時絕不會啟動。
+`verify.py` 會分別檢查每個元件（驗收清單 B11 到 B15、H15、H20）；在 GitHub 上的虛擬機測試（第 2 段）
+會裝前四個元件（Apporo 通道的映像是私有的，會註明不在 CI 範圍）。
+
 ## 誰做什麼
 
 | 誰 | 做什麼 |

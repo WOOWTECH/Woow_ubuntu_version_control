@@ -364,7 +364,9 @@ differ.
   takes the brand as an input:
   `--brand <name> --brand-lock 2026.12.27-rc1-dual-brand.json`.
 - Authorized materials for the 21 private images. `materials.json` for this
-  release is written when they are exported.
+  release is written when they are exported. woowtechbot's archive is optional:
+  without it the build leaves woowtechbot out and the image is not marked
+  INTERNAL-ONLY for it; with it the image is INTERNAL-ONLY.
 - Tailscale 1.104.5 and RustDesk 1.5.1, each checked against the sha256 above.
 - Node.js 20 (nodejs 20.20.2-1nodesource1), checked against the sha256 above.
 - Nothing for the host-local edits: the build does not re-apply them (status
@@ -383,13 +385,21 @@ from the committed lockfiles in [native-clis/](native-clis/) (Claude Code
 2.1.346, Codex 0.177.4); `remote-tailscale`, `remote-rustdesk` and
 `vendor-nodejs` install the versions above after checking size and sha256; the
 Pi entrance follows the upstream `deploy.py` modes, and both modes can be
-installed. Still open:
+installed; the five build components (woowtechbot, MCP edge, watchdog, Headscale
+ngrok, Apporo ingress) are real steps (`woow-release.py components`, build-plan
+steps `component-*`; [golden-image.md](../../docs/golden-image.md#build-components)).
+Still open:
 
-- `distribution/image/build-plan.json` steps marked `pending-new-lock`
-  (woowtechbot, MCP edge, watchdog, Headscale ngrok, Apporo ingress).
-- `materials.json` for the private images.
-- The source overlays and smoke checks were written against the
-  2026.11.15-rc1 commits; the first build-machine run checks them against these.
+- `materials.json` for the private images (woowtechbot is installed only when
+  the authorized materials include its image, and then marks the image
+  INTERNAL-ONLY).
+- The source overlays of `woow-release.py` (`patch_first_boot` with the
+  Nextcloud backup overlay, `patch_images` on the component sources, the
+  Headscale ngrok render) are checked against the commits this lock pins by
+  `distribution/tests/test_pinned_sources.py` (`distribution.yml` fetches them
+  and makes those tests required); the smoke checks and the components that
+  need private images (the MCP products behind the edge, woowtechbot, the Apporo
+  tunnel) run for real only on the first build machine.
 - RustDesk's display on delivered devices (see above).
 
 ## How to re-check

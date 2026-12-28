@@ -281,7 +281,9 @@ class Installers(Home):
         self.assertEqual(render[3], str(home / '.config/headscale/headscale.env'))
 
     def test_the_apporo_tunnel_is_the_reviewed_overlay_on_the_locked_image_and_gated_without_a_token(self):
-        self.addCleanup(os.umask, os.umask(0o022))  # the folder's mode must come from the step, not the umask
+        # a folder left open by an earlier install: the step makes it private (whatever the umask or a default ACL)
+        r.APPORO_TUNNEL_DIR.mkdir(parents=True)
+        r.APPORO_TUNNEL_DIR.chmod(0o755)
         first, second, third = self.image(present=False)
         with first, second, third, open(os.devnull, 'w') as log:
             state = r.component_apporo_ingress(log, public_only=True)
@@ -304,7 +306,12 @@ class Installers(Home):
             r.component_apporo_ingress(log)
 
     def test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt(self):
-        self.addCleanup(os.umask, os.umask(0o022))  # the receipt's mode must come from the step, not the umask
+        # a receipt folder and file left open by an earlier install: the step makes them private
+        receipt = Path(self.tmp.name) / '.local/state/woow-quadlet/woowtechbot/verified-images' / BOT['image_id']
+        receipt.parent.mkdir(parents=True)
+        receipt.parent.chmod(0o755)
+        receipt.write_text('old\n')
+        receipt.chmod(0o644)
         repo = r.SOURCES / 'Woow_podman_woowtechbot'
         (repo / 'scripts').mkdir(parents=True)
         (repo / 'scripts/install.sh').write_text(WTB_INSTALL)
@@ -323,7 +330,6 @@ class Installers(Home):
         script = (repo / 'scripts/install.sh').read_text()
         self.assertIn('podman image exists "$WTB_IMAGE" || wtb_pull_base\n', script)
         self.assertNotIn('\nwtb_pull_base\n', script)
-        receipt = Path(self.tmp.name) / '.local/state/woow-quadlet/woowtechbot/verified-images' / BOT['image_id']
         self.assertEqual(receipt.read_text().split('\n')[:4], ['wtb-antigravity-image-v1', BOT['image_id'],
                                                               '0.1.7-rc.31-2', 'sha256:' + 'd' * 64])
         self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)

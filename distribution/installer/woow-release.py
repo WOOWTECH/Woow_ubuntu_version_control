@@ -490,8 +490,9 @@ def component_images(selected, lock=None):
 def optional_images(lock=None):
     """Image IDs that are loaded only when the authorized materials include them (internal-only components)."""
     lock = LOCK if lock is None else lock
-    return {lock['containers'][name]['image_id'] for spec in COMPONENTS.values() if spec.get('optional')
-            for name in spec['containers']}
+    containers = lock.get('containers', {})
+    return {containers[name]['image_id'] for spec in COMPONENTS.values() if spec.get('optional')
+            for name in spec['containers'] if name in containers}
 
 
 def import_images(materials, selected=None, components=None, public_only=False):

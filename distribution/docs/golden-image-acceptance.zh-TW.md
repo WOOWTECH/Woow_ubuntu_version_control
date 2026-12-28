@@ -39,6 +39,11 @@
 | B8 | 暗號紙條已放好 | `plant-canary` 步驟完成；`sudo python3 -m json.tool /etc/woow-image/canary.json`（檔案裡是倒過來寫的暗號：不要把 `needle_reversed` 貼進紀錄） | 檔案存在，有 `needle_reversed` 和六個位置：Podman 密鑰（`podman-secret:`）、設定檔（`~/.config/woow-image-canary/canary.env`）、系統紀錄（`journal:`）、刪掉的容器（`podman-database:`）、安裝紀錄（`build-log`）、root 的檔案（`/var/tmp/woow-image-canary`） |
 | B9 | popularity-contest 已移除 | `purge-unneeded-packages` 步驟完成；`dpkg-query -W -f='${Status}\n' popularity-contest` | 步驟記錄為完成；dpkg 說沒有這個套件，或顯示 `not-installed`（不可以是 `installed` 或 `config-files`） |
 | B10 | Node.js 20 照版本清單安裝 | `vendor-nodejs` 步驟完成；`dpkg-query -W -f='${Package} ${db:Status-Status} ${Version}\n' nodejs npm libnode109`；`node --version`；`grep -rli nodesource /etc/apt/sources.list /etc/apt/sources.list.d /etc/apt/keyrings /usr/share/keyrings`；第一次開機後在 `<A>` 上再做一次 | 步驟記錄為完成；`nodejs` 的版本和這個版本的 `provenance.json`（`vendor_packages`，`2026.12.27-rc1` 是 `20.20.2-1nodesource1`）一樣，`node --version` 顯示它的 `node_version`（`v20.20.2`）；沒有安裝 Ubuntu 的 `npm` 和 `libnode109`（沒有這個套件，或 `not-installed`）；grep 找不到 NodeSource 的套件來源或金鑰（做母片時只安裝檢查過的套件檔）；`<A>` 上也一樣 |
+| B11 | MCP 入口元件 | `component-mcp-edge` 步驟完成（`record.json`）；`podman ps --filter name=woow-mcp-edge --format '{{.Status}}'`；`grep -E '^(Image|Pull)=' ~/.config/containers/systemd/woow-mcp-edge.container`；`curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18591/healthz http://127.0.0.1:18590/` | 步驟完成；容器 `Up (healthy)`；服務檔寫的是版本清單裡的映像（`localhost/woow-release/...`）和 `Pull=never`；healthz 回 `200`，入口本身回 `404`（只放行帶 token 的網址）；D1 的 `component-mcp-edge` 通過 |
+| B12 | 健康檢查看門狗元件 | `component-hc-watchdog` 步驟完成；`systemctl --user is-enabled podman-hc-watchdog.timer podman-hc-watchdog.path`；`systemctl --user is-active podman-hc-watchdog.timer podman-hc-watchdog.path` | 步驟完成；兩個都是 `enabled` 和 `active`（不加閘門）；D1 的 `component-hc-watchdog` 通過 |
+| B13 | Headscale ngrok 通道元件（要帳號） | `component-headscale-ngrok` 步驟完成；`grep -E '^(Image|Pull|Exec|Secret)=' ~/.config/containers/systemd/headscale-ngrok.container`；`ls ~/.config/systemd/user/headscale-ngrok.service.d/`；`systemctl --user show -p ActiveState headscale-ngrok.service`；`podman secret exists headscale-ngrok-authtoken; echo $?` | 步驟完成；服務檔寫的是版本清單裡的 ngrok 映像和 `Pull=never`，`Exec=` 裡沒有網域；帳號閘門檔 `10-woow-account-gate.conf` 寫著 `headscale-ngrok.ready`；`ActiveState=inactive`；沒有 ngrok token 密鑰（回傳 1）；D1 的 `component-account-gated` 通過 |
+| B14 | Apporo 入口元件（通道要帳號，手機版每台自己裝） | `component-apporo-ingress` 步驟完成；`grep -E '^(Image|Pull|Volume)=' ~/.config/containers/systemd/apporo-cockpit-tunnel.container`；`ls -la ~/.config/apporo-cockpit-tunnel`；`ls ~/.config/systemd/user/apporo-cockpit-tunnel.service.d/`；`podman ps -a --filter name=apporo` | 步驟完成；服務檔寫的是版本清單裡的 woow-cf-tunnel 映像和 `Pull=never`，token 從 `~/.config/apporo-cockpit-tunnel/token` 讀；這個資料夾是空的、權限 `drwx------`；帳號閘門寫著 `apporo-tunnel.ready`；沒有 `apporo-cockpit-tunnel` 或 `apporo-cockpit-pwa` 容器（手機版由每台機器用 `parallel-ingress.py` 自己裝） |
+| B15 | woowtechbot 元件（只限內部） | `component-woowtechbot` 步驟完成；`python3 -m json.tool ~/.local/state/woow-release/<版本>/components.json`；`sudo python3 -m json.tool /etc/woow-image/image.json`；`build.py` 最後幾行 | 材料裡有 woowtechbot 映像時：狀態 `running`，`image.json` 有 `internal_only: true` 和 `internal_only_components: ["woowtechbot"]`，`build.py` 印出 `INTERNAL-ONLY image: contains woowtechbot`，`podman ps` 看到 `woowtechbot` 健康。材料裡沒有時：狀態 `not-in-materials`，`internal_only_components: []`，沒有 woowtechbot 的容器或服務檔 |
 
 ## C. 清場（seal）
 
@@ -60,7 +65,7 @@
 | D3b | 翻模 | 同一個指令拿掉 `--dry-run` | 產生三個檔：`.img.zst`、`.img.zst.sha256`、`.manifest.json`；說明檔寫著 `canary_checked: true`、`canary_found: false`、`seal_state: "sealed"`、`started_since_seal_checked: true` |
 | D4 | 檢查母片檔 | `python3 /tmp/woow-image/capture.py verify --image <母片檔>`（如果母片所在的硬碟放不下「硬碟用到的部分再加 1 GiB」的暫存副本，加上 `--work-dir <有空間的資料夾>`） | `passed: true`、`canary_absent: true`、`disk_checked: true`、`seal_state: "sealed"`、`started_since_seal: false`、`boot_traces: []`；母片資料夾和暫存資料夾裡沒有留下 `.woow-verify-*` 檔 |
 | D4b | 另外再找一次暗號 | 把說明檔裡 `canary.needle_reversed` 倒過來就是 `<暗號>`；`zstd -dc <母片檔> \| grep -c -a -F '<暗號>'` | 顯示 `0` |
-| D5 | 「只限內部」標記 | 打開說明檔（manifest） | 寫著 `internal_only: true`；檔案只放在公司內部 |
+| D5 | 「只限內部」標記 | 打開說明檔（manifest）；看 `capture.py capture` 和 `flash` 印出的訊息 | 寫著 `internal_only: true`；母片裡有 woowtechbot 時（B15），`internal_only_components` 列出 `woowtechbot`，翻模和燒錄都印出 `INTERNAL-ONLY: this image contains woowtechbot`；沒有時這個清單是空的；檔案只放在公司內部 |
 | D6 | **對外發佈前必須解決：** snapd 的裝置身分 | 看 D1 輸出裡的 `snapd-device-identity`（只列名稱，不顯示內容） | 公司內部用的母片：`warn` 可以接受，等在真正做母片的機器上實測過重設方法；請記錄下來。對外發佈：只有在 `seal.py` 加上審核過、並在備用機上實測過的重設方法，而且這項顯示 `pass`，或老闆書面同意例外，才算通過；顯示 `warn` 又沒有書面例外，就不能對外發佈 |
 | D7 | 母片裡的 SSH 已封鎖（版本設定 `ssh`，預設關閉） | 看 D1 輸出裡的 `ssh-masked`、`ssh-package-kept`、`ssh-host-keys-absent`；卸載前執行 `ls -l /mnt/etc/systemd/system/ssh.service /mnt/etc/systemd/system/ssh.socket` | 三項都 `pass`；兩個檔案都是指向 `/dev/null` 的捷徑 |
 | D8 | 母片裡沒有 popularity-contest | 看 D1 輸出裡的 `package-absent:popularity-contest` | `pass` |
@@ -88,7 +93,7 @@
 | F9 | 沒網路時第一次開機（選做，重燒一次時做） | 開機前拔網路線；等它等待一陣子後插回；`sudo systemctl restart woow-first-boot.service` | 沒網路時清楚顯示失敗原因；重新啟動後完成；密碼沒有重複產生；記下哪些步驟需要網路 |
 | F10 | 硬碟擴大紀錄 | `sudo cat /var/lib/woow-image/first-boot/grow-root.json` | 一樣大的硬碟：`grown: false`、`unused_mib` 很小；比較大的硬碟：`grown: true`、沒有 `problems` |
 | F11 | 在做母片的機器上會拒絕（反向測試，在測試用虛擬機或清場前） | 在備用機上執行 `sudo python3 /usr/local/lib/woow-image/first-boot.py identity` | 顯示 `first boot step failed: ... build machine ...`，什麼都沒改 |
-| F12 | 帳號設定好後，需要帳號的服務可以啟動 | 設定一個帳號，例如用這台自己的 ngrok 帳號設定 `headscale-ngrok`；用服務帳號執行：`mkdir -p ~/.config/woow-image/accounts && touch ~/.config/woow-image/accounts/headscale-ngrok.ready`、`systemctl --user start headscale-ngrok.service`、`systemctl --user show -p ConditionResult -p ActiveState headscale-ngrok.service`、`ls ~/.config/systemd/user/headscale-ngrok.service.d/`（系統服務：用 sudo 建立 `/etc/woow-image/accounts/<編號>.ready`，再 `sudo systemctl start <服務>`） | `ConditionResult=yes`、`ActiveState=active`；第一次開機的閘門檔 `05-woow-first-boot-gate.conf` 已經不在；只剩帳號閘門檔 `10-woow-account-gate.conf`（條件已經滿足） |
+| F12 | 帳號設定好後，需要帳號的服務可以啟動 | 設定一個帳號，例如用這台自己的 ngrok 帳號設定 `headscale-ngrok`（用 Headscale 套件的 `scripts/set-ngrok-token.sh` 存 token，在 `~/.config/headscale/headscale.env` 設 `HEADSCALE_NGROK_ENABLED=true`；建立下面的閘門檔後，套件的 `scripts/install.sh` 會照這台的網域產生服務檔並啟動）；用服務帳號執行：`mkdir -p ~/.config/woow-image/accounts && touch ~/.config/woow-image/accounts/headscale-ngrok.ready`、`systemctl --user start headscale-ngrok.service`、`systemctl --user show -p ConditionResult -p ActiveState headscale-ngrok.service`、`ls ~/.config/systemd/user/headscale-ngrok.service.d/`（系統服務：用 sudo 建立 `/etc/woow-image/accounts/<編號>.ready`，再 `sudo systemctl start <服務>`） | `ConditionResult=yes`、`ActiveState=active`；第一次開機的閘門檔 `05-woow-first-boot-gate.conf` 已經不在；只剩帳號閘門檔 `10-woow-account-gate.conf`（條件已經滿足） |
 | F13 | 清場紀錄顯示「已開機」 | `sudo python3 /usr/local/lib/woow-image/first-boot.py status`；F7 | `seal_state: "booted"`；F7 的 `seal-state-booted` 通過 |
 | F14 | 開過機的硬碟不能翻模（反向測試，F2 之後做） | 正常關機後，`<A>` 改用開機隨身碟開機，插上放母片的硬碟；執行 `sudo python3 <隨身硬碟>/woow-image/capture.py capture --device /dev/<A 的硬碟> --output <隨身硬碟>/must-not-exist.img.zst --min-output-free-gib 0 --dry-run`，再拿掉 `--dry-run` 執行一次 | 兩次都顯示 `REFUSED: This disk has started since it was sealed (seal state 'booted'; found: ...)`，結束碼 2；`<隨身硬碟>/must-not-exist.img.zst` 和 `.partial` 都不存在 |
 | F15 | 交給客戶的機器沒有 SSH | `systemctl is-enabled ssh.socket ssh.service`；`ss -ltn 'sport = :22'`；`ls /etc/ssh/ssh_host_*`；F7 | 兩個服務都顯示 `masked`；沒有程式在 22 號連接埠等連線；剛完成第一次開機時沒有主機金鑰檔；F7 裡 `ssh-masked`、`no-ssh-listener`、`ssh-host-keys-absent` 都通過（之後更新 SSH 程式時，套件會產生主機金鑰，但 SSH 仍然封鎖；那時 `ssh-host-keys-absent` 會顯示警告；如果主機金鑰是做母片那台的金鑰，它會判定不合格） |
@@ -133,12 +138,12 @@
 | H12 | Cloudflare 通道管理頁（woow-cf-tunnel） | 打開頁面 | 打得開；沒有設定任何通道 |
 | H13 | code-server | 打開頁面；用這台的密碼登入 | 編輯器打得開 |
 | H14 | MCP 管理（9 個 `*-mcp-admin` 容器） | `podman ps --filter name=mcp-admin` | 9 個都健康；權杖檔的指紋在 A、B 上不同 |
-| H15 | MCP 入口（woow-mcp-edge） | `podman ps --filter name=woow-mcp-edge` | 健康；私密路徑在 A、B 上不同 |
-| H16 | Cockpit 手機版（woow-cockpit-pwa、apporo-cockpit-pwa；apporo-cockpit-tunnel 要帳號） | 打開兩個手機版頁面 | 打得開；`apporo-cockpit-tunnel` 沒有在跑 |
-| H17 | woowtechbot（只限內部） | 打開頁面 | 打得開；沒有帶著備用機的 Google 登入 |
+| H15 | MCP 入口（woow-mcp-edge） | `podman ps --filter name=woow-mcp-edge`；`python3 -m json.tool ~/.local/state/woow-image/steps/mcp-edge-tokens.json`（只有指紋，不會有 token） | 健康；每個裝好的 MCP 產品都是 `present`、有指紋、`build_value: false`；A、B 兩台的指紋不同（同一份母片用同一個鹽，所以可以比）；F7 的 `component-mcp-edge-tokens` 通過 |
+| H16 | Cockpit 手機版（woow-cockpit-pwa；apporo-cockpit-pwa 每台自己裝；apporo-cockpit-tunnel 要帳號） | 打開手機版頁面；`podman ps -a --filter name=apporo` | 打得開；只有裝了自己 Apporo 入口（`parallel-ingress.py`）的機器才有 `apporo-cockpit-pwa`；`apporo-cockpit-tunnel` 沒有在跑 |
+| H17 | woowtechbot（只限內部，母片裡有它時：B15） | 打開頁面 | 打得開；沒有帶著備用機的 Google 登入；母片裡沒有它時，機器上也沒有 woowtechbot 的服務檔（F7 的 `component-woowtechbot` 通過） |
 | H18 | Pi Web 和閘道 | 在區網打開 Pi Web；用這台的密碼登入 | 打得開；Pi 版本跟清單的 `native_pi_version` 一樣；對外和 VPN 閘道保持關閉 |
 | H19 | 備份 | Cockpit 備份頁；做一次測試備份 | 清單列出各程式；產生這台自己的備份金鑰（A、B 指紋不同） |
-| H20 | 健康檢查看門狗 | `systemctl --user status podman-hc-watchdog.timer` | 啟用中 |
+| H20 | 健康檢查看門狗 | `systemctl --user is-active podman-hc-watchdog.timer podman-hc-watchdog.path` | 兩個都是 `active`；F7 的 `component-hc-watchdog` 通過 |
 | H21 | RustDesk | 從另一台電腦用交機資料裡的 ID 和密碼連線 | 連得上 |
 | H22 | Tailscale | `tailscale status` | 已安裝、未登入 |
 
