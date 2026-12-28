@@ -11,6 +11,7 @@ repository itself is never changed. Run from anywhere:
 Exit 0 when every mutation is killed; 1 otherwise (each survivor is listed).
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -471,6 +472,10 @@ MUTATIONS = [
     ('components-fix', 'H15 says healthy on both boots whatever the boots showed', EVALUATE,
      "\"woow-mcp-edge not up and healthy on {', '.join(down)}\" if down else", "\"\" if False else",
      [T_ROWS + 'test_h15_says_where_the_edge_was_down']),
+    # written in two parts, so that this entry does not contain the text it undoes
+    ('components-fix', 'the targeted tests may reuse the bytecode of another mutation', 'distribution/ci/build-lock/mutation-check.py',
+     "[sys.executable, '-B'" + ", '-m', 'unittest'", "[sys.executable" + ", '-m', 'unittest'",
+     ['test_ci_build_lock.Mutations.test_the_targeted_tests_never_reuse_bytecode_of_another_mutation']),
 ]
 
 
@@ -481,8 +486,14 @@ def tracked_files():
 
 
 def run_tests(copy, tests):
-    return subprocess.run([sys.executable, '-m', 'unittest', '-q', *tests], cwd=copy / 'distribution/tests',
-                          capture_output=True, text=True, timeout=900)
+    """The targeted tests in the scratch copy, never writing bytecode (-B, and PYTHONDONTWRITEBYTECODE for the
+    Python programs the tests start).
+
+    A cached .pyc is valid while its source keeps the same size and modification second. Two mutations of one file
+    with the same size change, written within one second, then share the first one's bytecode: the second
+    mutation's tests ran on the first mutation's code (run 52227587717: M85 after M84, both -35 bytes, survived)."""
+    return subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q', *tests], cwd=copy / 'distribution/tests',
+                          capture_output=True, text=True, timeout=900, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
 
 
 def main(argv=None):

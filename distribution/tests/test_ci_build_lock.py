@@ -419,6 +419,17 @@ class PinnedSourcesFetch(unittest.TestCase):
 
 
 class Mutations(unittest.TestCase):
+    def test_the_targeted_tests_never_reuse_bytecode_of_another_mutation(self):
+        # a .pyc stays valid while the source keeps its size and modification second: two mutations of one file with
+        # the same size change, written within one second, would share the first one's bytecode
+        with mock.patch.object(mutations.subprocess, 'run') as run:
+            mutations.run_tests(Path('/copy'), ['test_x.T.test_y'])
+        args, kwargs = run.call_args
+        self.assertEqual(args[0][:4], [mutations.sys.executable, '-B', '-m', 'unittest'])
+        self.assertEqual(args[0][-1], 'test_x.T.test_y')
+        self.assertEqual(kwargs['cwd'], Path('/copy/distribution/tests'))
+        self.assertEqual(kwargs['env']['PYTHONDONTWRITEBYTECODE'], '1')  # also for the Python programs a test starts
+
     def test_every_mutation_names_a_file_and_tests_that_exist(self):
         for finding, what, path, old, new, tests in mutations.MUTATIONS:
             with self.subTest(what=what):
