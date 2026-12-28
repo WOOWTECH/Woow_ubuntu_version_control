@@ -17,7 +17,9 @@ any log, no accepted bad login, no stop of `install.sh` and the bridge's MAC add
 fixes: EMQX step 2 (a client that connects while the old broker stops gets its password written to the journal, and
 `upgrade.sh` then rolls the update back) and Nextcloud step 3 (`install.sh` can exit 1 without a message while the
 Nextcloud app stalls for 20 to 40 s after its restart of Office and the gateway: 1 of 3 full runs with 2026.12.28.1,
-and 1 of 35 such restarts in CI in all). Six full runs passed
+and 1 of 35 such restarts in CI in all). A smaller run later that day validated the harness fixes of the non-author
+acceptance with the same candidates: 2 of 2 samples and the reproduction job passed (see
+[Harness fixes](#harness-fixes-after-the-non-author-acceptance-2026-12-28)). Six full runs passed
 every check: three with Cockpit 2026.12.27.1, the last of them after a fix round of the harness (see
 [Fix round](#fix-round-2026-12-28)), one with Cockpit 2026.12.27.2 (see
 [Cockpit release 2026.12.27.2](#cockpit-release-202612272-2026-12-28)) and two with Cockpit 2026.12.28.1 (see
@@ -29,6 +31,7 @@ separate job reproduced it on the first restart, in six runs (see
 
 | | |
 | --- | --- |
+| Harness fixes (validation run) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52219339620>, commit `9fcf27459567772216e34cebca708c005242edff`: 2 samples of the whole path, each 244 checks, 227 passed, 0 failed, 17 recorded; the reproduction job 43 passed, 0 failed (its new positive control counted the control broker's leak 32 times); the table PASS and its final comparison passed; EMQX = main `cdc9036307f7` (PR #24 merged), Nextcloud = `refs/pull/17/merge` `3fac49c1` (see [Harness fixes](#harness-fixes-after-the-non-author-acceptance-2026-12-28)) |
 | Package candidates run | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200>, commit `15d0e712f16b7efcd82c4f4b991085c3ce01487d`: 6 samples of the whole path, each 244 checks, 227 passed, 0 failed, 17 recorded; the reproduction job 42 passed, 0 failed; EMQX = `refs/pull/24/merge` `76e3df83` (now main `cdc90363`, the same tree), Nextcloud = `refs/pull/17/merge` `3fac49c1` (see [Package candidates](#package-candidates-2026-12-28)) |
 | Latest full run before the candidates | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>, commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c` (Cockpit 2026.12.28.1, the [second fix round](#second-fix-round-2026-12-28)): 217 checks, 204 passed, 0 failed, 13 recorded for information |
 | Earlier full run (Cockpit 2026.12.28.1) | **passed**: <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>, commit `b69a7c4`: 215 checks, 204 passed, 0 failed, 11 recorded |
@@ -536,7 +539,48 @@ and changed its CI and README): its product paths stayed the same as those of th
   (counted, never printed).
 - Unit tests: 285 passed on `15d0e71` (distribution workflow, push and pull request). `df03744` adds 4 tests (28 in
   `distribution/tests/test_update_path_candidates.py`, run once locally); the distribution workflow runs them on the
-  next documentation commit.
+  next documentation commit (they passed with the rest on `9fcf274`: 301 tests).
+
+## Harness fixes after the non-author acceptance (2026-12-28)
+
+The non-author acceptance of the candidates run named five weak spots of the harness. Commit `9fcf274` fixes them, and
+update-path run [52219339620](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52219339620) validated it with the same candidates as a smaller run: 2 samples of the whole
+path (at most 2 at a time), the reproduction job, and the table job, which now needs both samples and the reproduction
+job (`aggregate.py --min-samples 2`). **All 5 jobs passed**: both samples 244 checks (227 passed, 0 failed, 17
+recorded), the reproduction job 49 (43 passed, 0 failed, 6 recorded), the table PASS, and its final comparison passed
+against the candidates of that moment (04:04 UTC): EMQX main still `cdc9036307f7344c97ad962ecc50d662c9e856e5` (PR #24
+merged; tree `ba1f9c4d`, the tree tested before), Nextcloud `refs/pull/17/merge` still
+`3fac49c1d91f2da095d0ebfdf687eb41d5c36401` (tree `51ca9a67`; PR #17 still a draft); product paths identical. The step
+labels now name the resolved ref (`candidates.py` writes `<name>_ref`; EMQX: `refs/heads/main`).
+
+| Weak spot | Fix (`9fcf274`) | Evidence in run 52219339620 |
+| --- | --- | --- |
+| The bridge watcher wrote a line only on a change, so a watcher that died after its first line still passed "kept its MAC address" | `bridgewatch.py watch` writes a heartbeat line every second and a last line when it is told to stop; `analyze` fails when the lines end before the window does (step 3 plus the settle time) or leave a gap above 5 s | both samples: 51 and 52 lines (45 and 46 heartbeats), longest gap 1.04 s and 1.06 s, the stop line 1.10 s and 1.18 s after the end of the window; unit tests for a watcher that died after its first line, one that died inside the window, and a gap |
+| check3 only looked for `install.sh`'s "keeps the MAC address" line somewhere in its log | `bridgewatch.py pin-order`: that line must come before `install.sh`'s first restart line (`restarting (changed):` or `starting:`) | both samples: the pin at line 16, the first restart at line 17 |
+| The password count every sample relies on (`emqxcheck.py pwcount`) never had a positive control | `pwcount --until` and `--expect-found NAME`; the reproduction job runs it over the control broker's restarts only and requires a count above 0 | the control (937ab4b1) leaked on its first restart; the count over that window found the MQTT password in 32 journal lines (234 lines read) |
+| `aggregate.py` passed when the reproduction artifact was missing (None) | a missing or failed reproduction job fails the table, and so does a positive control of 0 | the table: reproduction present and passed, positive control 32; unit tests for a missing artifact, a failed job and a control of 0 |
+| The bad-login probe drew a new random wrong password for every attempt; the control broker logs a failed login's password while it stops, and one such value appeared unmasked in the artifact of run 52207324200 (`repro-emqx-password-log`, `journal-user.log`, one line; a random value that never was a credential; the artifact expires with its 7-day retention) | the wrong password is generated once per job, registered with `::add-mask::` before the probe starts and scrubbed from the results like every other generated value (`run.sh` keeps one list of those files for the masks and the scrub) | the reproduction job masked and scrubbed one value more than in run 52207324200 (masks 5, 6, 7 instead of 5, 5, 6; the scrub 8 values instead of 7); 0 unmasked password values in all artifacts and job logs |
+
+| Sample (kernel) | Step 2 MQTT connect / steady client / dashboard (s) | Settings save (s) | Start gate opened after (s) | Passwords found | Bad logins accepted / tried | Step 3 `install.sh` | status.php / Collabora (s) | Bridge MAC | An unfixed bridge would have moved |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 (azure) | 6.50 / 5.95 / 7.50 | 6.75 / 6.24 / 7.50 | 4.8, 4.8 | 0 | 0 / 1006 | exit 0, no retry | 0.50 / 4.5 | kept, fixed after | no |
+| 2 (azure) | 7.00 / 7.15 / 8.26 | 6.75 / 6.20 / 8.00 | 5.0, 5.0 | 0 | 0 / 1043 | exit 0, no retry | 0.75 / 4.5 | kept, fixed after | yes |
+
+- Both sample runners were slower than those of run 52207324200 (both `7.0.0-1020-azure`): the start gate opened
+  4.8-5.0 s after the start (3.1-4.7 s there), and the client gap of the step-2 restart was 6.50-7.00 s (MQTT
+  connect), 5.95-7.15 s (steady client) and 7.50-8.26 s (dashboard), against 4.75-5.75 s, 4.02-5.44 s and 5.50-6.75 s.
+  The reproduction job's runner was faster: under 8 clients connecting as fast as they can, its 6 starts had MQTT
+  connect gaps of 4.75-6.43 s and the steady client 4.32-4.95 s (7.0-9.8 s and 6.95-7.33 s in run 52207324200).
+- Step 1 (Cockpit 2026.12.28.1, the owner block, sha256 `845cd089...`, unchanged) passed in both samples; step 3:
+  `install.sh` exited 0 at its first run, no occ retry, it waited 5 s and 6 s for the app; nextcloud-app was not
+  restarted; the gateway codes and the Office edit test passed.
+- Reproduction job: the control (937ab4b1) leaked the password on restart 1 (32 journal lines; its smoke test failed
+  A8) and accepted 4 of 43 bad logins while it restarted; the EMQX candidate's `upgrade.sh` passed, then 5 restarts: the
+  gate opened at all 6 starts (3.1-3.4 s after the start), 0 errors, passwords 0, bad logins 0 of 980 accepted (677
+  refused), `NRestarts` 0.
+- Job logs (all 5 jobs): 0 lines shaped like the EMQX bootstrap user line and 0 lines with a logged password (counted,
+  never printed). Artifacts: the 32 logged password values of the control are all replaced by `***`.
+- Unit tests: 301 passed on `9fcf274` (distribution workflow, push and pull request).
 
 ## Runner and reference machine: differences
 
@@ -595,6 +639,7 @@ and changed its CI and README): its product paths stayed the same as those of th
 | [52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) | `dbd8af8` | **passed**, all steps with Cockpit 2026.12.28.1 ([second fix round](#second-fix-round-2026-12-28): probes inside the Nextcloud app, `--check` exit 4); the reproduction job confirmed the EMQX finding again; the measurement job: 12 `install.sh` runs, 2 stalls of 22 s, none stopped |
 | [52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) | `42bba68` | measurement job only (`[measure-only]`): **passed**; 16 `install.sh` runs, 1 stall over 10 s, none stopped; the forced 30 s name-server stop did not stop `install.sh`, and the second `install.sh` ended healthy |
 | [52207324200](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200) | `15d0e71` | [package candidates](#package-candidates-2026-12-28) (EMQX `refs/pull/24/merge`, Nextcloud `refs/pull/17/merge`): **all 6 samples and the reproduction job passed**; the table job's verdict PASS, its last step (comparison with the merge refs) failed because PR #24 was merged during the run. `df03744` (`[skip ci]`, no run) fixes that step; its live comparison passed |
+| [52219339620](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52219339620) | `9fcf274` | [harness fixes](#harness-fixes-after-the-non-author-acceptance-2026-12-28) (2 samples, the same candidates: EMQX main `cdc9036`, Nextcloud `refs/pull/17/merge` `3fac49c1`): **all 5 jobs passed**; the table PASS (the reproduction job required, its positive control 32) and the final comparison passed |
 
 Each run's artifact (logs and JSON only, kept 7 days) holds every check with its output, the probe logs, the owner
 terminal transcript and the owner block's log; the reproduction job's artifact is `repro-emqx-password-log`, the
@@ -628,3 +673,8 @@ sample and `update-path-aggregate` (the table).
   join after the app with a lower address before the gateway starts; a restart of the gateway or office by hand on a
   bridge that nothing has fixed yet. Neither is part of step 3.
 - The longer EMQX client gap (about 1-2 s) with real devices and their reconnect timing.
+- A wrong password of the bad-login probe in a logged line: in run 52219339620 no probe login hit the control broker's
+  stop window with a password (all 32 logged lines came from the connect clients and their real password), so the
+  scrub of that value in a real log line did not run end to end there; the counts of masked and scrubbed values (one
+  more than before) and the unit tests show that the value is masked and scrubbed.
+- The validation run of the harness fixes had 2 samples (the candidates run before it had 6).

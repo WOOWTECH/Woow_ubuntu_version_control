@@ -13,7 +13,9 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 6 次都通過，任何紀錄裡都沒有密碼、沒有錯誤登入被接受、`install.sh` 沒有停下來，每次第 3 步 bridge 的 MAC 位址都沒有
 變。** 修正之前：EMQX 第 2 步（舊的 broker 停止時連進來的用戶端，密碼會被寫進 journal，`upgrade.sh` 因此把更新回退）
 和 Nextcloud 第 3 步（`install.sh` 重新啟動 Office 和閘道之後，Nextcloud 本體會停頓 20 到 40 秒，這時 `install.sh`
-可能沒有任何訊息就以結束碼 1 結束：用 2026.12.28.1 的 3 次完整執行裡有 1 次，CI 裡同樣的重新啟動總共 35 次裡有 1 次）。 六次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後一次是在
+可能沒有任何訊息就以結束碼 1 結束：用 2026.12.28.1 的 3 次完整執行裡有 1 次，CI 裡同樣的重新啟動總共 35 次裡有 1 次）。
+同一天稍晚，一次較小的執行用同樣的候選版驗證了非作者驗收之後的測試工具修正：2 個樣本和重現 job 全部通過（見
+[驗收後的測試工具修正](#驗收後的測試工具修正2026-12-28)）。六次完整執行所有檢查都通過：三次用 Cockpit 2026.12.27.1（其中最後一次是在
 測試工具的修正回合之後，見[修正回合](#修正回合2026-12-28)），一次用 Cockpit 2026.12.27.2（見
 [Cockpit 發行版 2026.12.27.2](#cockpit-發行版-2026122722026-12-28)），兩次用 Cockpit 2026.12.28.1（見
 [Cockpit 發行版 2026.12.28.1](#cockpit-發行版-2026122812026-12-28)；用這一版的第一次執行停在 Nextcloud 那一步，說明也在那一節，
@@ -23,6 +25,7 @@ English: [update-path-2026-12-27.md](update-path-2026-12-27.md)。
 
 | | |
 | --- | --- |
+| 測試工具修正（驗證用的執行） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52219339620>，commit `9fcf27459567772216e34cebca708c005242edff`：整條路徑 2 個樣本，每個 244 項檢查，227 項通過、0 項失敗、17 項只記錄；重現 job 43 項通過、0 項失敗（新加的正向對照數到對照組 broker 漏出的密碼 32 次）；整理表 PASS，最後的比對也通過；EMQX = main `cdc9036307f7`（PR #24 已合併），Nextcloud = `refs/pull/17/merge` `3fac49c1`（見[驗收後的測試工具修正](#驗收後的測試工具修正2026-12-28)） |
 | 套件候選版的執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200>，commit `15d0e712f16b7efcd82c4f4b991085c3ce01487d`：整條路徑 6 個樣本，每個 244 項檢查，227 項通過、0 項失敗、17 項只記錄；重現 job 42 項通過、0 項失敗；EMQX = `refs/pull/24/merge` `76e3df83`（現在是 main `cdc90363`，tree 相同），Nextcloud = `refs/pull/17/merge` `3fac49c1`（見[套件候選版](#套件候選版2026-12-28)） |
 | 候選版之前最新一次完整執行 | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787>，commit `dbd8af84ceeeacaae5059e47b215f366b89abb6c`（Cockpit 2026.12.28.1，[第二次修正回合](#第二次修正回合2026-12-28)）：217 項檢查，204 項通過、0 項失敗、13 項只記錄不判定 |
 | 先前的完整執行（Cockpit 2026.12.28.1） | **通過**：<https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52164090132>，commit `b69a7c4`：215 項檢查，204 項通過、0 項失敗、11 項只記錄 |
@@ -477,7 +480,46 @@ Commit `df03744`（沒有跑 workflow，`[skip ci]`）讓它在 pull request 已
 - 這次執行公開的 job 紀錄（全部 9 個 job）裡，長得像 EMQX bootstrap 使用者那一行的行數是 0（只數、不印出）。
 - 單元測試：`15d0e71` 上 285 項通過（distribution workflow，push 和 pull request 各一次）。`df03744` 加了 4 項（
   `distribution/tests/test_update_path_candidates.py` 共 28 項，本機跑過一次）；下一次文件 commit 時 distribution
-  workflow 會跑它們。
+  workflow 會跑它們（`9fcf274` 上和其他測試一起通過：301 項）。
+
+## 驗收後的測試工具修正（2026-12-28）
+
+候選版那次執行的非作者驗收點出了測試工具的五個弱點。Commit `9fcf274` 把它們修好，更新路徑執行
+[52219339620](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52219339620) 用同樣的候選版、以較小的規模驗證：整條路徑 2 個樣本（最多同時 2 台）、重現 job，以及整理表的
+job，而整理表現在一定要兩個樣本和重現 job 都在（`aggregate.py --min-samples 2`）。**5 個 job 全部通過**：兩個樣本
+各 244 項檢查（227 項通過、0 項失敗、17 項只記錄），重現 job 49 項（43 項通過、0 項失敗、6 項只記錄），整理表 PASS，
+最後一步和當時（04:04 UTC）的候選版比對也通過：EMQX main 還是 `cdc9036307f7344c97ad962ecc50d662c9e856e5`（PR #24
+已合併；tree `ba1f9c4d`，就是之前測過的 tree），Nextcloud `refs/pull/17/merge` 還是
+`3fac49c1d91f2da095d0ebfdf687eb41d5c36401`（tree `51ca9a67`；PR #17 仍是草稿）；產品路徑完全相同。每一步的標籤現在寫的是
+實際解析到的參照（`candidates.py` 會輸出 `<name>_ref`；EMQX 是 `refs/heads/main`）。
+
+| 弱點 | 修正（`9fcf274`） | 在執行 52219339620 裡的證據 |
+| --- | --- | --- |
+| Bridge 監看程式只有在有變化時才寫一行，所以監看程式寫完第一行就掛掉，也一樣會通過「MAC 位址沒有變」 | `bridgewatch.py watch` 每秒寫一行心跳，收到停止時寫最後一行；`analyze` 在紀錄比觀察區間（第 3 步加上等待時間）先結束，或中間空了超過 5 秒時就判定失敗 | 兩個樣本：51 行和 52 行（心跳 45 和 46 行），最長空檔 1.04 秒和 1.06 秒，停止那一行在區間結束後 1.10 秒和 1.18 秒；單元測試涵蓋寫完第一行就掛掉、在區間中途掛掉，以及中間有空檔 |
+| check3 只確認 `install.sh` 的紀錄裡某處有「keeps the MAC address」那一行 | `bridgewatch.py pin-order`：那一行一定要出現在 `install.sh` 第一個重新啟動的行（`restarting (changed):` 或 `starting:`）之前 | 兩個樣本：固定位址在第 16 行，第一次重新啟動在第 17 行 |
+| 每個樣本都靠它判定的密碼計數（`emqxcheck.py pwcount`）從來沒有正向對照 | `pwcount --until` 和 `--expect-found NAME`；重現 job 只在對照組 broker 重新啟動的那段時間跑它，而且要求數到的次數大於 0 | 對照組（937ab4b1）第一次重新啟動就漏出密碼；在那段時間裡計數在 32 行 journal 找到 MQTT 密碼（讀了 234 行） |
+| 重現 job 的附件不見時（None），`aggregate.py` 還是判定通過 | 重現 job 不見或失敗，整理表就失敗；正向對照數到 0 也一樣 | 整理表：重現 job 在而且通過，正向對照 32；單元測試涵蓋附件不見、job 失敗和對照數到 0 |
+| 錯誤登入探測每一次都抽一個新的隨機錯誤密碼；對照組 broker 在停止時會把失敗登入的密碼寫進紀錄，執行 52207324200 的公開附件裡因此有一個這樣的值沒有遮住（`repro-emqx-password-log` 的 `journal-user.log`，一行；那是隨機值，從來不是任何帳號的密碼；附件保留 7 天後就會過期） | 錯誤密碼改成每個 job 只產生一次，在探測開始前用 `::add-mask::` 遮住，上傳前也和其他產生出來的值一樣從結果裡換掉（`run.sh` 用同一份檔案清單做遮蔽和替換） | 重現 job 遮住和替換的值比執行 52207324200 多一個（遮蔽 5、6、7 個，之前是 5、5、6 個；替換 8 個值，之前是 7 個）；所有附件和 job 紀錄裡沒有遮住的密碼值是 0 |
+
+| 樣本（kernel） | 第 2 步 MQTT 連線 / 常駐用戶端 / 儀表板（秒） | 存設定（秒） | 啟動閘門開啟（啟動後秒數） | 找到的密碼 | 錯誤登入被接受 / 嘗試 | 第 3 步 `install.sh` | status.php / Collabora（秒） | Bridge MAC | 沒有修正時 bridge 會不會移動 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1（azure） | 6.50 / 5.95 / 7.50 | 6.75 / 6.24 / 7.50 | 4.8、4.8 | 0 | 0 / 1006 | 結束碼 0，沒有重試 | 0.50 / 4.5 | 不變，事後已固定 | 不會 |
+| 2（azure） | 7.00 / 7.15 / 8.26 | 6.75 / 6.20 / 8.00 | 5.0、5.0 | 0 | 0 / 1043 | 結束碼 0，沒有重試 | 0.75 / 4.5 | 不變，事後已固定 | 會 |
+
+- 這兩個樣本的機器比執行 52207324200 的慢（兩台都是 `7.0.0-1020-azure`）：啟動閘門在啟動後 4.8 到 5.0 秒開啟（那次是
+  3.1 到 4.7 秒），第 2 步重新啟動時的用戶端斷線時間是 6.50 到 7.00 秒（MQTT 連線）、5.95 到 7.15 秒（常駐用戶端）和
+  7.50 到 8.26 秒（儀表板），那次是 4.75 到 5.75 秒、4.02 到 5.44 秒和 5.50 到 6.75 秒。重現 job 的機器比較快：在 8 個
+  用戶端全速連線的負載下，6 次啟動的 MQTT 連線斷線 4.75 到 6.43 秒、常駐用戶端 4.32 到 4.95 秒（執行 52207324200 是
+  7.0 到 9.8 秒和 6.95 到 7.33 秒）。
+- 第 1 步（Cockpit 2026.12.28.1、擁有者那段，sha256 `845cd089...`，沒有改）兩個樣本都通過；第 3 步：`install.sh` 第一次
+  就以結束碼 0 結束，沒有 occ 重試，等 app 回應等了 5 秒和 6 秒；nextcloud-app 沒有重新啟動；閘道回應碼和 Office 編輯
+  測試都通過。
+- 重現 job：對照組（937ab4b1）第 1 次重新啟動就漏出密碼（32 行 journal；它的 smoke 測試 A8 失敗），重新啟動時 43 次
+  錯誤登入裡有 4 次被接受；EMQX 候選版的 `upgrade.sh` 通過，再重新啟動 5 次：6 次啟動閘門都開啟（啟動後 3.1 到 3.4
+  秒），0 個錯誤，密碼 0，錯誤登入 980 次被接受 0 次（被拒絕 677 次），`NRestarts` 0。
+- Job 紀錄（全部 5 個 job）：長得像 EMQX bootstrap 使用者那一行的行數是 0，記錄到密碼的行數也是 0（只數、不印出）。
+  附件：對照組那 32 個記錄到的密碼值全部換成 `***`。
+- 單元測試：`9fcf274` 上 301 項通過（distribution workflow，push 和 pull request 各一次）。
 
 ## 測試機器和參考機器的差異
 
@@ -530,6 +572,7 @@ Commit `df03744`（沒有跑 workflow，`[skip ci]`）讓它在 pull request 已
 | [52172716787](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52172716787) | `dbd8af8` | **全部通過**，用 Cockpit 2026.12.28.1（[第二次修正回合](#第二次修正回合2026-12-28)：Nextcloud app 裡面的探測、`--check` 結束碼 4）；重現 job 再次確認了 EMQX 的發現；量測 job：`install.sh` 跑 12 次，停頓 2 次（各 22 秒），沒有一次停下來 |
 | [52175936288](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52175936288) | `42bba68` | 只跑量測 job（`[measure-only]`）：**通過**；`install.sh` 跑 16 次，超過 10 秒的停頓 1 次，沒有一次停下來；刻意把名稱伺服器停住 30 秒也沒有讓 `install.sh` 停下來，第二次 `install.sh` 結果健康 |
 | [52207324200](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52207324200) | `15d0e71` | [套件候選版](#套件候選版2026-12-28)（EMQX `refs/pull/24/merge`、Nextcloud `refs/pull/17/merge`）：**6 個樣本和重現 job 全部通過**；整理表的 job 判定 PASS，最後一步（和合併參照比對）因為 PR #24 在執行途中被合併而失敗。`df03744`（`[skip ci]`，沒有跑）修好那一步；之後即時比對通過 |
+| [52219339620](https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52219339620) | `9fcf274` | [測試工具修正](#驗收後的測試工具修正2026-12-28)（2 個樣本，同樣的候選版：EMQX main `cdc9036`、Nextcloud `refs/pull/17/merge` `3fac49c1`）：**5 個 job 全部通過**；整理表 PASS（一定要有重現 job，它的正向對照 32），最後的比對也通過 |
 
 每一次執行的附件（只有紀錄和 JSON，保留 7 天）裡有每一項檢查和它的輸出、探測紀錄、擁有者終端機的完整畫面文字和
 擁有者那段的紀錄檔；重現 job 的附件叫 `repro-emqx-password-log`，量測 job 的叫 `measure-nextcloud-stall`；從候選版
@@ -556,3 +599,7 @@ Commit `df03744`（沒有跑 workflow，`[skip ci]`）讓它在 pull request 已
 - Nextcloud 套件自己寫明的固定位址限制（它的 README）：整個服務一起啟動（開機）時，閘道啟動前 office 可能在 app
   之後用較低的位址加入；在還沒有被固定過的 bridge 上手動重新啟動閘道或 office。這兩種都不是第 3 步。
 - EMQX 斷線時間變長（大約 1 到 2 秒）對真實裝置和它們重新連線時機的影響。
+- 錯誤登入探測的錯誤密碼出現在被記錄的那一行裡：執行 52219339620 裡沒有任何一次探測登入剛好在對照組 broker 停止的
+  那一刻帶著密碼連進來（32 行記錄全部來自連線用戶端和它們的正確密碼），所以「真的記錄到的錯誤密碼被換掉」這件事在
+  那次沒有從頭到尾跑到；遮蔽和替換的數量（比之前多一個）和單元測試說明這個值會被遮住和換掉。
+- 驗證測試工具修正的那次執行只有 2 個樣本（之前的候選版執行有 6 個）。
