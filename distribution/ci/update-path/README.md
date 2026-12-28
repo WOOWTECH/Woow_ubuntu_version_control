@@ -2,9 +2,10 @@
 
 `.github/workflows/update-path-e2e.yml` runs the reference machine's next maintenance step for real on
 throwaway GitHub-hosted Ubuntu 24.04 runners, starting from the versions the reference machine runs (release lock
-`distribution/releases/2026.12.27-rc1`, with its provenance), one step at a time. The whole path runs as 2 samples
-(job `update-path`, at most 2 at a time; run 52207324200 ran 6, the later validation run of the harness fixes 2), each
-on a fresh runner:
+`distribution/releases/2026.12.27-rc1`, with its provenance), one step at a time. The whole path runs as N samples
+(job `update-path`, at most 2 at a time; N is the dispatch input `samples`, 1 to 6, default 2, also on a push to main
+that changes the workflow or this folder; a full acceptance run uses 6, as run 52207324200 did; the later validation
+run of the harness fixes ran 2), each on a fresh runner:
 
 1. **Owner sudo block** (`owner-sudo-step.sh`): pasted as one heredoc block into an interactive shell of a
    second sudo account, through a terminal. Cockpit refuses the main account, so on the reference machine the
@@ -30,7 +31,7 @@ git object of every product path (`scripts/`, `quadlet/`, `systemd/`, `config/`,
 tests those commits; when a merge ref has moved on meanwhile, a job fetches the recorded commit by its SHA or merges
 the same two parents again and requires the same tree (`candidates-used.json` says which). The last job,
 `aggregate`, puts every sample and the reproduction job into one table (`aggregate.py --min-samples N`: at least N
-passed samples, the workflow passes 2 for its 2 samples; the reproduction job's results must be there and pass, its
+passed samples, the workflow passes N for its N samples; the reproduction job's results must be there and pass, its
 positive control included; over all of them no silent `install.sh` stop, no bridge MAC change, no accepted bad login,
 no password in a log, no start gate error) and resolves the candidates again (`candidates.py compare`): their product
 paths must still be the tested ones. Once
