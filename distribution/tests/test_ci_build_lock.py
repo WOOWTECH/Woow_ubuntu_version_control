@@ -375,12 +375,21 @@ class PinnedSourcesFetch(unittest.TestCase):
         self.assertEqual(set(pinned_sources.FIRST_BOOT_SOURCES), edited)
         self.assertLessEqual(set(pinned_sources.FIRST_BOOT_SOURCES), set(self.release.LOCK['sources']))
         self.assertEqual(pinned_sources.REFUSED, ('Woow_podman_woowtechbot',))  # internal only, never in public CI
+        # and the sources the component steps install from: every component repository but the Cockpit (the Apporo
+        # tunnel unit is an overlay here) and woowtechbot (refused)
+        components = {spec['repo'] for spec in self.release.COMPONENTS.values()}
+        self.assertEqual(set(pinned_sources.COMPONENT_SOURCES), components - {'Woow_cockpit', 'Woow_podman_woowtechbot'})
+        # and the MCP server repository woow-release.py mcp installs from (its Headscale settings validator)
+        self.assertEqual(pinned_sources.MCP_SOURCES, (self.release.MCP_REPO,))
+        self.assertEqual(pinned_sources.DEFAULT_SOURCES,
+                         pinned_sources.FIRST_BOOT_SOURCES + pinned_sources.COMPONENT_SOURCES + pinned_sources.MCP_SOURCES)
+        self.assertFalse(set(pinned_sources.DEFAULT_SOURCES) & set(pinned_sources.REFUSED))
 
     def test_each_repository_is_fetched_at_the_commit_the_selected_lock_pins(self):
         code, commands, out = self.main([str(self.dest)])
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(commands), 4 * len(pinned_sources.FIRST_BOOT_SOURCES))
-        for number, repo in enumerate(pinned_sources.FIRST_BOOT_SOURCES):
+        self.assertEqual(len(commands), 4 * len(pinned_sources.DEFAULT_SOURCES))
+        for number, repo in enumerate(pinned_sources.DEFAULT_SOURCES):
             folder, commit = str(self.dest / repo), self.release.LOCK['sources'][repo]
             self.assertEqual(commands[4 * number:4 * number + 4], [
                 ['git', 'init', '-q', folder],
@@ -413,6 +422,17 @@ class PinnedSourcesFetch(unittest.TestCase):
 
 
 class Mutations(unittest.TestCase):
+    def test_the_targeted_tests_never_reuse_bytecode_of_another_mutation(self):
+        # a .pyc stays valid while the source keeps its size and modification second: two mutations of one file with
+        # the same size change, written within one second, would share the first one's bytecode
+        with mock.patch.object(mutations.subprocess, 'run') as run:
+            mutations.run_tests(Path('/copy'), ['test_x.T.test_y'])
+        args, kwargs = run.call_args
+        self.assertEqual(args[0][:4], [mutations.sys.executable, '-B', '-m', 'unittest'])
+        self.assertEqual(args[0][-1], 'test_x.T.test_y')
+        self.assertEqual(kwargs['cwd'], Path('/copy/distribution/tests'))
+        self.assertEqual(kwargs['env']['PYTHONDONTWRITEBYTECODE'], '1')  # also for the Python programs a test starts
+
     def test_every_mutation_names_a_file_and_tests_that_exist(self):
         for finding, what, path, old, new, tests in mutations.MUTATIONS:
             with self.subTest(what=what):
@@ -448,16 +468,24 @@ class Workflows(unittest.TestCase):
                     self.assertTrue(minutes and 0 < int(minutes[1]) <= 330, job)
 
     def test_distribution_yml_keeps_its_triggers(self):
+        # The public-hygiene change (PR #17) adds 'scripts/**' to both path lists; either form keeps the triggers,
+        # so main stays green whichever of the two lands first.
         head = self.text('distribution.yml').split('\npermissions:', 1)[0]
-        self.assertEqual(head, "name: Reproducible Ubuntu distribution\non:\n  push:\n"
-                               "    paths: ['README.md', 'distribution/**', '.github/workflows/distribution.yml']\n"
-                               "  pull_request:\n"
-                               "    paths: ['README.md', 'distribution/**', '.github/workflows/distribution.yml']")
+        forms = []
+        for scripts in ("", "'scripts/**', "):
+            paths = f"    paths: ['README.md', 'distribution/**', {scripts}'.github/workflows/distribution.yml']"
+            forms.append(f"name: Reproducible Ubuntu distribution\non:\n  push:\n{paths}\n  pull_request:\n{paths}")
+        self.assertIn(head, forms)
 
-    def test_the_vendor_pin_workflow_runs_only_for_its_branch_and_keeps_nothing(self):
+    def test_the_vendor_pin_workflow_runs_on_main_for_its_inputs_and_keeps_nothing(self):
+        # pushes to main that change the release lock, the installer, build.py, the build-lock helpers or the
+        # workflow itself, and by hand; never on pull requests
         text = self.text('build-lock-vendor-pins.yml')
         trigger = text.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
-        self.assertEqual(trigger, '  push:\n    branches: [feat/build-from-release-lock-20261227]\n  workflow_dispatch:')
+        paths = ("['distribution/releases/2026.12.27-rc1/**', 'distribution/installer/**', "
+                 "'distribution/image/build.py', 'distribution/ci/build-lock/**', "
+                 "'.github/workflows/build-lock-vendor-pins.yml']")
+        self.assertEqual(trigger, f'  push:\n    branches: [main]\n    paths: {paths}\n  workflow_dispatch:')
         for word in ('secrets.', 'upload-artifact', 'pull_request', 'printenv', 'set -x'):
             self.assertNotIn(word, text)
 

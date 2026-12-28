@@ -3,7 +3,8 @@
 
 Stops the services, removes every per-device identity, login, service secret,
 log and history listed in seal-manifest.json, keeps the images and unit files,
-adds first-boot and account gates, enables the first-boot units, masks SSH for
+adds first-boot and account gates, holds unattended upgrades until first boot has
+finished (and keeps needrestart off the first-boot units), enables the first-boot units, masks SSH for
 delivered devices (release setting "ssh" in first-boot-plan.json, default off)
 and writes the seal record. It runs only on the machine that build.py marked as
 the build machine (--root /), or on a fake tree marked for tests. --dry-run
@@ -25,6 +26,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import subprocess
 import sys
 
@@ -55,10 +57,8 @@ def gate_text(scope):
             f'ConditionPathExists=|{prefix}{running}\nConditionPathExists=|{prefix}{done}\n')
 
 
-def account_gate_text(scope, gate):
-    marker = ('%h/' + lib.ACCOUNT_MARKERS if scope == 'user' else '/etc/woow-image/accounts') + '/' + gate['id'] + '.ready'
-    return (f'[Unit]\n# Needs {gate["account"]}. Create the marker after configuring it, then start the unit.\n'
-            f'ConditionPathExists={marker}\n')
+# shared with woow-release.py components, which writes the same gate before it installs a gated unit
+account_gate_text = lib.account_gate_text
 
 
 def build_machine_problem(marker, progress, current_machine_id, user):
@@ -237,6 +237,24 @@ class Sealer:
     def quadlet_digests(self):
         qdir = self.home / '.config/containers/systemd'
         return {p.name: lib.sha256_file(p) for p in sorted(qdir.iterdir()) if p.is_file()} if qdir.is_dir() else {}
+
+    def mcp_path_tokens(self):
+        """Salted fingerprints of the build machine's MCP tokens (the path tokens the MCP edge passes), never values.
+
+        Read from each running MCP admin before the services stop; seal then removes them with the volumes.
+        first-boot.py (mcp-edge-tokens) and verify.py dynamic refuse a device token with one of these fingerprints.
+        The salt is new for every image and travels in the seal record."""
+        salt = secrets.token_hex(16)
+        fingerprints = {}
+        qdir = self.home / '.config/containers/systemd'
+        if self.system:
+            for container in lib.mcp_admin_containers(qdir):
+                result = self.as_user(['podman', 'exec', container, 'cat', lib.MCP_ADMIN_CONFIG], capture=True)
+                state, token = lib.mcp_token_state(result.stdout if result.returncode == 0 else '')
+                if token is not None:
+                    fingerprints[container] = lib.token_fingerprint(salt, token)
+        return {'salt': salt, 'build_fingerprints': fingerprints,
+                'edge_installed': (qdir / lib.MCP_EDGE_UNIT).is_file()}
 
     def canary(self):
         path = lib.under(self.root, lib.CANARY_RECORD)
@@ -433,6 +451,15 @@ class Sealer:
             else:
                 self.write_file(system_dir / (gate['unit'] + '.d') / lib.ACCOUNT_DROPIN, account_gate_text('system', gate))
 
+    def upgrade_hold(self):
+        """Unattended upgrades wait for first boot, and needrestart never restarts the first-boot units
+        (imagelib UPGRADE_HOLD_TEXT, NEEDRESTART_TEXT; verify.py static and dynamic check both)."""
+        system_dir = lib.under(self.root, 'etc/systemd/system')
+        for unit in lib.UPGRADE_HOLD_UNITS:
+            self.write_file(system_dir / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN, lib.UPGRADE_HOLD_TEXT,
+                            entry_id='upgrade-hold')
+        self.write_file(lib.under(self.root, lib.NEEDRESTART_CONF), lib.NEEDRESTART_TEXT, entry_id='upgrade-hold')
+
     def enable_first_boot(self):
         if self.system:
             self.actions.setdefault('enable', []).extend(FIRST_BOOT_UNITS)
@@ -500,7 +527,15 @@ class Sealer:
                       'service_home': '/' + self.home_rel,
                       'build_identity': self.identity_hashes(), 'images': self.image_ids(),
                       'quadlets': self.quadlet_digests(), 'placeholder_hostname': self.manifest['placeholder_hostname'],
-                      'canary': self.canary()}
+                      'canary': self.canary(), 'mcp_path_tokens': self.mcp_path_tokens(),
+                      # build.py's INTERNAL-ONLY mark (image.json): capture.py copies it into the image manifest and
+                      # prints it, flash prints it again
+                      'internal_only': bool(image.get('internal_only')),
+                      'internal_only_components': list(image.get('internal_only_components') or []),
+                      'internal_only_reason': image.get('internal_only_reason')}
+            if record['internal_only']:
+                self.warnings.append('INTERNAL-ONLY image: contains ' + ', '.join(record['internal_only_components']) +
+                                     ' (never publish it or hand it to customers)')
             if image.get('ci_scope'):
                 # build.py --ci-scope: capture.py copies it into the image manifest, and flash refuses the image
                 record['ci_scope'] = image['ci_scope']
@@ -519,6 +554,7 @@ class Sealer:
         self.gdm_autologin_off()
         self.lock_accounts()
         self.gates()
+        self.upgrade_hold()
         self.enable_first_boot()
         self.ssh_off(ssh)
         record.update({'state': 'sealed', 'sealed_utc': lib.utc_now(), 'ssh': ssh,

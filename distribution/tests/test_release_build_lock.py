@@ -556,14 +556,15 @@ class ApplyVendorStep(unittest.TestCase):
         self.assertEqual(r.APPLY_STEPS[:2], ['vendor', 'platform'])
         calls = []
         steps = ['vendor_install', 'platform_install', 'fetch_sources', 'source_modes', 'import_images', 'patch_images',
-                 'patch_first_boot', 'configure', 'install_apps', 'office', 'native', 'cockpit', 'mcp', 'verify']
+                 'patch_first_boot', 'configure', 'install_apps', 'office', 'native', 'cockpit', 'mcp',
+                 'install_components', 'verify']
         old = os.umask(0o022)
         self.addCleanup(os.umask, old)  # main() sets its own umask
         for argv, expected in ((['vendor'], ['vendor_install']),
                                (['apply'], ['vendor_install', 'platform_install', 'fetch_sources', 'source_modes',
                                             'import_images', 'patch_images', 'patch_first_boot', 'patch_first_boot',
                                             'configure', 'install_apps', 'office', 'native', 'cockpit', 'mcp',
-                                            'local-links.py', 'backup-catalog.py', 'verify'])):
+                                            'local-links.py', 'backup-catalog.py', 'install_components', 'verify'])):
             calls.clear()
             with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
                 stack.enter_context(patch.object(r, 'STATE', Path(tmp) / 'state'))
@@ -825,8 +826,10 @@ class PlatformPackages(unittest.TestCase):
 
 class Materials(unittest.TestCase):
     def test_private_images_need_a_committed_checksum_index(self):
-        private = [i for i, rec in r.LOCK['images'].items() if rec['private_material']]
+        # every private image but the optional internal-only one (woowtechbot), which the materials may leave out
+        private = [i for i, rec in r.LOCK['images'].items() if rec['private_material'] and i not in r.optional_images()]
         self.assertTrue(private)
+        self.assertEqual(r.optional_images(), {r.LOCK['containers']['woowtechbot']['image_id']})
         with tempfile.TemporaryDirectory() as tmp, patch.object(r, 'MATERIALS', None), \
                 patch.object(r, 'image_exists', return_value=False), patch.object(r, 'run') as command, \
                 patch.object(r.subprocess, 'Popen') as stream, self.assertRaises(SystemExit) as refused:

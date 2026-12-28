@@ -263,7 +263,7 @@ woowtechbot 映像是本機自建的私有映像，裡面有 Google Antigravity�
 
 - **品牌**：`woowtech` 或 `apporo`。預設品牌還沒決定，所以品牌是建置時的輸入：
   `--brand <品牌> --brand-lock 2026.12.27-rc1-dual-brand.json`。
-- 21 個私有映像的授權素材。這個版本的 `materials.json` 等匯出素材時再寫。
+- 21 個私有映像的授權素材。這個版本的 `materials.json` 等匯出素材時再寫。woowtechbot 的素材可以不給：沒有它時母片不裝 woowtechbot，也不會因為它標成「只限內部」；有它時母片就是「只限內部」。
 - Tailscale 1.104.5 和 RustDesk 1.5.1，各自用上面的 sha256 檢查。
 - Node.js 20（nodejs 20.20.2-1nodesource1），用上面的 sha256 檢查。
 - 參考機上的手動修改不用準備：建置時不照做（狀態見[參考機上的手動修改](#參考機上的手動修改)）。
@@ -277,12 +277,15 @@ woowtechbot 映像是本機自建的私有映像，裡面有 Google Antigravity�
 有自己一個 `b17fa3d7e4b4` 的資料夾（另外 8 個還是 `a63ba8574a8d`）；原生安裝程式之後，建置用
 [native-clis/](native-clis/) 裡提交的 npm 檔案跑 `npm ci`（Claude Code 2.1.346、Codex 0.177.4）；
 `remote-tailscale`、`remote-rustdesk` 和 `vendor-nodejs` 先核對大小和 sha256 再安裝上面的版本；
-Pi 入口改用上游 `deploy.py` 的模式，兩種模式都裝得起來。還沒做完的：
+Pi 入口改用上游 `deploy.py` 的模式，兩種模式都裝得起來；五個建置元件（woowtechbot、MCP 入口、看門狗、
+Headscale ngrok、Apporo 入口）已經是真的步驟（`woow-release.py components`、建置計畫的 `component-*` 步驟；
+見 [golden-image.zh-TW.md](../../docs/golden-image.zh-TW.md)）。還沒做完的：
 
-- `distribution/image/build-plan.json` 裡標成 `pending-new-lock` 的步驟（woowtechbot、MCP 入口、
-  看門狗、Headscale ngrok、Apporo 入口）。
-- 私有映像的 `materials.json`。
-- 來源修改和冒煙檢查是照 2026.11.15-rc1 的 commit 寫的；第一次在建置機上跑時才會對這些 commit 檢查。
+- 私有映像的 `materials.json`（材料裡有 woowtechbot 映像時才會裝它，母片也因此標成「只限內部」）。
+- `woow-release.py` 的來源修改（`patch_first_boot` 和 Nextcloud 備份修改、元件來源的 `patch_images`、
+  Headscale ngrok 服務檔的產生）由 `distribution/tests/test_pinned_sources.py` 對這份版本鎖固定的 commit 檢查
+  （`distribution.yml` 會下載這些來源，而且這些測試一定要跑）；冒煙檢查和需要私有映像的元件
+  （MCP 入口後面的 MCP 產品、woowtechbot、Apporo 通道）要到第一次在建置機上跑時才是真的跑過。
 - 交出去的機器上 RustDesk 用哪個畫面（見上面）。
 
 ## 怎麼重新檢查

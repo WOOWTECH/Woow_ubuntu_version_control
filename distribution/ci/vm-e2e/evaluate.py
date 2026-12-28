@@ -28,8 +28,30 @@ APPS_OUT_OF_SCOPE = {1: ('ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'),
 # What verify.py dynamic leaves out on a device flashed from the image of each stage (the checks that carry
 # outside_ci_scope), no more and no less: the entry points of the applications outside the stage, and in
 # stage 1, which installs no application, the service secrets.
-OUTSIDE_CI_SCOPE = {1: {'http-entry-points': list(APPS_OUT_OF_SCOPE[1]), 'podman-secrets-created': ['every application']},
-                    2: {'http-entry-points': list(APPS_OUT_OF_SCOPE[2])}}
+OUTSIDE_CI_SCOPE = {1: {'http-entry-points': list(APPS_OUT_OF_SCOPE[1]), 'podman-secrets-created': ['every application'],
+                        'build-components': ['mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress',
+                                             'woowtechbot (internal-only image)']},
+                    2: {'http-entry-points': list(APPS_OUT_OF_SCOPE[2]),
+                        # woowtechbot: internal only, never built or pulled in public CI
+                        'build-components': ['woowtechbot (internal-only image)'],
+                        # stage 2 installs the MCP edge without an MCP product (private images) and the Apporo
+                        # tunnel without its image (private material): verify.py names both instead of asking
+                        'component-mcp-edge-tokens': ['MCP products (private images)'],
+                        'component-account-gated': ['apporo-cockpit-tunnel image (private material)']}}
+# Build components each stage installs (build.py CI_SCOPES components; woowtechbot never: internal only)
+STAGE_COMPONENTS = {2: ('mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress')}
+# Checklist rows of the build components, and what a CI run cannot check about each
+COMPONENT_ROWS = {
+    'mcp-edge': ('B11', 'MCP edge component', 'the token URLs pass to the MCP products, which run private images'),
+    'hc-watchdog': ('B12', 'Health-check watchdog component', None),
+    'headscale-ngrok': ('B13', 'Headscale ngrok channel component (account-gated)',
+                        'starting it needs an ngrok account and Headscale (private images)'),
+    'apporo-ingress': ('B14', 'Apporo ingress component (tunnel account-gated, PWA per device)',
+                       'the tunnel image is private material; the PWA needs a public origin and a Pi entrance'),
+    'woowtechbot': ('B15', 'woowtechbot component (internal only)', None),
+}
+# the account-gated unit of each gated component (verify.py GATED_COMPONENTS)
+COMPONENT_GATED_UNITS = {'headscale-ngrok': 'headscale-ngrok.service', 'apporo-ingress': 'apporo-cockpit-tunnel.service'}
 # stage 2 (build.py --ci-scope stage2): packages whose images are all public, with their checklist row
 STAGE_PACKAGES = {
     2: {'emqx': ('H3', 'EMQX', ('woow-emqx', 'woow-emqx-entrance'),
@@ -52,10 +74,10 @@ H_NOT_COVERED = {
     'H11': 'Headscale runs private images (headscale, headplane), never pulled in public CI',
     'H12': 'the Cloudflare tunnel web GUI runs a private image (woow-cf-tunnel), never pulled in public CI',
     'H14': 'the MCP management containers run private images (*-mcp-admin), never pulled in public CI',
-    'H15': 'MCP edge is a build component (component-mcp-edge) outside the CI scopes',
+    'H15': 'the MCP edge (build component component-mcp-edge) is installed by stage 2 only',
     'H17': 'internal-only image; never built or pulled in public CI',
     'H19': 'the backup catalog (release-backup-catalog) lists every application; outside the CI scopes',
-    'H20': 'the health-check watchdog is a build component (component-hc-watchdog) outside the CI scopes',
+    'H20': 'the health-check watchdog (build component component-hc-watchdog) is installed by stage 2 only',
 }
 # containers named by H_NOT_COVERED as private (checked against the lock by the unit tests)
 H_PRIVATE_CONTAINERS = {'H2': ('homeassistant',), 'H5': ('litellm',), 'H6': ('hermes-agent',), 'H7': ('open-design',),
@@ -576,9 +598,11 @@ def evaluate(folder, commit=None, stage=1):
         http1 = boot1.get('http') or {}
         c.add('H1', 'Cockpit (platform)', 'partial' if http1.get('cockpit') == 200 else 'fail', 'device',
               f"http://127.0.0.1:9090/ping -> {http1.get('cockpit')}; logging in and the application list need a browser")
+        apporo = ('apporo-cockpit-tunnel is installed account-gated (B14); the Apporo PWA is installed per device '
+                  '(parallel-ingress.py)' if 'apporo-ingress' in STAGE_COMPONENTS.get(stage, ()) else
+                  'the Apporo ingress (component-apporo-ingress) is outside this stage')
         c.add('H16', 'Cockpit PWA', 'partial' if http1.get('cockpit-pwa') == 200 else 'fail', 'device',
-              f"woow-cockpit-pwa -> {http1.get('cockpit-pwa')}; the apporo PWA and apporo-cockpit-tunnel are outside the CI "
-              "scopes (component-apporo-ingress)")
+              f"woow-cockpit-pwa -> {http1.get('cockpit-pwa')}; {apporo}")
         lock_pi = None
         try:
             lock_pi = json.loads((Path(__file__).resolve().parents[2] / 'releases' / str(release) / 'lock.json')
@@ -608,6 +632,7 @@ def evaluate(folder, commit=None, stage=1):
         c.ok('VM-CANARY-DEVICE', 'Canary absent on the device', canary.get('searched') and not canary.get('files_with_canary'),
              'device', f"{canary.get('files_searched')} files searched, found in {canary.get('files_with_canary')}")
     f12_row(c, stage, boot1, boot2, harness)
+    f17_row(c, boot1, static, dyn1)
     pam_rows(c, boot2)
     code, _, err = res.wrapped('negative-f14-dry.json')
     code2, _, err2 = res.wrapped('negative-f14-real.json')
@@ -618,12 +643,16 @@ def evaluate(folder, commit=None, stage=1):
     c.not_covered('F9', 'Offline first boot (optional)', 'not run')
     c.not_covered('F16', 'SSH can be turned on for one device (optional)', 'not run')
     remote_access(c, boot1, res.load('build-facts.json') or {}, dyn1, release)
+    component_rows(c, stage, record, static, dyn1, (res.load('device/boot2/verify-dynamic.json') or {}).get('output'),
+                   boot1, boot2)
     for ident, title in (('H2', 'Home Assistant'), ('H3', 'EMQX'), ('H4', 'n8n'), ('H5', 'LiteLLM'), ('H6', 'Hermes'),
                          ('H7', 'Open Design'), ('H8', 'Omnigent'), ('H9', 'Nextcloud'), ('H10', 'Odoo'), ('H11', 'Headscale'),
                          ('H12', 'Cloudflare tunnel web GUI'), ('H13', 'code-server'), ('H14', 'MCP management'),
                          ('H15', 'MCP edge'), ('H17', 'woowtechbot (internal only)'), ('H19', 'Backup'),
                          ('H20', 'Health-check watchdog')):
         package = next(((app, spec) for app, spec in STAGE_PACKAGES.get(stage, {}).items() if spec[0] == ident), None)
+        if ident in ('H15', 'H20') and stage in STAGE_COMPONENTS:
+            continue  # component_rows
         if package:
             package_row(c, ident, title, package[0], package[1], boot1, boot2)
         elif ident in H_NOT_COVERED:
@@ -679,6 +708,74 @@ FIRST_BOOT_DROPIN = '05-woow-first-boot-gate.conf'
 F12_TITLE = 'An account service starts once its account is set up'
 
 
+F17_TITLE = 'Unattended upgrades wait for first boot'
+F17_STATIC = ('upgrade-hold', 'needrestart-first-boot', 'upgrade-timers-enabled')
+F17_DYNAMIC = ('upgrade-timers-active', 'upgrade-hold-loaded')
+
+
+def usec(values, name):
+    try:
+        return int((values or {}).get(name) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def f17_row(c, boot1, static, dyn1):
+    """F17: in boot 1 the CI started an unattended-upgrades run while first boot ran (woow-ci-force-upgrade.service).
+    Pass: systemd held that run (a waiting job) until first boot had finished, first boot ran once and was never
+    stopped or restarted (same invocation, one start, no stop), the upgrade ran after first boot, the timers are
+    active and enabled again (verify.py dynamic), and the image carries the hold and the needrestart override
+    (verify.py static)."""
+    hold = boot1.get('upgrade_hold') if isinstance(boot1.get('upgrade_hold'), dict) else None
+    if not boot1 or hold is None:
+        c.ok('F17', F17_TITLE, None, 'device', 'no boot 1 upgrade-hold facts')
+        return
+    forced = hold.get('forced') if isinstance(hold.get('forced'), dict) else {}
+    problems = []
+    if not forced:
+        problems.append('the CI-only unit did not start an upgrade run (no record)')
+    at_start = forced.get('first_boot_at_start') or {}
+    if forced and at_start.get('ActiveState') != 'activating':
+        problems.append(f"first boot was {at_start.get('ActiveState')} when the upgrade run was started, not running")
+    if forced and forced.get('start_exit') != 0:
+        problems.append(f"systemctl start --no-block apt-daily-upgrade.service exit {forced.get('start_exit')}")
+    waiting = [j for j in forced.get('jobs_after_start') or [] if 'apt-daily-upgrade.service start waiting' in j]
+    if forced and not waiting:
+        problems.append(f"the upgrade run was not held as a waiting job: {forced.get('jobs_after_start')}")
+    if forced and (forced.get('upgrade_after_start') or {}).get('apt-daily-upgrade.service') not in ('inactive', 'dead'):
+        problems.append(f"apt-daily-upgrade.service was {(forced.get('upgrade_after_start') or {}).get('apt-daily-upgrade.service')} "
+                        'right after the start, while first boot ran')
+    first = hold.get('first_boot') or {}
+    jobs = hold.get('first_boot_jobs') or {}
+    same = bool(at_start.get('InvocationID')) and at_start.get('InvocationID') == first.get('InvocationID')
+    if not same:
+        problems.append('first boot has another invocation than when the upgrade run was started (restarted)')
+    if jobs.get('starting') != 1 or jobs.get('stopping') != 0:
+        problems.append(f"first boot job messages on boot 1: {jobs.get('starting')} starts, {jobs.get('stopping')} stops "
+                        '(must be 1 and 0)')
+    if first.get('Result') != 'success' or first.get('ActiveState') != 'active':
+        problems.append(f"first boot {first.get('ActiveState')}/{first.get('Result')}")
+    finished = usec(first, 'ActiveEnterTimestampMonotonic')
+    upgrade = (hold.get('upgrade') or {}).get('apt-daily-upgrade.service') or {}
+    began, ended = usec(upgrade, 'InactiveExitTimestampMonotonic'), usec(upgrade, 'ExecMainExitTimestampMonotonic')
+    if not finished or not began or began < finished:
+        problems.append(f'the upgrade run began at {began} us, first boot finished at {finished} us (monotonic)')
+    if not ended or hold.get('jobs_left'):
+        problems.append(f"the upgrade run did not finish before the checks: jobs {hold.get('jobs_left')}")
+    for name in F17_STATIC:
+        if status_of(static, name) != 'pass':
+            problems.append(f'verify.py static {name} {status_of(static, name)}')
+    for name in F17_DYNAMIC:
+        if status_of(dyn1, name) != 'pass':
+            problems.append(f'verify.py dynamic {name} {status_of(dyn1, name)}')
+    log = (hold.get('unattended_upgrades_log') or {}).get('upgrade_lines') or []
+    detail = (f"upgrade run started {forced.get('monotonic_usec')} us while first boot was {at_start.get('ActiveState')}, "
+              f"held as {waiting[0] if waiting else 'no waiting job'}; first boot finished {finished} us "
+              f"(one start, no stop, same invocation {same}); upgrade began {began} us, ended {ended} us, result "
+              f"{upgrade.get('Result')}; timers {hold.get('timers')}; unattended-upgrades log: {log[-2:] or 'nothing'}")
+    c.ok('F17', F17_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '') + detail)
+
+
 def stand_in_problems(gate, boot2_gate):
     """F12 for one CI-only stand-in (device.sh): only the image's account gate applies to it; the boot skipped
     it; a start without the marker is refused, with the marker it starts, and without it again it is refused."""
@@ -718,9 +815,12 @@ def stand_in_problems(gate, boot2_gate):
 
 
 def f12_row(c, stage, boot1, boot2, harness):
-    """F12: no CI scope installs an account-gated package, so device.sh adds two CI-only stand-ins under the names
-    of gated units whose packages no scope installs (one user, one system unit); the account gate drop-ins that
-    seal.py wrote into the image decide whether they start. Without the stand-ins F12 is untested: a failure."""
+    """F12: device.sh adds two CI-only stand-ins under the names of gated units whose packages no scope installs
+    (one user, one system unit: woow-pi-vpn-proxy needs a Pi entrance, cockpit-apporo-pi-public a public Apporo
+    route); the account gate drop-ins that seal.py wrote into the image decide whether they start. The gated units a
+    stage installs for real (stage 2: headscale-ngrok, apporo-cockpit-tunnel) cannot start in CI (no account, private
+    images): they must carry the account gate here, and verify.py checks them off (component-account-gated, B13,
+    B14). Without the stand-ins F12 is untested: a failure."""
     gates = (boot1.get('gates') or {}).get('gates') or []
     later = {g['unit']: g for g in (boot2.get('gates') or {}).get('gates') or []}
     stand_ins = (harness.get('ci_hook') or {}).get('gate_stand_ins') or {}
@@ -746,10 +846,12 @@ def f12_row(c, stage, boot1, boot2, harness):
         return
     if scopes != {'user', 'system'}:
         problems.append(f'stand-ins tested for {sorted(map(str, scopes))}, not for a user and a system unit')
+    real = sorted(g['unit'] for g in gates if g.get('load_state') == 'loaded' and g['unit'] not in stand_ins)
     detail = (f"CI-only stand-ins {', '.join(tested)} with the image's account gate: skipped at boot without the "
               "marker (enabled), refused by a start without it (systemctl status names the marker), active with it, "
               "refused again once it is gone, skipped again at boot 2; the other account-gated units: drop-in present "
-              f"and naming the marker; no account-gated package is in stage {stage}")
+              f"and naming the marker; account-gated units installed in stage {stage}: " +
+              (', '.join(real) + ' (left off: verify.py component-account-gated)' if real else 'none'))
     c.ok('F12', F12_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '') + detail)
 
 
@@ -949,6 +1051,86 @@ def nodejs_row(c, release, record, build, boot1):
     c.ok('B10', NODEJS_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '')
          + f"pin {pin['version']}, node {pin.get('node_version')} (provenance.json vendor_packages); build step "
          f"vendor-nodejs {step}; " + '; '.join(seen))
+
+
+def component_rows(c, stage, record, static, dyn1, dyn2, boot1, boot2):
+    """B11-B15 (and H15, H20 in a stage that installs those components): each build component the stage installs
+    is done in the build record and passes verify.py static and dynamic (both boots); the rest is named."""
+    steps = (record or {}).get('steps') or {}
+    installed = STAGE_COMPONENTS.get(stage, ())
+    for component, (ident, title, beyond) in COMPONENT_ROWS.items():
+        if component == 'woowtechbot':
+            c.not_covered(ident, title, 'internal-only image; never built or pulled in public CI (outside_ci_scope)')
+            continue
+        if component not in installed:
+            c.not_covered(ident, title, f'not in stage {stage} (stage 2 installs ' + ', '.join(STAGE_COMPONENTS[2]) + ')')
+            continue
+        step = steps.get('component-' + component)
+        checks = {'mcp-edge': (('component-mcp-edge',), ('component-mcp-edge-tokens',)),
+                  'hc-watchdog': (('component-hc-watchdog',), ('component-hc-watchdog',)),
+                  'headscale-ngrok': (('component-account-gated',), ('component-account-gated',)),
+                  'apporo-ingress': (('component-account-gated',), ('component-account-gated',))}[component]
+        seen = {f'static {n}': status_of(static, n) for n in checks[0]}
+        seen.update({f'boot {b} {n}': status_of(d, n) for b, d in ((1, dyn1), (2, dyn2)) for n in checks[1]})
+        bad = {k: v for k, v in seen.items() if v != 'pass'}
+        down = []
+        if component == 'mcp-edge':
+            for boot, report in (('boot 1', boot1), ('boot 2', boot2)):
+                containers = {x['name']: x for x in ((report or {}).get('facts') or {}).get('containers') or []}
+                if 'woow-mcp-edge' not in containers or not container_healthy(containers['woow-mcp-edge']):
+                    down.append(boot)
+        good = step == 'done' and not bad and not down
+        result = 'fail' if not good else ('partial' if beyond else 'pass')
+        gated = COMPONENT_GATED_UNITS.get(component)
+        detail = (f"build step {step}; " + ', '.join(f'{k} {v}' for k, v in seen.items()) +
+                  (f"; woow-mcp-edge not up and healthy on {', '.join(down)}" if down else '') +
+                  (f'; {gate_evidence(gated, boot1, boot2)}' if gated else '') +
+                  (f'; not checked here: {beyond}' if beyond else ''))
+        c.add(ident, title, result, 'device', detail)
+        if component == 'mcp-edge':
+            health = (f"woow-mcp-edge not up and healthy on {', '.join(down)}" if down else
+                      'woow-mcp-edge up and healthy on both boots')
+            c.add('H15', 'MCP edge', result, 'device', f'{health}; path tokens checked by verify.py '
+                  f"(component-mcp-edge-tokens: boot 1 {status_of(dyn1, 'component-mcp-edge-tokens')}, "
+                  f"boot 2 {status_of(dyn2, 'component-mcp-edge-tokens')}); {beyond}")
+        if component == 'hc-watchdog':
+            c.add('H20', 'Health-check watchdog', result, 'device',
+                  f"podman-hc-watchdog.timer and .path active: boot 1 {status_of(dyn1, 'component-hc-watchdog')}, "
+                  f"boot 2 {status_of(dyn2, 'component-hc-watchdog')}")
+
+
+def boot_gates(report):
+    """{unit: gate row} of one boot's account-gate facts (woow-ci-facts gate_tests)."""
+    return {g.get('unit'): g for g in ((report or {}).get('gates') or {}).get('gates') or [] if isinstance(g, dict)}
+
+
+def gate_at_boot(row):
+    """What one boot did with a gated unit: systemd skipped it by its condition, or never tried to start it."""
+    at = (row or {}).get('at_boot') or {}
+    if not at:
+        return 'not loaded'
+    if not at.get('condition_checked'):
+        return 'not attempted (systemd never evaluated its condition)'
+    return 'skipped by its account gate' if at.get('condition') == 'no' else f"condition {at.get('condition')}"
+
+
+def gate_evidence(unit, boot1, boot2):
+    """What the boots show of a gated component unit's account gate, and where this run proves that gate when the
+    unit itself was never attempted (headscale-ngrok in stage 2: its Network=headscale.network has no network unit
+    without Headscale, so nothing starts it): on the real gated units systemd skipped by their condition at boot, and
+    on the F12 stand-ins (refused without the marker, started with it)."""
+    boots = [(n, boot_gates(b)) for n, b in ((1, boot1), (2, boot2))]
+    seen = [f'boot {n}: {gate_at_boot(rows.get(unit))}' for n, rows in boots]
+    text = f"{unit} {', '.join(seen)}"
+    if any('not attempted' in s for s in seen):
+        skipped = sorted({u for _, rows in boots for u, g in rows.items() if u != unit and not g.get('stand_in')
+                          and gate_at_boot(g) == 'skipped by its account gate'})
+        stand_ins = sorted({u for _, rows in boots for u, g in rows.items() if g.get('stand_in')})
+        proof = [f"{', '.join(skipped)} (skipped by its condition at boot)"] if skipped else []
+        proof += [f"the F12 stand-ins {', '.join(stand_ins)}"] if stand_ins else []
+        text += ('; this run does not exercise its gate (verify.py checks that the loaded unit carries it); the same '
+                 'account gate is proven on ' + (' and '.join(proof) if proof else 'no unit of this run'))
+    return text
 
 
 def container_healthy(container):

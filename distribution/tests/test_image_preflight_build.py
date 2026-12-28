@@ -484,24 +484,86 @@ class BuildTests(unittest.TestCase):
         self.assertIn('gdisk', extras['packages'])
         self.assertIn('reference machine baseline', extras['summary'])
 
-    def test_plan_reuses_release_actions_and_blocks_unpinned_components(self):
+    def test_plan_reuses_release_actions_and_runs_the_component_steps(self):
         view = self.make(address='198.51.100.9', brand='woowtech').view()
         steps = {row['id']: row for row in view['steps']}
         self.assertIn('woow-release.py apps --address 198.51.100.9', steps['release-apps']['commands'][0])
         self.assertTrue(steps['release-cockpit']['commands'][0].endswith('cockpit --address 198.51.100.9 --brand woowtech'))
         self.assertIn('--materials /mnt/materials/images', steps['release-images']['commands'][0])
-        self.assertTrue(steps['component-woowtechbot']['blocked'])
         self.assertIsNone(steps['release-apps']['blocked'])
-        self.assertFalse(view['release_eligible'])
+        # the five build components are real steps: woow-release.py components, one component each, all images
+        components = [row for row in view['steps'] if row['kind'] == 'component']
+        self.assertEqual([row['id'] for row in components],
+                         ['component-woowtechbot', 'component-mcp-edge', 'component-hc-watchdog',
+                          'component-headscale-ngrok', 'component-apporo-ingress'])
+        for row in components:
+            self.assertIsNone(row['blocked'], row['id'])
+            self.assertEqual(len(row['commands']), 1)
+            self.assertTrue(row['commands'][0].endswith('woow-release.py components --components ' +
+                                                        row['id'].removeprefix('component-')), row['commands'])
+        self.assertEqual([s['id'] for s in self.make().plan['steps'] if s.get('status')], [])  # none pending-new-lock
+        self.assertTrue(view['release_eligible'])
         order = [row['id'] for row in view['steps']]
         self.assertLess(order.index('preflight'), order.index('mark-build-machine'))
         self.assertLess(order.index('release-verify'), order.index('install-first-boot'))
+        # after every application, the MCP products and the backup catalog; before the canary and release-verify
+        for row in components:
+            self.assertLess(order.index('release-backup-catalog'), order.index(row['id']))
+            self.assertLess(order.index(row['id']), order.index('plant-canary'))
+
+    def test_a_component_step_is_blocked_unless_the_lock_and_the_installer_pin_it(self):
+        lock = json.loads(json.dumps(self.release[1]))
+        del lock['sources']['Woow_podman_mcp_edge']
+        del lock['containers']['headscale-ngrok']
+        builder = build.Build(args(), home=self.tmp.name, release=(self.release[0], lock, self.release[2]),
+                              identity=('c' * 40, False), gather=lambda: dict(FRESH), marked=lambda: True)
+        steps = {row['id']: row for row in builder.view()['steps']}
+        self.assertEqual(steps['component-mcp-edge']['blocked'],
+                         'repository not pinned in the release lock: Woow_podman_mcp_edge')
+        self.assertEqual(steps['component-mcp-edge']['commands'], [])
+        self.assertIn("containers not in the release lock: ['headscale-ngrok']", steps['component-headscale-ngrok']['blocked'])
+        self.assertIsNone(steps['component-hc-watchdog']['blocked'])
+        self.assertFalse(builder.view()['release_eligible'])
+        unknown = build.Build(args(), home=self.tmp.name, release=self.release, identity=('c' * 40, False),
+                              gather=lambda: dict(FRESH), marked=lambda: True, components={})
+        self.assertEqual(unknown.blocked(next(s for s in unknown.plan['steps'] if s['id'] == 'component-mcp-edge')),
+                         'not a component of woow-release.py components: mcp-edge')
+        other = build.Build(args(), home=self.tmp.name, release=self.release, identity=('c' * 40, False),
+                            gather=lambda: dict(FRESH), marked=lambda: True,
+                            components=dict(build.release_components(),
+                                            **{'mcp-edge': dict(build.release_components()['mcp-edge'], repo='Other')}))
+        self.assertIn('the plan names Woow_podman_mcp_edge, woow-release.py Other',
+                      other.blocked(next(s for s in other.plan['steps'] if s['id'] == 'component-mcp-edge')))
 
     def test_release_build_refuses_pending_steps_and_dirty_checkouts(self):
-        with self.assertRaises(build.lib.Refusal):
-            self.make().run()
+        plan = json.loads(build.PLAN.read_text())
+        pending = next(s for s in plan['steps'] if s['id'] == 'component-mcp-edge')
+        pending['status'] = 'pending-new-lock'
+        runner = RecordingRunner()
+        builder = build.Build(args(dry_run=False), home=self.tmp.name, release=self.release, identity=('c' * 40, False),
+                              runner=runner, plan=plan, gather=lambda: dict(FRESH), marked=lambda: True)
+        with self.assertRaises(build.lib.Refusal) as refused:
+            builder.run()
+        self.assertIn('component-mcp-edge (pending-new-lock: Woow_podman_mcp_edge has no pinned installer', str(refused.exception))
+        self.assertEqual(runner.calls, [])
         with self.assertRaises(build.lib.Refusal):
             self.make(identity=('c' * 40, True), allow_pending=True).run()
+
+    def test_the_internal_only_mark_follows_the_components_record(self):
+        builder = self.make()
+        self.assertEqual(builder.internal_only(), {'internal_only': False, 'internal_only_components': [],
+                                                   'internal_only_reason': None})
+        record = Path(self.tmp.name) / build.COMPONENTS_RECORD.format(release=builder.release)
+        record.parent.mkdir(parents=True)
+        record.write_text(json.dumps({'woowtechbot': {'state': 'not-in-materials', 'internal_only': False},
+                                      'mcp-edge': {'state': 'running'}}))
+        self.assertFalse(builder.internal_only()['internal_only'])
+        record.write_text(json.dumps({'woowtechbot': {'state': 'running', 'internal_only': True},
+                                      'mcp-edge': {'state': 'running', 'internal_only': True}}))  # not an internal-only component
+        mark = builder.internal_only()
+        self.assertEqual(mark['internal_only_components'], ['woowtechbot'])
+        self.assertTrue(mark['internal_only'])
+        self.assertIn('internal use only', mark['internal_only_reason'])
 
     def test_steps_are_logged_recorded_and_skipped_when_done(self):
         builder = self.make(allow_pending=True, only=['desktop-extras'])

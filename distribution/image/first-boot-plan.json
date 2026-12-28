@@ -31,7 +31,9 @@
     {"id": "cockpit", "release_action": "cockpit", "address": true, "summary": "Cockpit and the PWA gateway for this device's address. No Pi entrance yet: the device has none configured at first boot (see pi_entrance)."},
     {"id": "mcp", "release_action": "mcp", "summary": "New MCP management tokens."},
     {"id": "local-links", "release_action": "local-links", "summary": "HA to EMQX with the new MQTT password; native Pi to local Omnigent with the new operator password."},
-    {"id": "backup-catalog", "release_action": "backup-catalog", "summary": "Backup catalog; the engine creates this device's own emergency key when first needed."}
+    {"id": "backup-catalog", "release_action": "backup-catalog", "summary": "Backup catalog; the engine creates this device's own emergency key when first needed."},
+    {"id": "components", "release_action": "components", "summary": "The build components again (idempotent): mcp-edge renders its nginx.conf and settings, which seal removed; woowtechbot (when the image contains it) gets new settings and a new data volume; hc-watchdog, headscale-ngrok and the Apporo tunnel are left as they are (the gated units stay off)."},
+    {"id": "mcp-edge-tokens", "builtin": "mcp-edge-tokens", "summary": "The MCP edge's path tokens are this device's own: every installed MCP product has issued its token on this device (at its first start), none equals a build-machine token; recorded as salted fingerprints, never values."}
   ],
   "account_gated": [
     {"id": "headscale-ngrok", "scope": "user", "unit": "headscale-ngrok.service", "account": "this device's own ngrok account"},

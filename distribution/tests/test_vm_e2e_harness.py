@@ -20,7 +20,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / 'distribution/ci/vm-e2e'
 WORKFLOW = ROOT / '.github/workflows/golden-image-vm-e2e.yml'
-BRANCH = 'feat/golden-image-vm-e2e-20261227'
+# The VM workflow runs on main, for changes of the image tools, the installer and release locks the image build
+# and verify run, the harness or the workflow (and by hand)
+BRANCH = 'main'
+PATHS = ("['distribution/image/**', 'distribution/installer/**', 'distribution/releases/**', "
+         "'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']")
 
 
 def load(name, path):
@@ -57,19 +61,32 @@ def env_facts(machine, **extra):
     return files
 
 
-STAND_INS = {'headscale-ngrok.service': 'user', 'cockpit-apporo-pi-public.service': 'system'}
+# device.sh: the CI-only stand-ins carry the names of gated units no scope installs (stage 2 installs headscale-ngrok
+# and apporo-cockpit-tunnel for real)
+STAND_INS = {'woow-pi-vpn-proxy.service': 'user', 'cockpit-apporo-pi-public.service': 'system'}
+# the gated units stage 2 installs for real: loaded from the Quadlet generator, gated, never started in CI
+STAGE2_GATED = ('headscale-ngrok.service', 'apporo-cockpit-tunnel.service')
 PLAN_GATES = (('headscale-ngrok', 'user', 'headscale-ngrok.service'), ('apporo-tunnel', 'user', 'apporo-cockpit-tunnel.service'),
               ('piweb-public', 'system', 'woowtech-piweb-gateway-public.service'),
               ('piweb-vpn', 'user', 'woow-pi-vpn-proxy.service'), ('apporo-pi-public', 'system', 'cockpit-apporo-pi-public.service'))
 
 
-def gate_rows(boot):
-    """gate_tests output: the two CI stand-ins loaded (functional on boot 1), the other gated units not installed."""
+def gate_rows(boot, stage=1):
+    """gate_tests output: the two CI stand-ins loaded (functional on boot 1), the other gated units not installed,
+    except the ones stage 2 installs for real (loaded, gated, not started)."""
     rows = []
     for ident, scope, unit in PLAN_GATES:
         row = {'id': ident, 'scope': scope, 'unit': unit, 'dropins': ['10-woow-account-gate.conf'],
                'gate_condition_names_marker': True, 'load_state': 'not-found', 'active_state': 'inactive',
                'stand_in': False, 'fragment_path': None, 'drop_in_paths': [], 'marker_present': False}
+        if stage == 2 and unit in STAGE2_GATED:
+            # as in run 52215080695: systemd skips apporo-cockpit-tunnel by its condition at boot; it never tries
+            # headscale-ngrok (its Network=headscale.network has no network unit without Headscale)
+            row.update(load_state='loaded', fragment_path=f'/run/user/1000/systemd/generator/{unit}',
+                       drop_in_paths=[f'/home/woow/.config/systemd/user/{unit}.d/10-woow-account-gate.conf'],
+                       at_boot={'condition': 'no', 'active': 'inactive',
+                                'condition_checked': unit == 'apporo-cockpit-tunnel.service',
+                                'unit_file_state': 'generated'})
         if unit in STAND_INS:
             folder = ('/home/woow/.config/systemd/user/' if scope == 'user' else '/etc/systemd/system/') + unit + '.d/'
             row.update(load_state='loaded', stand_in=True,
@@ -101,11 +118,24 @@ def dynamic_checks(stage=1):
                                                             'first boot creates no service secret'),
                     outside_ci_scope=['every application']) if stage == 1 else
                check('podman-secrets-created', 'pass', '2 secrets'))
-    return [check('ci-scoped-image', 'warn', f'flashed from an image built with build.py --ci-scope stage{stage} ...'),
-            check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
-            check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'), secrets,
-            dict(check('http-entry-points', 'pass', f'not asked, outside CI scope stage{stage}: ' + ', '.join(OUTSIDE[stage])),
-                 outside_ci_scope=list(OUTSIDE[stage]))]
+    checks = [check('ci-scoped-image', 'warn', f'flashed from an image built with build.py --ci-scope stage{stage} ...'),
+              check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
+              check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'), secrets,
+              dict(check('http-entry-points', 'pass', f'not asked, outside CI scope stage{stage}: ' + ', '.join(OUTSIDE[stage])),
+                   outside_ci_scope=list(OUTSIDE[stage]))]
+    checks += [check('upgrade-timers-active'), check('upgrade-hold-loaded')]
+    left_out = (['mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress'] if stage == 1 else []) + \
+        ['woowtechbot (internal-only image)']
+    checks.append(dict(check('build-components', 'pass', f'not installed by CI scope stage{stage}: ' + ', '.join(left_out)),
+                       outside_ci_scope=left_out))
+    if stage == 2:  # the build components of stage 2 (verify.py component checks)
+        checks += [check('component-hc-watchdog', 'pass', 'podman-hc-watchdog.timer active, podman-hc-watchdog.path active'),
+                   dict(check('component-mcp-edge-tokens', 'pass', 'the edge is installed; this CI scope has no MCP product'),
+                        outside_ci_scope=['MCP products (private images)']),
+                   dict(check('component-account-gated', 'pass', 'headscale-ngrok.service inactive (condition no): waits '
+                              'for ...; apporo-cockpit-tunnel.service inactive (condition no): waits for ...'),
+                        outside_ci_scope=['apporo-cockpit-tunnel image (private material)'])]
+    return checks
 
 
 def nodejs_facts(version='20.20.2-1nodesource1', node='v20.20.2'):
@@ -143,6 +173,27 @@ CAPTURE_LAYOUT = [{'kind': 'raw', 'start': 0, 'length': 1024, 'what': 'protectiv
                   {'kind': 'ext', 'start': 1074790400, 'length': 192198721024, 'what': 'partition 1 ext4'},
                   {'kind': 'raw', 'start': 193273511424, 'length': 16384, 'what': 'backup GPT entries'},
                   {'kind': 'raw', 'start': 193273527808, 'length': 512, 'what': 'backup GPT header'}]
+
+
+def upgrade_hold():
+    """F17 facts of boot 1 (woow-ci-facts.py force-upgrade and upgrade_hold_facts): the forced upgrade run waited as
+    a job while first boot ran, first boot ran once, and the upgrade began after first boot had finished."""
+    first = {'ActiveState': 'active', 'Result': 'success', 'InvocationID': 'inv1', 'NRestarts': '0',
+             'InactiveExitTimestampMonotonic': '30000000', 'ActiveEnterTimestampMonotonic': '140000000'}
+    return {'forced': {'first_boot_at_start': dict(first, ActiveState='activating', ActiveEnterTimestampMonotonic='0'),
+                       'monotonic_usec': 31000000, 'start_exit': 0, 'start_error': '',
+                       'jobs_after_start': ['181 apt-daily-upgrade.service start waiting', '182 apt-daily.service start waiting'],
+                       'upgrade_after_start': {'apt-daily.service': 'inactive', 'apt-daily-upgrade.service': 'inactive'},
+                       'first_boot_after_start': {'ActiveState': 'activating', 'InvocationID': 'inv1'}},
+            'jobs_left': [], 'first_boot': first, 'first_boot_jobs': {'starting': 1, 'stopping': 0},
+            'upgrade': {'apt-daily.service': {'Result': 'success', 'InactiveExitTimestampMonotonic': '140100000',
+                                              'ExecMainExitTimestampMonotonic': '150000000'},
+                        'apt-daily-upgrade.service': {'Result': 'success', 'InactiveExitTimestampMonotonic': '150100000',
+                                                      'ExecMainExitTimestampMonotonic': '260000000',
+                                                      'After': ['woow-first-boot-identity.service', 'woow-first-boot.service']}},
+            'timers': {'apt-daily.timer': {'ActiveState': 'active', 'UnitFileState': 'enabled'},
+                       'apt-daily-upgrade.timer': {'ActiveState': 'active', 'UnitFileState': 'enabled'}},
+            'unattended_upgrades_log': {'lines': 12, 'upgrade_lines': ['2026-12-28 Packages that will be upgraded: libc6']}}
 
 
 def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
@@ -192,7 +243,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                      check('package-absent:popularity-contest'), check('no-password-hashes'), check('swap-cleared'),
                      check('removed:agent-logins'), check('service-account-manager-pam'),
                      check('ci-scoped-image', 'warn', 'built with build.py --ci-scope stage1 ...'),
-                     check('snapd-device-identity', 'warn', 'names only')]
+                     check('snapd-device-identity', 'warn', 'names only'), check('upgrade-hold'),
+                     check('needrestart-first-boot'), check('upgrade-timers-enabled')]
     if release == '2026.11.15-rc1':
         static_checks.append(check('piweb-preview-key-rotation', 'fail', 'no preparePreviewSecrets'))
     put('verify-static.json', wrapped({'passed': release != '2026.11.15-rc1', 'checks': static_checks},
@@ -245,7 +297,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
              'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200},
              'negative': {'A9_build_refuses': {'exit_code': 2, 'refused': True, 'no_marker': True, 'no_sudo_rule': True},
                           'C4_seal_refuses': {'exit_code': 2, 'refused': True, 'unchanged': True, 'message': 'REFUSED'}},
-             'gates': gate_rows(1),
+             'gates': gate_rows(1), 'upgrade_hold': upgrade_hold(),
              'canary': {'searched': True, 'files_searched': 1000, 'files_with_canary': []}}
     put('device/boot1/device.json', boot1)
     put('device/boot1/verify-dynamic.json', {'exit_code': 0, 'output': {'passed': True, 'checks': dynamic}})
@@ -283,9 +335,15 @@ def stage2_results(folder):
     def running(names, status='Up 5 minutes (healthy)'):
         return [{'name': n, 'state': 'running', 'status': status} for n in ('woow-cockpit-pwa', *names)]
 
-    edit('build-record.json', lambda d: d.update(ci_scope='stage2'))
+    components = ('mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress')
+    edit('build-record.json', lambda d: d.update(ci_scope='stage2', steps=dict(
+        d['steps'], **{'component-' + c: 'done' for c in components}, **{'component-woowtechbot': 'outside-ci-scope'})))
     edit('image-manifest.json', lambda d: d.update(ci_scope='stage2'))
-    edit('build-checks-vm.json', lambda d: d.update(B5_containers=[[n, 'Up 4 minutes (healthy)'] for n in STAGE2_CONTAINERS]))
+    edit('build-checks-vm.json', lambda d: d.update(B5_containers=[[n, 'Up 4 minutes (healthy)'] for n in
+                                                                   (*STAGE2_CONTAINERS, 'woow-mcp-edge')]))
+    edit('verify-static.json', lambda d: d['output']['checks'].extend(
+        [check('component-mcp-edge'), check('component-hc-watchdog'), check('component-account-gated'),
+         check('component-woowtechbot', 'pass', 'not in this image'), check('mcp-path-token-record')]))
     n8n_env = {'.config/n8n/n8n.env': {'HOST_BIND': ('bind',), 'EXECUTIONS_MODE': ('queue',)}}
     edit('build-facts.json', lambda d: d.update(podman_secret_sha256={'n8n-encryption-key': 'build-1', 'woow-emqx-dashboard-password': 'build-2'},
                                                 env_values=env_facts('build', **n8n_env),
@@ -297,14 +355,16 @@ def stage2_results(folder):
                           secret_files_sha256={'.config/woow-release/piweb.env': 's-device', '.config/n8n/n8n.env': 'n8n-env'},
                           podman_secret_names=['n8n-encryption-key', 'woow-emqx-dashboard-password'],
                           podman_secret_sha256={'n8n-encryption-key': 'dev-1', 'woow-emqx-dashboard-password': 'dev-2'},
-                          containers=running(STAGE2_CONTAINERS))
+                          containers=running((*STAGE2_CONTAINERS, 'woow-mcp-edge')))
+        d['gates'] = gate_rows(1, stage=2)
         d['smoke'] = {'apps': ['emqx', 'n8n', 'woow-code-server'], 'exit_code': 0,
                       'results': {'emqx': {'exit_code': 0}, 'n8n': {'exit_code': 0}, 'woow-code-server': {'exit_code': 0}},
                       'checks': {'emqx': 'PASS A1 emqx.service is active\nPASS A4 dashboard login',
                                  'n8n': 'ok n8n.service is active', 'woow-code-server': 'PASS  GET /healthz -> 200'}}
     edit('device/boot1/device.json', device1)
     def device2(d):
-        d['facts'].update(containers=running(STAGE2_CONTAINERS))
+        d['facts'].update(containers=running((*STAGE2_CONTAINERS, 'woow-mcp-edge')))
+        d['gates'] = gate_rows(2, stage=2)
         d['pam_scope'], d['password_change'] = pam_results(2)
     edit('device/boot2/device.json', device2)
     for boot in ('boot1', 'boot2'):
@@ -360,13 +420,16 @@ class Stage2Test(unittest.TestCase):
             self.assertEqual(rows['H3']['result'], 'partial')
 
     def test_an_entry_point_of_a_stage2_package_is_not_excused(self):
+        def entry_points(data):
+            return next(c for c in data['output']['checks'] if c['name'] == 'http-entry-points')
+
         def n8n_down(data):
             data['exit_code'], data['output']['passed'] = 1, False
-            data['output']['checks'][-1].update(status='fail', detail='n8n=URLError; not asked, outside CI scope '
-                                                                      'stage2: ha, nextcloud, odoo, litellm')
+            entry_points(data).update(status='fail', detail='n8n=URLError; not asked, outside CI scope '
+                                                            'stage2: ha, nextcloud, odoo, litellm')
 
         def emqx_left_out(data):  # verify.py leaving out an application of the stage is no excuse either
-            data['output']['checks'][-1]['outside_ci_scope'] = ['ha', 'emqx', 'nextcloud', 'odoo', 'litellm']
+            entry_points(data)['outside_ci_scope'] = ['ha', 'emqx', 'nextcloud', 'odoo', 'litellm']
 
         for change in (n8n_down, emqx_left_out):
             with self.subTest(change.__name__), tempfile.TemporaryDirectory() as folder:
@@ -780,6 +843,115 @@ class EvaluateTest(unittest.TestCase):
                 self.assertEqual(evaluate.main([folder, '--commit', 'c0ffee']), 1)
 
 
+class ComponentRowsTest(unittest.TestCase):
+    """B11-B15, H15 and H20: the build components stage 2 installs, checked by verify.py on both boots."""
+
+    def rows(self, folder, stage=2):
+        checklist = evaluate.evaluate(folder, commit='c0ffee', stage=stage)
+        return checklist, {r['id']: r for r in checklist.rows}
+
+    def test_stage2_rows_of_the_components(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            checklist, rows = self.rows(folder)
+            self.assertEqual(checklist.failing(), [])
+            expected = {'B11': 'partial', 'B12': 'pass', 'B13': 'partial', 'B14': 'partial', 'B15': 'not-covered',
+                        'H15': 'partial', 'H20': 'pass'}
+            self.assertEqual({k: rows[k]['result'] for k in expected}, expected)
+            self.assertIn('the token URLs pass to the MCP products', rows['B11']['detail'])
+            self.assertIn('the tunnel image is private material', rows['B14']['detail'])
+            self.assertIn('internal-only image', rows['B15']['detail'])
+            self.assertIn('apporo-cockpit-tunnel is installed account-gated (B14)', rows['H16']['detail'])
+            self.assertIn('account-gated units installed in stage 2: apporo-cockpit-tunnel.service, '
+                          'headscale-ngrok.service', rows['F12']['detail'])
+            self.assertEqual(rows['F7']['result'], 'partial')
+            # B13: what the boots did with the unit, and where this run proves the same gate
+            self.assertIn('headscale-ngrok.service boot 1: not attempted (systemd never evaluated its condition), boot 2: '
+                          'not attempted', rows['B13']['detail'])
+            self.assertIn('this run does not exercise its gate (verify.py checks that the loaded unit carries it); the '
+                          'same account gate is proven on apporo-cockpit-tunnel.service (skipped by its condition at boot) '
+                          'and the F12 stand-ins cockpit-apporo-pi-public.service, woow-pi-vpn-proxy.service',
+                          rows['B13']['detail'])
+            self.assertIn('apporo-cockpit-tunnel.service boot 1: skipped by its account gate, boot 2: skipped by its '
+                          'account gate', rows['B14']['detail'])
+            self.assertNotIn('does not exercise', rows['B14']['detail'])
+            self.assertIn('woow-mcp-edge up and healthy on both boots', rows['H15']['detail'])
+            self.assertIn('component-mcp-edge-tokens: boot 1 pass, boot 2 pass', rows['H15']['detail'])
+
+    def test_h15_says_where_the_edge_was_down(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot2/device.json'
+            data = json.loads(path.read_text())
+            data['facts']['containers'] = [c for c in data['facts']['containers'] if c['name'] != 'woow-mcp-edge']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['H15']['result'], 'fail')
+            self.assertIn('woow-mcp-edge not up and healthy on boot 2', rows['H15']['detail'])
+            self.assertNotIn('healthy on both boots', rows['H15']['detail'])
+
+    def test_a_component_problem_fails_its_row(self):
+        def failed(name, boot):
+            def change(data):
+                data['exit_code'], data['output']['passed'] = 1, False
+                next(c for c in data['output']['checks'] if c['name'] == name).update(status='fail')
+            return f'device/boot{boot}/verify-dynamic.json', change
+        cases = {
+            'B12': failed('component-hc-watchdog', 2),
+            'B13': failed('component-account-gated', 1),
+            'B11': ('device/boot2/device.json', lambda d: d['facts'].update(containers=[
+                c for c in d['facts']['containers'] if c['name'] != 'woow-mcp-edge'])),
+        }
+        for ident, (name, change) in cases.items():
+            with self.subTest(ident), tempfile.TemporaryDirectory() as folder:
+                stage2_results(folder)
+                path = Path(folder) / name
+                data = json.loads(path.read_text())
+                change(data)
+                path.write_text(json.dumps(data))
+                checklist, rows = self.rows(folder)
+                self.assertEqual(rows[ident]['result'], 'fail', rows[ident]['detail'])
+                self.assertIn(ident, [r['id'] for r in checklist.failing()])
+        with tempfile.TemporaryDirectory() as folder:  # a component step the build did not finish
+            stage2_results(folder)
+            path = Path(folder) / 'build-record.json'
+            data = json.loads(path.read_text())
+            data['steps']['component-mcp-edge'] = 'not-run'
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['B11']['result'], 'fail')
+            self.assertEqual(rows['B2']['result'], 'fail')
+        with tempfile.TemporaryDirectory() as folder:  # verify.py leaving out a component the stage installs: no excuse
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot2/verify-dynamic.json'
+            data = json.loads(path.read_text())
+            next(c for c in data['output']['checks'] if c['name'] == 'build-components')['outside_ci_scope'] = [
+                'hc-watchdog', 'woowtechbot (internal-only image)']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['I3']['result'], 'fail', rows['I3']['detail'])
+        with tempfile.TemporaryDirectory() as folder:  # verify.py leaving out what the stage installs: no excuse
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot1/verify-dynamic.json'
+            data = json.loads(path.read_text())
+            next(c for c in data['output']['checks'] if c['name'] == 'component-account-gated')['outside_ci_scope'] = [
+                'apporo-cockpit-tunnel image (private material)', 'headscale-ngrok image']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['F7']['result'], 'fail', rows['F7']['detail'])
+
+    def test_stage1_installs_no_component(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+            checklist, rows = self.rows(folder, stage=1)
+            self.assertEqual(checklist.failing(), [])
+            for ident in ('B11', 'B12', 'B13', 'B14', 'B15', 'H15', 'H20'):
+                self.assertEqual(rows[ident]['result'], 'not-covered', ident)
+            self.assertIn('stage 2 installs mcp-edge, hc-watchdog, headscale-ngrok, apporo-ingress', rows['B11']['detail'])
+            self.assertIn('account-gated units installed in stage 1: none', rows['F12']['detail'])
+            self.assertEqual(evaluate.STAGE_COMPONENTS[2], ('mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress'))
+
+
 class AcceptanceFindingsTest(unittest.TestCase):
     """The checks the non-author acceptance of 2026-12-27 asked for: functional account gates (F12), the
     systemd-user PAM exception and its removal, the CI-scope marking, and evaluator rows that can fail."""
@@ -798,7 +970,7 @@ class AcceptanceFindingsTest(unittest.TestCase):
         return next(g for g in data['gates']['gates'] if g['unit'] == unit)
 
     def test_f12_fails_when_a_stand_in_is_not_gated_as_the_checklist_says(self):
-        user, system = 'headscale-ngrok.service', 'cockpit-apporo-pi-public.service'
+        user, system = 'woow-pi-vpn-proxy.service', 'cockpit-apporo-pi-public.service'
         mutations = {
             'started with the marker but not active': (1, user, lambda g: g['with_marker'].update(active='inactive')),
             'active without the marker': (1, system, lambda g: g['without_marker'].update(active='active', condition='yes')),
@@ -806,7 +978,7 @@ class AcceptanceFindingsTest(unittest.TestCase):
             'started at boot': (1, system, lambda g: g['at_boot'].update(condition='yes', active='active')),
             'not enabled': (1, user, lambda g: g['at_boot'].update(unit_file_state='disabled', condition_checked=False)),
             'another drop-in of its own': (1, user, lambda g: g['drop_in_paths'].append(
-                '/home/woow/.config/systemd/user/headscale-ngrok.service.d/99-override.conf')),
+                '/home/woow/.config/systemd/user/woow-pi-vpn-proxy.service.d/99-override.conf')),
             'first-boot gate left': (1, system, lambda g: g['drop_in_paths'].append(
                 '/etc/systemd/system/cockpit-apporo-pi-public.service.d/05-woow-first-boot-gate.conf')),
             'status does not name the marker': (1, user, lambda g: g['without_marker'].update(unmet=['Condition: x'])),
@@ -992,6 +1164,143 @@ class AcceptanceFindingsTest(unittest.TestCase):
                                                      'EDITOR_URL': dict(entry, url_credential=False)}}}
         copied, settings = evaluate.env_comparison(device, device)
         self.assertEqual((copied, settings), (['.config/n8n/n8n.env: DB_URL'], ['.config/n8n/n8n.env: EDITOR_URL']))
+
+
+class UpgradeHoldTest(unittest.TestCase):
+    """F17: an unattended-upgrades run started while first boot runs waits for it and runs afterwards; first boot is
+    neither restarted nor interrupted. The CI check unit survives a restart on the same boot."""
+
+    def f17(self, change=None, static_status='pass', dynamic_status='pass'):
+        boot1 = {'upgrade_hold': upgrade_hold()}
+        if change:
+            change(boot1['upgrade_hold'])
+        static = {'checks': [check(n, static_status) for n in evaluate.F17_STATIC]}
+        dyn1 = {'checks': [check(n, dynamic_status) for n in evaluate.F17_DYNAMIC]}
+        c = evaluate.Checklist('2026.12.27-rc1', 2)
+        evaluate.f17_row(c, boot1, static, dyn1)
+        return c.rows[0]
+
+    def test_a_held_upgrade_after_an_uninterrupted_first_boot_passes(self):
+        row = self.f17()
+        self.assertEqual((row['id'], row['result']), ('F17', 'pass'), row['detail'])
+        self.assertIn('held as 181 apt-daily-upgrade.service start waiting', row['detail'])
+        with tempfile.TemporaryDirectory() as folder:
+            rows = {r['id']: r for r in evaluate.evaluate(good_results(folder), commit='c0ffee', stage=1).rows}
+        self.assertEqual(rows['F17']['result'], 'pass', rows['F17']['detail'])
+
+    def test_each_way_the_hold_can_fail_fails_f17(self):
+        def forced(**values):
+            return lambda h: h['forced'].update(values)
+        cases = {
+            'first boot restarted (another invocation)': (lambda h: h['first_boot'].update(InvocationID='inv2'),
+                                                          'another invocation'),
+            'first boot started twice': (lambda h: h['first_boot_jobs'].update(starting=2), '2 starts'),
+            'first boot stopped': (lambda h: h['first_boot_jobs'].update(stopping=1), '1 stops'),
+            'first boot failed': (lambda h: h['first_boot'].update(Result='exit-code'), 'first boot active/exit-code'),
+            'upgrade ran during first boot': (lambda h: h['upgrade']['apt-daily-upgrade.service'].update(
+                InactiveExitTimestampMonotonic='100000000'), 'the upgrade run began at 100000000'),
+            'upgrade running right after the start': (lambda h: h['forced']['upgrade_after_start'].update(
+                {'apt-daily-upgrade.service': 'activating'}), 'was activating right after the start'),
+            'no waiting job': (forced(jobs_after_start=[]), 'not held as a waiting job'),
+            'first boot not running when forced': (lambda h: h['forced']['first_boot_at_start'].update(ActiveState='active'),
+                                                   'first boot was active when'),
+            'the start failed': (forced(start_exit=1), 'exit 1'),
+            'upgrade never finished': (lambda h: h.update(jobs_left=['181 apt-daily-upgrade.service start running']),
+                                       'did not finish before the checks'),
+            'no forced run': (lambda h: h.update(forced=None), 'did not start an upgrade run'),
+        }
+        for name, (change, words) in cases.items():
+            with self.subTest(name):
+                row = self.f17(change)
+                self.assertEqual(row['result'], 'fail', row['detail'])
+                self.assertIn(words, row['detail'])
+        for status in ('fail', None):
+            self.assertEqual(self.f17(static_status=status)['result'], 'fail')
+            self.assertEqual(self.f17(dynamic_status=status)['result'], 'fail')
+        c = evaluate.Checklist('2026.12.27-rc1', 2)
+        evaluate.f17_row(c, {'first_boot': {}}, None, None)
+        self.assertEqual(c.rows[0]['result'], 'not-run')
+
+    def test_force_upgrade_waits_for_first_boot_then_starts_the_upgrade_without_blocking(self):
+        calls, states = [], iter(['inactive', 'inactive', 'activating'])
+
+        def run(args, timeout=120, user=None, input=None):
+            args = [str(a) for a in args]
+            calls.append(args)
+            if args[:2] == ['systemctl', 'show'] and args[-1] == 'woow-first-boot.service':
+                if args[2:-1] == ['--property=ActiveState']:
+                    return 0, 'ActiveState=' + next(states, 'activating') + '\n', ''
+                return 0, 'ActiveState=activating\nInvocationID=inv1\n', ''
+            if args[:2] == ['systemctl', 'list-jobs']:
+                return 0, '181 apt-daily-upgrade.service start waiting\n182 apt-daily.service    start waiting\n9 x.service start running\n', ''
+            return 0, 'ActiveState=inactive\n', ''
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(facts, 'run', side_effect=run), \
+                mock.patch.object(facts.time, 'sleep'):
+            record = Path(tmp) / 'run/force.json'
+            self.assertEqual(facts.force_upgrade(record), 0)
+            out = json.loads(record.read_text())
+        self.assertIn(['systemctl', 'start', '--no-block', 'apt-daily-upgrade.service'], calls)
+        start = calls.index(['systemctl', 'start', '--no-block', 'apt-daily-upgrade.service'])
+        polls = [c for c in calls[:start] if c == ['systemctl', 'show', '--property=ActiveState', 'woow-first-boot.service']]
+        self.assertEqual(len(polls), 3)  # started only once first boot was running
+        self.assertEqual(out['jobs_after_start'], ['181 apt-daily-upgrade.service start waiting',
+                                                   '182 apt-daily.service start waiting'])
+        self.assertEqual(out['first_boot_at_start']['InvocationID'], 'inv1')
+
+    def test_job_messages_are_counted_by_their_catalog_ids(self):
+        lines = [json.dumps({'MESSAGE_ID': facts.JOB_STARTING}), json.dumps({'MESSAGE_ID': facts.JOB_STOPPING}),
+                 json.dumps({'MESSAGE_ID': facts.JOB_STARTING}), json.dumps({'MESSAGE': 'other'}), 'not json']
+        with mock.patch.object(facts, 'run', return_value=(0, '\n'.join(lines), '')) as run:
+            self.assertEqual(facts.job_message_counts('woow-first-boot.service'), {'starting': 2, 'stopping': 1})
+        self.assertIn('UNIT=woow-first-boot.service', run.call_args[0][0])
+        self.assertIn('_PID=1', run.call_args[0][0])
+
+    def test_the_ci_units_force_the_upgrade_in_boot_1_and_check_after_it(self):
+        force = (HARNESS / 'guest/woow-ci-force-upgrade.service').read_text()
+        self.assertIn('ConditionPathExists=!/var/lib/woow-image/first-boot.done\n', force)  # boot 1 only
+        self.assertIn('woow-ci-facts.py force-upgrade\n', force)
+        self.assertNotIn('Before=', force)
+        after = ' '.join(re.findall(r'(?m)^After=(.+)$', (HARNESS / 'guest/woow-ci-device-check.service').read_text())).split()
+        for unit in ('woow-first-boot.service', 'woow-ci-force-upgrade.service', 'apt-daily.service', 'apt-daily-upgrade.service'):
+            self.assertIn(unit, after)
+        device = (HARNESS / 'device.sh').read_text()
+        self.assertIn('"$ci_root/etc/systemd/system/multi-user.target.wants/woow-ci-force-upgrade.service"', device)
+        self.assertIn('"$HARNESS_DIR/guest/woow-ci-force-upgrade.service" "$ci_root/etc/systemd/system/woow-ci-force-upgrade.service"',
+                      device)
+
+    def test_a_check_started_again_on_the_same_boot_keeps_its_folder(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(facts, 'RESULTS_MOUNT', Path(tmp)):
+            self.assertEqual(facts.results_folder('boot-a')[::2], (1, False))
+            self.assertEqual(facts.results_folder('boot-a'), (1, Path(tmp) / 'boot1', True))  # needrestart, same boot
+            self.assertEqual(facts.results_folder('boot-b')[::2], (2, False))
+            self.assertEqual(facts.results_folder('boot-b'), (2, Path(tmp) / 'boot2', True))
+            self.assertEqual(facts.results_folder('boot-c')[0], 3)
+            self.assertEqual((Path(tmp) / 'boot1/boot_id').read_text(), 'boot-a\n')
+
+    def test_the_device_hook_does_not_mount_the_results_disk_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / 'mnt'
+            (mount / 'boot1').mkdir(parents=True)
+            (mount / 'boot1/boot_id').write_text('same-boot\n')
+            (mount / 'boot1/progress.txt').write_text('0s started\n400s done\n')
+            device = Path(tmp) / 'dev'
+            device.write_text('')
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append([str(a) for a in args])
+                return subprocess.CompletedProcess(args, 0, '', '')
+            with mock.patch.object(facts, 'RESULTS_MOUNT', mount), mock.patch.object(facts, 'RESULTS_DEVICE', device), \
+                    mock.patch.object(facts.os.path, 'ismount', return_value=True), \
+                    mock.patch.object(facts.subprocess, 'run', side_effect=fake_run), \
+                    mock.patch.object(facts, 'read', side_effect=lambda p, d='': 'same-boot\n' if str(p).endswith('boot_id')
+                                      else Path(p).read_text() if Path(p).exists() else d), \
+                    mock.patch.object(facts.os, 'sync'):
+                self.assertEqual(facts.device_hook(), 0)
+            self.assertNotIn('mount', [c[0] for c in commands])
+            self.assertEqual(commands, [['umount', str(mount)], ['systemctl', 'poweroff', '--no-block']])
+            self.assertIn('started again after the checks were done', (mount / 'boot1/progress.txt').read_text())
+            self.assertFalse((mount / 'boot2').exists())
 
 
 class GuestGateAndPamTest(unittest.TestCase):
@@ -1338,7 +1647,8 @@ class WorkflowRulesTest(unittest.TestCase):
         self.text = WORKFLOW.read_text()
 
     def test_triggers_only_on_this_branch(self):
-        self.assertRegex(self.text, r'on:\n  push:\n    branches: \[' + re.escape(BRANCH) + r'\]\n  workflow_dispatch:\n')
+        self.assertRegex(self.text, r'on:\n  push:\n    branches: \[' + re.escape(BRANCH) + r'\]\n    paths: ' +
+                         re.escape(PATHS) + r'\n  workflow_dispatch:\n')
         self.assertNotIn('pull_request', self.text)
 
     def test_every_job_has_a_time_limit_and_concurrency_cancels(self):

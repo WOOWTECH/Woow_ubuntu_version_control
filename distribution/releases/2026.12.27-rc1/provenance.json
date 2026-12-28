@@ -632,9 +632,8 @@
     "nothing for the host-local edits (EMQX cleanup line, two code-server edits, Cockpit apps page files, Pi Web LAN and VPN gateway units): decided 2026-12-27, the build never re-applies them; each one is fixed upstream or dropped (status in host_local_changes and older_components). The EMQX fix comes from upstream as a recorded backport (backports)."
   ],
   "phase_2_blockers": [
-    "materials.json for this release is not written yet: woow-release.py images refuses to load the 21 private images until the authorized archives are exported and their checksums committed",
-    "build-plan steps component-woowtechbot, component-mcp-edge, component-hc-watchdog, component-headscale-ngrok and component-apporo-ingress are still pending-new-lock; their 5 containers are in this lock, so woow-release.py verify reports them missing until those steps exist",
-    "the source overlays in woow-release.py (patch_images, patch_first_boot) and the smoke checks were written against the 2026.11.15-rc1 commits; the first build-machine run checks them against these commits"
+    "materials.json for this release is not written yet: woow-release.py images refuses to load the 20 private images it requires until the authorized archives are exported and their checksums committed (the 21st, woowtechbot, is loaded only when the materials include it)",
+    "the source overlays in woow-release.py (patch_first_boot with the Nextcloud backup overlay, patch_images on the component sources, the Headscale ngrok render of the components step) are checked against the commits of this lock by distribution/tests/test_pinned_sources.py, which distribution.yml runs on those public sources and makes required; the smoke checks and the components that need private images (the MCP products behind the edge, woowtechbot, the Apporo tunnel) run for real only on the first build machine"
   ],
   "backports": [
     {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mutation check for the follow-up, polish, apply-vendor and overlay changes of the build-from-release-lock
-branch.
+branch, the build components (woow-release.py components) of the component-steps branch, and golden image round 4
+(first boot versus unattended upgrades, the headscale origin).
 
 Each mutation undoes one change in a scratch copy of the repository; its targeted tests
 must then fail ("killed"). The targeted tests must pass on the unchanged copy first. The
@@ -11,6 +12,7 @@ repository itself is never changed. Run from anywhere:
 Exit 0 when every mutation is killed; 1 otherwise (each survivor is listed).
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -37,6 +39,21 @@ T_PINNED = 'test_pinned_sources.PinnedSources.'
 OVERLAY_PATCH = 'distribution/overlays/nextcloud-rootless-backup.patch'
 VENDOR_PINS_YML = '.github/workflows/build-lock-vendor-pins.yml'
 DISTRIBUTION_YML = '.github/workflows/distribution.yml'
+SEAL = 'distribution/image/seal.py'
+FIRST_BOOT = 'distribution/image/first-boot.py'
+CAPTURE = 'distribution/image/capture.py'
+EVALUATE = 'distribution/ci/vm-e2e/evaluate.py'
+FETCH_PINNED = 'distribution/ci/build-lock/fetch-pinned-sources.py'
+NGROK_RENDER = 'distribution/installer/render-headscale-ngrok.sh'
+SEAL_MANIFEST = 'distribution/image/seal-manifest.json'
+IMAGELIB = 'distribution/image/imagelib.py'
+FACTS = 'distribution/ci/vm-e2e/guest/woow-ci-facts.py'
+DEVICE_CHECK_UNIT = 'distribution/ci/vm-e2e/guest/woow-ci-device-check.service'
+T_COMP = 'test_release_components.'
+T_SEAL_ALL = 'test_image_seal.'
+T_FIRST_BOOT = 'test_image_first_boot.FirstBootTests.'
+T_CI_SCOPE = 'test_image_build_ci_scope.CiScopeTests.'
+T_ROWS = 'test_vm_e2e_harness.ComponentRowsTest.'
 
 # (finding, what the mutation undoes, file, old text, new text, targeted tests)
 MUTATIONS = [
@@ -298,6 +315,251 @@ MUTATIONS = [
     ('F12', 'distribution.yml without its concurrency group', '.github/workflows/distribution.yml',
      'concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: true\n', '',
      ['test_ci_build_lock.Workflows.test_every_workflow_job_has_a_timeout_and_runs_cancel_older_runs']),
+    # the build components (woow-release.py components, build-plan steps component-*), 2026-12-28
+    ('components', 'a gated unit installed without its account gate', RELEASE,
+     '    dropin.write_text(gate_text)\n', '',
+     [T_COMP + 'Installers.test_a_gated_unit_gets_the_seal_gate_first_and_is_never_started']),
+    ('components', 'a component image accepted without its content ID', RELEASE,
+     "if found.returncode or found.stdout.strip().removeprefix('sha256:') != ident:", 'if found.returncode:',
+     [T_COMP + 'Installers.test_component_image_checks_the_content_id_and_only_ci_may_leave_private_material_out']),
+    ('components', 'a missing public image excused in a CI scope', RELEASE,
+     "    if public_only and LOCK['images'][ident]['private_material']:\n        return 'not-in-this-build'\n",
+     "    if public_only:\n        return 'not-in-this-build'\n",
+     [T_COMP + 'Installers.test_component_image_checks_the_content_id_and_only_ci_may_leave_private_material_out']),
+    ('components', 'a unit that may pull accepted', RELEASE,
+     " or pulls != ['never']:", ':',
+     [T_COMP + 'Installers.test_mcp_edge_runs_its_installer_only_on_the_pinned_unit']),
+    ('components', 'the internal-only image required from the materials', RELEASE,
+     "            if ident in optional and ident not in manifest['images']:\n", '            if False:\n',
+     [T_COMP + 'Images.test_without_materials_the_internal_only_image_is_left_out_and_nothing_else_changes']),
+    ('components', 'private material loaded by --public-images-only', RELEASE,
+     '        wanted -= set(left_out)\n', '        pass\n',
+     [T_COMP + 'Images.test_public_images_only_pulls_the_public_component_images_by_digest_and_never_private_material']),
+    ('components', 'woowtechbot installed without its image', RELEASE,
+     "    if not image_exists(ident):\n        return {'state': 'not-in-materials', 'internal_only': False}\n", '',
+     [T_COMP + 'Installers.test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt']),
+    ('components', 'the woowtechbot installer overlay not applied', RELEASE,
+     '    script.write_text(text.replace(WTB_PULL_BASE, WTB_PULL_BASE_OVERLAY, 1))\n', '    pass\n',
+     [T_COMP + 'Installers.test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt',
+      T_COMP + 'Installers.test_the_woowtechbot_overlay_refuses_a_source_it_does_not_fit_and_applies_once']),
+    ('components', 'the image receipt left readable', RELEASE,
+     '    receipt.chmod(0o600)\n', '',
+     [T_COMP + 'Installers.test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt']),
+    ('components', 'the device\'s Headscale settings ignored', RELEASE,
+     "    if not settings.is_file():\n        settings = repo / 'config/headscale.env.example'\n",
+     "    settings = repo / 'config/headscale.env.example'\n",
+     [T_COMP + 'Installers.test_headscale_ngrok_is_rendered_by_the_package_and_installed_gated']),
+    ('components', 'the Apporo token folder left open', RELEASE,
+     '    APPORO_TUNNEL_DIR.chmod(0o700)\n', '',
+     [T_COMP + 'Installers.test_the_apporo_tunnel_is_the_reviewed_overlay_on_the_locked_image_and_gated_without_a_token']),
+    ('components', 'a gated container excused although its account is set up', RELEASE,
+     '            if not gate_marker(unit).exists():\n', '            if True:\n',
+     [T_COMP + 'Verify.test_gated_per_device_and_left_out_components_are_reported_plainly']),
+    ('components', 'an accepted absence not accepted', RELEASE,
+     "    if c.get('status') in ACCEPTED_ABSENCE:\n        return True\n", '',
+     [T_COMP + 'Verify.test_gated_per_device_and_left_out_components_are_reported_plainly']),
+    ('components', 'the watchdog units not checked by verify', RELEASE,
+     "        entry['passed'] = state is not None and all(entry.get('units', {}).values()) and not left_out\n",
+     "        entry['passed'] = state is not None and not left_out\n",
+     [T_COMP + 'Verify.test_every_component_must_be_recorded_and_the_watchdog_units_active']),
+    ('components', 'apply without the components step', RELEASE,
+     "'backup-catalog', 'components', 'verify']", "'backup-catalog', 'verify']",
+     [T_COMP + 'Registry.test_every_component_is_pinned_by_the_lock_and_named_once_by_the_build_plan',
+      T_LOCK + 'ApplyVendorStep.test_apply_runs_the_vendor_step_before_the_platform_step']),
+    ('components', 'build.py runs no component step', BUILD,
+     '            return self.component_command(step) if not self.blocked(step) else []\n', '            return []\n',
+     [T_BUILD + 'test_plan_reuses_release_actions_and_runs_the_component_steps']),
+    ('components', 'a CI scope may load private component images', BUILD,
+     "            command.append('--public-images-only')\n", '            pass\n',
+     [T_CI_SCOPE + 'test_stage2_adds_only_the_public_image_packages_and_components_and_names_them']),
+    ('components', 'any component marked internal-only', BUILD,
+     "state.get('internal_only') and self.components.get(name, {}).get('internal_only')", "state.get('internal_only')",
+     [T_BUILD + 'test_the_internal_only_mark_follows_the_components_record']),
+    ('components', 'a step of an unknown component runs', BUILD,
+     "        if step['kind'] == 'component' and step.get('component') not in self.components:\n", '        if False:\n',
+     [T_BUILD + 'test_a_component_step_is_blocked_unless_the_lock_and_the_installer_pin_it']),
+    ('components', 'a build-machine MCP token accepted at first boot', FIRST_BOOT,
+     '        if cloned:\n', '        if False:\n',
+     [T_FIRST_BOOT + 'test_mcp_edge_tokens_are_the_devices_own_and_recorded_without_values']),
+    ('components', 'first boot does not wait for the products\' tokens', FIRST_BOOT,
+     "                if state != 'missing' or self.monotonic() > deadline:\n", '                if True:\n',
+     [T_FIRST_BOOT + 'test_mcp_edge_tokens_wait_for_the_first_start_and_record_one_still_missing']),
+    ('components', 'seal records no build-machine token fingerprint', SEAL,
+     '                    fingerprints[container] = lib.token_fingerprint(salt, token)\n', '                    pass\n',
+     [T_SEAL_ALL + 'SealTests.test_seal_fingerprints_the_build_machines_mcp_tokens_never_their_values']),
+    ('components', 'the INTERNAL-ONLY mark not copied into the seal record', SEAL,
+     "                      'internal_only': bool(image.get('internal_only')),\n", "                      'internal_only': False,\n",
+     [T_SEAL_ALL + 'SealTests.test_the_internal_only_mark_travels_from_image_json_to_the_seal_record_and_must_agree']),
+    ('components', 'verify static ignores the watchdog enable links', VERIFY,
+     '        disabled = [unit for unit, target in WATCHDOG_UNITS.items() if not lib.exists(units / target / unit)]\n',
+     '        disabled = []\n',
+     [T_SEAL_ALL + 'SealTests.test_verify_static_fails_each_missing_component_piece']),
+    ('components', 'verify static accepts a wrong INTERNAL-ONLY mark', VERIFY,
+     "        consistent = marked == sealed == unit and bool(ctx.seal.get('internal_only')) == marked\n",
+     '        consistent = True\n',
+     [T_SEAL_ALL + 'SealTests.test_the_internal_only_mark_travels_from_image_json_to_the_seal_record_and_must_agree']),
+    ('components', 'verify static accepts an unfinished component step', VERIFY,
+     "        if state != 'done' and not (scoped and state == 'outside-ci-scope'):\n", '        if False:\n',
+     [T_SEAL_ALL + 'SealTests.test_verify_static_fails_each_missing_component_piece']),
+    ('components', 'verify dynamic accepts a build-machine MCP token', VERIFY,
+     '                if fingerprint in build:\n', '                if False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_each_component_problem_fails']),
+    ('components', 'verify dynamic accepts a gated unit running without its account', VERIFY,
+     "            elif not ready and active in ('active', 'activating'):\n", '            elif False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_each_component_problem_fails']),
+    ('components', 'verify dynamic excuses a left-out image outside a CI scope', VERIFY,
+     '        if outside and scope is None:\n', '        if False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_a_ci_device_names_the_mcp_products_and_the_private_tunnel_image_it_leaves_out']),
+    ('components', 'a CI device does not name the components its scope leaves out', VERIFY,
+     '    if scope is not None and left_out:\n', '    if False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_a_ci_device_names_the_mcp_products_and_the_private_tunnel_image_it_leaves_out',
+      T_ROWS + 'test_stage2_rows_of_the_components']),
+    ('components', 'the image manifest loses the internal-only components', CAPTURE,
+     "                'internal_only_components': list((seal or {}).get('internal_only_components') or []),\n",
+     "                'internal_only_components': [],\n",
+     ['test_image_capture.CaptureRefusalTests.test_the_internal_only_mark_follows_the_seal_record_and_is_printed_by_capture_and_flash']),
+    ('components', 'a component row passes whatever verify says', EVALUATE,
+     "        good = step == 'done' and not bad and not down\n", '        good = True\n',
+     [T_ROWS + 'test_a_component_problem_fails_its_row']),
+    ('components', 'the pinned-source tests do not fetch the component sources', FETCH_PINNED,
+     'DEFAULT_SOURCES = FIRST_BOOT_SOURCES + COMPONENT_SOURCES + MCP_SOURCES\n', 'DEFAULT_SOURCES = FIRST_BOOT_SOURCES + MCP_SOURCES\n',
+     ['test_ci_build_lock.PinnedSourcesFetch.test_the_default_repositories_are_the_ones_patch_first_boot_edits']),
+    ('components', 'the ngrok unit rendered without the package\'s computed values', NGROK_RENDER,
+     'render_args "$settings"\n', '',
+     [T_PINNED + 'test_the_component_steps_fit_the_sources_the_selected_lock_pins']),
+    # the fix round after the non-author acceptance of the build components, 2026-12-28
+    ('components-fix', 'headscale MCP admin on another port than the pinned edge passes its token URLs to', RELEASE,
+     "MCP_PRODUCTS = [('headscale', 18500),", "MCP_PRODUCTS = [('headscale', 18509),",
+     [T_PINNED + 'test_the_component_steps_fit_the_sources_the_selected_lock_pins']),
+    ('components-fix', 'a gated unit systemd never tried to start reported as skipped by its gate', VERIFY,
+     "'attempted': stamp not in ('', '0'),", "'attempted': True,",
+     [T_SEAL_ALL + 'DynamicComponentTests.test_a_gated_unit_systemd_never_tried_to_start_is_named_so_and_its_gate_must_be_loaded']),
+    ('components-fix', 'a gated unit accepted without its account gate loaded', VERIFY,
+     '            elif not gate_loaded:\n', '            elif False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_a_gated_unit_systemd_never_tried_to_start_is_named_so_and_its_gate_must_be_loaded']),
+    ('components-fix', 'a gated Quadlet without a loaded unit accepted', VERIFY,
+     "            elif state['load'] != 'loaded':\n", '            elif False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_a_gated_unit_systemd_never_tried_to_start_is_named_so_and_its_gate_must_be_loaded']),
+    ('components-fix', 'verify static accepts a component unit on another image than the lock\'s', VERIFY,
+     "re.findall(r'^Image=(.+)$', text, re.M) == [image]", "len(re.findall(r'^Image=(.+)$', text, re.M)) == 1",
+     [T_SEAL_ALL + 'SealTests.test_verify_static_fails_each_missing_component_piece']),
+    ('components-fix', 'verify static accepts a seal record without the MCP path token salt', VERIFY,
+     "    salted = bool(re.fullmatch('[0-9a-f]{32}', str(tokens.get('salt', ''))))\n", '    salted = True\n',
+     [T_SEAL_ALL + 'SealTests.test_verify_static_needs_the_mcp_path_token_record_of_this_seal']),
+    ('components-fix', 'seal keeps the watchdog\'s status, actions log and lock of the build machine', SEAL_MANIFEST,
+     '        "~/.local/state/podman-hc-watchdog"\n', '        "~/.local/state/podman-hc-watchdog/incidents"\n',
+     [T_SEAL_ALL + 'SealTests.test_seal_removes_the_components_per_machine_state_and_verify_checks_them']),
+    ('components-fix', 'an Apporo overlay without exactly one image placeholder accepted', RELEASE,
+     "    if re.findall(r'^Image=(.+)$', text, re.M) != ['@@IMAGE@@']:\n", '    if False:\n',
+     [T_COMP + 'Installers.test_an_apporo_overlay_without_exactly_one_image_placeholder_is_refused_before_anything_is_installed']),
+    ('components-fix', 'a woowtechbot receipt without exactly one base image', RELEASE,
+     'if len(base) != 1 or not re.fullmatch', 'if not re.fullmatch',
+     [T_COMP + 'Installers.test_the_woowtechbot_receipt_needs_one_base_image_a_plain_version_and_a_content_id']),
+    ('components-fix', 'a woowtechbot receipt with any version text', RELEASE,
+     "not re.fullmatch(r'[0-9A-Za-z.+-]+', version) or ", '',
+     [T_COMP + 'Installers.test_the_woowtechbot_receipt_needs_one_base_image_a_plain_version_and_a_content_id']),
+    ('components-fix', 'a woowtechbot receipt for something that is not a content ID', RELEASE,
+     " or not re.fullmatch('[0-9a-f]{64}', ident):", ':',
+     [T_COMP + 'Installers.test_the_woowtechbot_receipt_needs_one_base_image_a_plain_version_and_a_content_id']),
+    ('components-fix', 'a failing woowtechbot Cockpit page ignored', RELEASE,
+     '    if page.returncode:\n', '    if False:\n',
+     [T_COMP + 'Installers.test_a_failing_woowtechbot_cockpit_page_stops_the_step_and_records_nothing']),
+    ('components-fix', 'verify accepts a component without its image outside a CI-scoped image', RELEASE,
+     "!= 'not-in-this-build' or device_ci_scope() is not None:", "!= 'not-in-this-build' or True:",
+     [T_COMP + 'Verify.test_a_component_installed_without_its_image_passes_only_on_a_ci_scoped_device']),
+    ('components-fix', 'B13 does not say that this run never exercised the headscale-ngrok gate', EVALUATE,
+     "    if any('not attempted' in s for s in seen):\n", '    if False:\n',
+     [T_ROWS + 'test_stage2_rows_of_the_components']),
+    ('components-fix', 'a gated unit systemd never tried to start counted as skipped by its gate in B13', EVALUATE,
+     "    if not at.get('condition_checked'):\n", '    if False:\n',
+     [T_ROWS + 'test_stage2_rows_of_the_components']),
+    ('components-fix', 'H15 says healthy on both boots whatever the boots showed', EVALUATE,
+     "\"woow-mcp-edge not up and healthy on {', '.join(down)}\" if down else", "\"\" if False else",
+     [T_ROWS + 'test_h15_says_where_the_edge_was_down']),
+    # golden image round 4, 2026-12-28: first boot versus unattended upgrades, the headscale origin, small gaps
+    ('gi4', 'seal leaves unattended upgrades free to run during first boot', SEAL,
+     '        self.upgrade_hold()\n', '',
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'the upgrade hold no longer waits for woow-first-boot.service', IMAGELIB,
+     "FIRST_BOOT_SERVICES = ('woow-first-boot-identity.service', 'woow-first-boot.service')",
+     "FIRST_BOOT_SERVICES = ('woow-first-boot-identity.service',)",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'needrestart may restart the first-boot units', IMAGELIB,
+     "login-check)\\\\.service)} = 0;", "login-check)\\\\.service)} = 1;",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_needrestart_reads_the_override_as_never_restart_for_the_first_boot_units_only']),
+    ('gi4', 'verify static accepts any upgrade hold text', VERIFY,
+     "if file_text(system_units / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN) != lib.UPGRADE_HOLD_TEXT]",
+     "if file_text(system_units / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN) is None]",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'verify static accepts a changed needrestart override', VERIFY,
+     '    same = file_text(lib.under(ctx.root, lib.NEEDRESTART_CONF)) == lib.NEEDRESTART_TEXT\n',
+     '    same = file_text(lib.under(ctx.root, lib.NEEDRESTART_CONF)) is not None\n',
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'verify static accepts upgrade timers that are not enabled', VERIFY,
+     "lib.ssh_masked(ctx.root, timer) or not lib.exists(system_units / 'timers.target.wants' / timer)]",
+     "lib.ssh_masked(ctx.root, timer)]",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'verify dynamic accepts disabled upgrade timers', VERIFY,
+     "if v.get('ActiveState') != 'active' or v.get('UnitFileState') != 'enabled']",
+     "if v.get('ActiveState') != 'active']",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_verify_dynamic_needs_the_timers_active_again_and_the_hold_loaded']),
+    ('gi4', 'verify dynamic accepts an upgrade service loaded without the hold drop-in', VERIFY,
+     " or not any(p.endswith('/' + lib.UPGRADE_HOLD_DROPIN) for p in dropins):", ':',
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_verify_dynamic_needs_the_timers_active_again_and_the_hold_loaded']),
+    ('gi4', 'F17 accepts a first boot restarted during the upgrade', EVALUATE,
+     "    if not same:\n        problems.append('first boot has another invocation", "    if False:\n        problems.append('first boot has another invocation",
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_each_way_the_hold_can_fail_fails_f17']),
+    ('gi4', 'F17 accepts an upgrade that ran during first boot', EVALUATE,
+     '    if not finished or not began or began < finished:\n', '    if not finished or not began:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_each_way_the_hold_can_fail_fails_f17']),
+    ('gi4', 'F17 accepts an upgrade run that was never held', EVALUATE,
+     '    if forced and not waiting:\n', '    if False:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_each_way_the_hold_can_fail_fails_f17']),
+    ('gi4', 'the CI check mounts the results disk again when it is started again', FACTS,
+     '        if not os.path.ismount(RESULTS_MOUNT):\n', '        if True:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_the_device_hook_does_not_mount_the_results_disk_twice']),
+    ('gi4', 'the CI check started again opens a new folder on the same boot', FACTS,
+     "        if read(folder / 'boot_id').strip() == boot_id:\n", '        if False:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_a_check_started_again_on_the_same_boot_keeps_its_folder']),
+    ('gi4', 'the forced upgrade starts before first boot runs', FACTS,
+     "        if state in ('activating', 'active', 'failed'):\n", '        if True:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_force_upgrade_waits_for_first_boot_then_starts_the_upgrade_without_blocking']),
+    ('gi4', 'the CI checks start while the forced upgrade runs', DEVICE_CHECK_UNIT,
+     'After=woow-ci-force-upgrade.service apt-daily.service apt-daily-upgrade.service\n', '',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_the_ci_units_force_the_upgrade_in_boot_1_and_check_after_it']),
+    ('gi4', 'headscale-mcp-admin keeps the origin of an earlier install on another port', RELEASE,
+     "        extra = ['--origin', headscale_mcp_origins(port)] if product == 'headscale' else []\n",
+     "        extra = (['--origin', headscale_mcp_origins(port)] if product == 'headscale' and not "
+     "(Path.home() / HEADSCALE_MCP_ENV).exists() else [])\n",
+     [T_COMP + 'McpInstall.test_the_headscale_origin_follows_the_port_with_and_without_earlier_settings']),
+    ('gi4', 'a local headscale origin keeps its old port', RELEASE,
+     "    return ','.join(origins) if secure and origins else local\n",
+     "    return ','.join(origins) if secure and origins else setting('HEADSCALE_MCP_ALLOWED_ORIGINS') or local\n",
+     [T_COMP + 'McpInstall.test_the_headscale_origin_follows_the_port_with_and_without_earlier_settings']),
+    # 2026-12-28 round 5: the pinned validator refuses a mixed list of HTTPS and local HTTP origins
+    ('gi5', 'the headscale origin mixes kept HTTPS origins with the local one', RELEASE,
+     "    return ','.join(origins) if secure and origins else local\n",
+     "    return ','.join(origins + [local]) if origins else local\n",
+     [T_COMP + 'McpInstall.test_the_headscale_origin_follows_the_port_with_and_without_earlier_settings',
+      T_PINNED + 'test_the_headscale_origin_passes_the_pinned_settings_validator']),
+    ('gi5', 'HTTPS origins are kept without secure cookies', RELEASE,
+     "    return ','.join(origins) if secure and origins else local\n",
+     "    return ','.join(origins) if origins else local\n",
+     [T_COMP + 'McpInstall.test_the_headscale_origin_follows_the_port_with_and_without_earlier_settings',
+      T_PINNED + 'test_the_headscale_origin_passes_the_pinned_settings_validator']),
+    ('gi5', 'the pinned-source tests do not fetch the MCP server repository', FETCH_PINNED,
+     'DEFAULT_SOURCES = FIRST_BOOT_SOURCES + COMPONENT_SOURCES + MCP_SOURCES\n', 'DEFAULT_SOURCES = FIRST_BOOT_SOURCES + COMPONENT_SOURCES\n',
+     ['test_ci_build_lock.PinnedSourcesFetch.test_the_default_repositories_are_the_ones_patch_first_boot_edits']),
+    ('gi4', 'verify does not say that a component was installed without its image (--public-images-only)', RELEASE,
+     "        elif (state or {}).get('image') == 'not-in-this-build':\n", '        elif False:\n',
+     [T_COMP + 'Verify.test_a_component_installed_without_its_image_passes_only_on_a_ci_scoped_device']),
+    ('gi4', 'a woowtechbot receipt with a base image by tag', RELEASE,
+     "r'^WTB_BASE_IMAGE=(sha256:[0-9a-f]{64})$'", "r'^WTB_BASE_IMAGE=(\\S+)$'",
+     [T_COMP + 'Installers.test_the_woowtechbot_receipt_needs_one_base_image_a_plain_version_and_a_content_id']),
+    # written in two parts, so that this entry does not contain the text it undoes
+    ('components-fix', 'the targeted tests may reuse the bytecode of another mutation', 'distribution/ci/build-lock/mutation-check.py',
+     "[sys.executable, '-B'" + ", '-m', 'unittest'", "[sys.executable" + ", '-m', 'unittest'",
+     ['test_ci_build_lock.Mutations.test_the_targeted_tests_never_reuse_bytecode_of_another_mutation']),
 ]
 
 
@@ -308,8 +570,14 @@ def tracked_files():
 
 
 def run_tests(copy, tests):
-    return subprocess.run([sys.executable, '-m', 'unittest', '-q', *tests], cwd=copy / 'distribution/tests',
-                          capture_output=True, text=True, timeout=900)
+    """The targeted tests in the scratch copy, never writing bytecode (-B, and PYTHONDONTWRITEBYTECODE for the
+    Python programs the tests start).
+
+    A cached .pyc is valid while its source keeps the same size and modification second. Two mutations of one file
+    with the same size change, written within one second, then share the first one's bytecode: the second
+    mutation's tests ran on the first mutation's code (run 52227587717: M85 after M84, both -35 bytes, survived)."""
+    return subprocess.run([sys.executable, '-B', '-m', 'unittest', '-q', *tests], cwd=copy / 'distribution/tests',
+                          capture_output=True, text=True, timeout=900, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
 
 
 def main(argv=None):

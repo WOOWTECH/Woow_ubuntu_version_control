@@ -59,9 +59,10 @@ PLATFORM_APT_PACKAGES = ('podman', 'uidmap', 'slirp4netns', 'fuse-overlayfs', 'd
                          'openssl', 'zstd', 'age', 'rsync', 'python3', 'python3-venv', 'nodejs', 'npm', 'build-essential',
                          'tmux', 'xz-utils', 'unzip', 'iproute2')
 # The steps of apply, in order. vendor comes first: the platform step leaves Ubuntu's nodejs and npm out only
-# when the release's Node.js is the installed one.
+# when the release's Node.js is the installed one. components (the build components, COMPONENTS) come after the
+# applications and before verify.
 APPLY_STEPS = ['vendor', 'platform', 'sources', 'images', 'apps', 'office', 'native', 'cockpit', 'mcp', 'local-links',
-               'backup-catalog', 'verify']
+               'backup-catalog', 'components', 'verify']
 STATE = Path.home() / '.local/state/woow-release' / RELEASE
 SOURCES = STATE / 'sources'
 QDIR = Path.home() / '.config/containers/systemd'
@@ -83,7 +84,10 @@ APPS = {
     'woow-cf-tunnel': ('Woow_cloudflare_tunnel_webgui', ['--image', LOCK['images'][LOCK['containers']['woow-cf-tunnel']['image_id']]['tags'][0]]),
 }
 MCP_REPO = 'Woow_podman__mcp_server'
-MCP_PRODUCTS = [('headscale', 18509), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504),
+# Product -> MCP admin port on 127.0.0.1. The MCP edge (build component mcp-edge) passes /<product>/private_<token>/mcp
+# to these ports by its own fixed map (config/nginx.conf, map $mcp_product $mcp_port), so they must be the same:
+# test_pinned_sources.py compares them with the edge the lock pins.
+MCP_PRODUCTS = [('headscale', 18500), ('emqx', 18501), ('hermes', 18502), ('n8n', 18503), ('odoo', 18504),
                 ('litellm', 18505), ('nextcloud', 18506), ('opendesign', 18507), ('k8s', 18508)]
 # Pi entrance in Cockpit: the pinned Cockpit installs exactly one, with pi-web-integration/deploy.py,
 # in mode cloudflare (public gateway unit) or vpn (the woow-pi-vpn-proxy container behind the device's
@@ -104,6 +108,67 @@ PWA_DIR = Path.home() / '.local/share/woowtech-cockpit-pwa'
 # (PR #18, in main since a28604d21cd9), byte for byte, on the unit of the locked 937ab4b. A reboot
 # can leave the broker's namespace joiners behind and every later start of the broker then exits 125.
 EMQX_CLEANUP = 'ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok'
+# The golden-image tools' shared names (account gates, markers) and first-boot plan: the components step writes the
+# same account gate as seal.py, so a gated unit never starts without its .ready marker, on an image or after apply.
+_imagelib_spec = importlib.util.spec_from_file_location('woow_imagelib', ROOT / 'image/imagelib.py')
+imagelib = importlib.util.module_from_spec(_imagelib_spec)
+_imagelib_spec.loader.exec_module(imagelib)
+FIRST_BOOT_PLAN = json.loads((ROOT / 'image/first-boot-plan.json').read_text())
+# Build components: lock containers and packages that release-apps does not install (golden-image build-plan steps
+# component-*, apply step components). Each is installed from its locked commit (sources) and its locked image
+# (images: loaded by content ID; patch_images pins its Quadlet to Pull=never), with the package's own installer
+# where it has one. Nothing per device goes into an image: path tokens, accounts and tunnel credentials are made or
+# supplied on each device.
+#   containers   lock containers it installs; gated: account-gated units (first-boot-plan.json account_gated):
+#                installed with their account gate first and never started here; a device starts one once it has
+#                its own account and the gate's .ready marker
+#   per_device   lock containers each device installs itself later (the Apporo PWA needs the device's own public
+#                origin and Pi entrance: distribution/installer/parallel-ingress.py)
+#   internal_only, optional: the image is private material that is installed only when the authorized materials
+#                include it; an image or device that has it is INTERNAL-ONLY (provenance.json internal_only)
+# First boot runs every component again (first-boot-plan.json step components; each step is idempotent): mcp-edge
+# renders the nginx.conf and settings seal.py removed, woowtechbot gets new settings and a new data volume.
+COMPONENTS = {
+    'mcp-edge': {'repo': 'Woow_podman_mcp_edge', 'containers': ('woow-mcp-edge',),
+                 'summary': 'public MCP edge (token URLs only); the path tokens are each MCP product\'s own, '
+                            'issued on the device'},
+    'hc-watchdog': {'repo': 'Woow_podman_hc_watchdog', 'containers': (),
+                    'units': ('podman-hc-watchdog.timer', 'podman-hc-watchdog.path'),
+                    'summary': 'Podman health-check watchdog: timer and path unit enabled'},
+    'headscale-ngrok': {'repo': 'Woow_podman_vpn_headscale_package', 'containers': ('headscale-ngrok',),
+                        'gated': ('headscale-ngrok.service',),
+                        'summary': 'Headscale ngrok channel, account-gated until the device has its own ngrok '
+                                   'account'},
+    'apporo-ingress': {'repo': 'Woow_cockpit', 'containers': ('apporo-cockpit-tunnel',),
+                       'gated': ('apporo-cockpit-tunnel.service',), 'per_device': ('apporo-cockpit-pwa',),
+                       'summary': 'Apporo ingress: the tunnel connector, account-gated; the Apporo PWA per device'},
+    'woowtechbot': {'repo': 'Woow_podman_woowtechbot', 'containers': ('woowtechbot',), 'internal_only': True,
+                    'optional': True,
+                    'summary': 'woowtechbot and its Cockpit page when the materials include its image; '
+                               'INTERNAL-ONLY (Google Antigravity terms)'},
+}
+# The record of what the components step installed, in STATE (kept in an image: first boot and verify read it).
+COMPONENTS_RECORD = 'components.json'
+# Account gates of the user units, by unit: the same entries seal.py and first-boot.py use.
+ACCOUNT_GATES = {gate['unit']: gate for gate in FIRST_BOOT_PLAN['account_gated'] if gate['scope'] == 'user'}
+# The account gate markers of the service account (seal.py and verify.py read the same folder).
+ACCOUNT_MARKERS = Path.home() / imagelib.ACCOUNT_MARKERS
+USER_UNITS = Path.home() / '.config/systemd/user'
+# Apporo tunnel connector: no upstream template (the reference machine's unit was made by hand), so the reviewed
+# unit is this overlay; its token is a file of the device's own Apporo tunnel identity (seal.py empties the folder).
+APPORO_TUNNEL_UNIT = ROOT / 'overlays/apporo-cockpit-tunnel.container'
+APPORO_TUNNEL_DIR = Path.home() / '.config/apporo-cockpit-tunnel'
+# The Headscale package renders its optional ngrok unit only when ngrok is enabled and the device's token exists;
+# this script renders the same template with the package's own renderer and settings, for the account gate.
+HEADSCALE_NGROK_RENDER = ROOT / 'installer/render-headscale-ngrok.sh'
+# woowtechbot's installer needs the base image only to build its image: from the materials the locked image is
+# already there (overlay of install.sh), and the image check it keeps is the installer's own receipt format.
+WTB_PULL_BASE = '# ---- 5. images, then the settings check -------------------------------------------------------\nwtb_pull_base\n'
+WTB_PULL_BASE_OVERLAY = ('# ---- 5. images, then the settings check -------------------------------------------------------\n'
+                         '# woow-release.py (golden image): the locked image comes from the authorized materials, so the\n'
+                         '# base image is needed only when the image must be built.\n'
+                         'podman image exists "$WTB_IMAGE" || wtb_pull_base\n')
+WTB_RECEIPT_HEADER = 'wtb-antigravity-image-v1'
 
 def run(args, **kw):
     kw.setdefault('umask', 0o022)  # Upstream templates must remain readable in unprivileged containers.
@@ -419,19 +484,48 @@ def source_modes():
 def image_exists(ref):
     return subprocess.run(['podman', 'image', 'exists', ref]).returncode == 0
 
-def import_images(materials, selected=None):
+def component_images(selected, lock=None):
+    """Locked image IDs of the selected components' containers and of their per-device containers."""
+    lock = LOCK if lock is None else lock
+    return {lock['containers'][name]['image_id'] for component in selected
+            for name in (*COMPONENTS[component]['containers'], *COMPONENTS[component].get('per_device', ()))}
+
+
+def optional_images(lock=None):
+    """Image IDs that are loaded only when the authorized materials include them (internal-only components)."""
+    lock = LOCK if lock is None else lock
+    containers = lock.get('containers', {})
+    return {containers[name]['image_id'] for spec in COMPONENTS.values() if spec.get('optional')
+            for name in spec['containers'] if name in containers}
+
+
+def import_images(materials, selected=None, components=None, public_only=False):
+    """Load the locked images from the authorized materials (private) or by digest (public); check each content ID.
+
+    selected (--apps) and components (--components) narrow it to their images; neither: every locked image. The
+    image of an optional internal-only component (woowtechbot) is loaded only when the materials include it, and is
+    left out otherwise (the components step then skips it). public_only (--public-images-only, CI scopes): no
+    private image is loaded at all. Returns what was left out and why."""
     wanted = set(LOCK['images'])
-    if selected:
+    if selected or components:
         wanted = set()
-        for app in selected:
+        for app in selected or ():
             for path in (SOURCES / APPS[app][0] / 'quadlet').rglob('*.container'):
                 match = re.search(r'^ContainerName=(.+)$', path.read_text(), re.M)
                 if match and match[1] in LOCK['containers']:
                     wanted.add(LOCK['containers'][match[1]]['image_id'])
+        wanted |= component_images(components or ())
+    left_out = {}
+    if public_only:
+        left_out = {ident: 'private image material: --public-images-only loads public images only'
+                    for ident in sorted(wanted) if LOCK['images'][ident]['private_material']}
+        wanted -= set(left_out)
+    optional = optional_images()
     if MATERIALS is None:
         # No checksum index in Git for this release: a private image can only
         # come from an archive nobody can verify, so nothing is loaded at all.
-        missing = sorted(ident for ident in wanted if LOCK['images'][ident]['private_material'] and not image_exists(ident))
+        missing = sorted(ident for ident in wanted if LOCK['images'][ident]['private_material'] and not image_exists(ident)
+                         and ident not in optional)
         if missing:
             raise SystemExit(f'Release {RELEASE} has no materials.json yet: {len(missing)} private images need authorized '
                              'archives whose checksums are not committed. Nothing was imported.')
@@ -444,6 +538,9 @@ def import_images(materials, selected=None):
         if ident not in wanted:
             continue
         if not image_exists(ident):
+            if ident in optional and ident not in manifest['images']:
+                left_out[ident] = 'internal-only image: the authorized materials do not include it'
+                continue
             if rec['private_material'] or ident in manifest['images']:
                 entry = manifest['images'][ident]
                 archive = materials / entry['file']
@@ -468,6 +565,9 @@ def import_images(materials, selected=None):
     code_version = (SOURCES / 'Woow_podman_code_server_package/VERSION').read_text().strip()
     if image_exists(LOCK['containers']['code-server']['image_id']):
         run(['podman', 'tag', LOCK['containers']['code-server']['image_id'], f'localhost/woow-code-server:{code_version}'])
+    for ident, why in sorted(left_out.items()):
+        print(f'image {ident[:12]} not loaded: {why}', flush=True)
+    return left_out
 
 def patch_images():
     records = {}
@@ -759,6 +859,39 @@ def install_native_clis(log, pins=None, native_root=None):
             raise SystemExit(f'{name} is not {pin["version"]} after npm ci; see private native-pi.log')
         print(f'{name} {pin["version"]} installed from the committed npm lockfile', file=log, flush=True)
 
+HEADSCALE_MCP_ENV = '.config/headscale-mcp-admin/headscale-mcp-admin.env'
+
+
+def headscale_mcp_origins(port, env_file=None):
+    """The --origin value for headscale-mcp-admin on this port, given on every install.
+
+    Its installer validates the settings (validate_env.py of the pinned Woow_podman__mcp_server) and refuses a mixed
+    list: with HEADSCALE_MCP_SECURE_COOKIE=true every origin must be HTTPS, otherwise the only origin allowed is the
+    local HTTP one on the admin's own port. An existing settings file keeps its origin unless --origin replaces it, and
+    --origin does not change the cookie setting. So an existing file with secure cookies keeps its HTTPS origins (of an
+    operator's reverse proxy) and only those; in every other case the origin is the local one of this port (an earlier
+    install on another port, such as 18509, would otherwise leave an origin the new port refuses). Nothing else of the
+    file is read."""
+    env_file = Path.home() / HEADSCALE_MCP_ENV if env_file is None else Path(env_file)
+    local = f'http://127.0.0.1:{port}'
+    try:
+        text = env_file.read_text() if env_file.is_file() else ''
+    except OSError:
+        text = ''
+
+    def setting(key):
+        found = re.findall(rf'^{key}=(.*)$', text, re.M)
+        return found[-1].strip().strip('"\'') if found else ''
+    secure = setting('HEADSCALE_MCP_SECURE_COOKIE') == 'true'
+    origins = []
+    for raw in setting('HEADSCALE_MCP_ALLOWED_ORIGINS').split(','):
+        origin = raw.strip()
+        if re.match(r'(?i)https://', origin) and origin not in origins:
+            origins.append(origin)
+    # a local origin on any port becomes the one of this port; HTTPS origins only with secure cookies, never mixed
+    return ','.join(origins) if secure and origins else local
+
+
 def mcp():
     checkouts = mcp_checkouts()
     # Each checkout stays at the commit its image was built from (not today's
@@ -768,9 +901,7 @@ def mcp():
             run(['git', '-C', repo, 'fetch', '--unshallow', 'origin', 'main'])
     for product, port in MCP_PRODUCTS:
         repo = checkouts[product][1]
-        extra = []
-        if product == 'headscale' and not (Path.home() / '.config/headscale-mcp-admin/headscale-mcp-admin.env').exists():
-            extra = ['--origin', 'http://127.0.0.1:' + str(port)]
+        extra = ['--origin', headscale_mcp_origins(port)] if product == 'headscale' else []
         with (STATE / (product + '-mcp.log')).open('a') as log:
             # Existing owner-approved unsigned release flow still validates the clean
             # merged commit, image labels and immutable content ID before installation.
@@ -794,6 +925,227 @@ def mcp():
                         time.sleep(2)
         if proc.returncode:
             raise SystemExit(product + ' MCP install failed; inspect its private log.')
+
+def component_image(container, public_only=False):
+    """'present' when the locked image of a lock container is loaded and its deployment reference names it.
+
+    'not-in-this-build' only with public_only (--public-images-only, CI scopes) for private image material, which
+    such a build never loads. Anything else stops the step before it changes anything."""
+    rec = LOCK['containers'][container]
+    ident = rec['image_id']
+    if image_exists(ident):
+        found = subprocess.run(['podman', 'image', 'inspect', '--format', '{{.Id}}', rec['image']],
+                               capture_output=True, text=True)
+        if found.returncode or found.stdout.strip().removeprefix('sha256:') != ident:
+            raise SystemExit(f'{container}: {rec["image"]} does not name the locked image {ident[:12]}; run the images '
+                             'step again. Nothing was installed.')
+        return 'present'
+    if public_only and LOCK['images'][ident]['private_material']:
+        return 'not-in-this-build'
+    raise SystemExit(f'{container}: the locked image {ident[:12]} is not loaded; run the images step first. Nothing was '
+                     'installed.')
+
+
+def pinned_unit_problem(text, container):
+    """Why a rendered Quadlet does not run the locked image of container with Pull=never, or None."""
+    names = re.findall(r'^ContainerName=(.+)$', text, re.M)
+    images = re.findall(r'^Image=(.+)$', text, re.M)
+    pulls = re.findall(r'^Pull=(.+)$', text, re.M)
+    if names != [container] or images != [LOCK['containers'][container]['image']] or pulls != ['never']:
+        return (f'{container}: the unit must name ContainerName={container}, Image={LOCK["containers"][container]["image"]} '
+                f'and Pull=never exactly once (found {names}, {images}, {pulls})')
+    return None
+
+
+def account_gate_dropin(unit):
+    """The account gate drop-in of a gated user unit: the file and the text seal.py writes for it."""
+    gate = ACCOUNT_GATES[unit]
+    return USER_UNITS / (unit + '.d') / imagelib.ACCOUNT_DROPIN, imagelib.account_gate_text('user', gate)
+
+
+def install_gated_unit(filename, text, unit):
+    """Install an account-gated Quadlet without starting it: its account gate goes in first, so no start (a boot,
+    default.target, a daemon-reload) ever sees the unit without the gate. A device starts it once it has its own
+    account and creates the gate's .ready marker (first-boot-plan.json account_gated)."""
+    dropin, gate_text = account_gate_dropin(unit)
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text(gate_text)
+    dropin.chmod(0o644)
+    QDIR.mkdir(parents=True, exist_ok=True)
+    (QDIR / filename).write_text(text)
+    (QDIR / filename).chmod(0o644)
+    run(['systemctl', '--user', 'daemon-reload'])
+
+
+def run_component_installer(name, args, log, env=None):
+    """A package's own installer, non-interactively, into the component's private log."""
+    result = subprocess.run(['bash', *[str(a) for a in args]], stdout=log, stderr=subprocess.STDOUT, umask=0o022,
+                            env=env)
+    if result.returncode:
+        raise SystemExit(f'component {name} failed (exit {result.returncode}); inspect the private log: '
+                         f'{STATE / ("component-" + name + ".log")}. Resume after correcting the cause.')
+
+
+def component_mcp_edge(log, public_only=False):
+    """woow-mcp-edge with its own installer (--yes: the example settings, no second door, one shared hostname).
+
+    Its nginx.conf holds no token: the path tokens are each MCP product's own (issued by the product at its first
+    start on the device; first-boot.py mcp-edge-tokens checks them). seal.py removes the rendered nginx.conf and
+    the settings file, and first boot runs this step again."""
+    component_image('woow-mcp-edge', public_only)
+    repo = SOURCES / COMPONENTS['mcp-edge']['repo']
+    problem = pinned_unit_problem((repo / 'quadlet/woow-mcp-edge.container').read_text(), 'woow-mcp-edge')
+    if problem:
+        raise SystemExit(problem + '; run the images step first. Nothing was installed.')
+    run_component_installer('mcp-edge', [repo / 'scripts/install.sh', '--yes'], log)
+    return {'state': 'running', 'containers': ['woow-mcp-edge']}
+
+
+def component_hc_watchdog(log, public_only=False):
+    """podman-hc-watchdog with its own installer: the program, the timer and the path unit, both enabled and
+    started (never account-gated: seal-manifest.json first_boot_gate never_gate_user_units)."""
+    repo = SOURCES / COMPONENTS['hc-watchdog']['repo']
+    run_component_installer('hc-watchdog', [repo / 'scripts/install.sh', '--yes'], log)
+    return {'state': 'enabled', 'units': list(COMPONENTS['hc-watchdog']['units'])}
+
+
+def component_headscale_ngrok(log, public_only=False):
+    """headscale-ngrok, installed account-gated.
+
+    The Headscale installer renders this optional unit only when ngrok is enabled and the device's own ngrok token
+    is a Podman secret, and then starts it: an image has neither. So the package's own template is rendered with
+    the package's own renderer (render-headscale-ngrok.sh: quadlet-lib ql_render and render_args) from the
+    device's Headscale settings (the example settings where Headscale is not installed), pinned like every unit
+    (patch_images) and installed behind its account gate, never started. A device that gets its own account stores
+    the token (scripts/set-ngrok-token.sh), enables ngrok in its settings, creates the gate's .ready marker and runs
+    the Headscale installer, which then renders this unit for its domain and starts it."""
+    image = component_image('headscale-ngrok', public_only)
+    repo = SOURCES / COMPONENTS['headscale-ngrok']['repo']
+    settings = Path.home() / '.config/headscale/headscale.env'
+    if not settings.is_file():
+        settings = repo / 'config/headscale.env.example'
+    STATE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='headscale-ngrok-', dir=STATE) as temp:
+        run_component_installer('headscale-ngrok', [HEADSCALE_NGROK_RENDER, repo, settings, temp], log)
+        text = (Path(temp) / 'out/headscale-ngrok.container').read_text()
+    problem = pinned_unit_problem(text, 'headscale-ngrok')
+    if problem:
+        raise SystemExit(problem + '; run the images step first. Nothing was installed.')
+    install_gated_unit('headscale-ngrok.container', text, 'headscale-ngrok.service')
+    return {'state': 'account-gated', 'units': ['headscale-ngrok.service'],
+            'gates': [ACCOUNT_GATES['headscale-ngrok.service']['id']], 'image': image}
+
+
+def component_apporo_ingress(log, public_only=False):
+    """The Apporo ingress: its tunnel connector installed account-gated; the Apporo PWA stays per device.
+
+    The connector is the reviewed overlay (the reference machine's unit has no upstream template): cloudflared of
+    the locked woow-cf-tunnel image, reading the device's own tunnel token from ~/.config/apporo-cockpit-tunnel/token,
+    which the image never carries. The Apporo PWA (apporo-cockpit-pwa) needs this device's own public origin and Pi
+    entrance, so each device installs it with distribution/installer/parallel-ingress.py; its image is already in
+    the image (the same one as woow-cockpit-pwa)."""
+    image = component_image('apporo-cockpit-tunnel', public_only)
+    text = APPORO_TUNNEL_UNIT.read_text()
+    if re.findall(r'^Image=(.+)$', text, re.M) != ['@@IMAGE@@']:
+        raise SystemExit(f'{APPORO_TUNNEL_UNIT.name}: the overlay must carry Image=@@IMAGE@@ once. Nothing was installed.')
+    text = text.replace('Image=@@IMAGE@@', 'Image=' + LOCK['containers']['apporo-cockpit-tunnel']['image'])
+    problem = pinned_unit_problem(text, 'apporo-cockpit-tunnel')
+    if problem:
+        raise SystemExit(problem + '. Nothing was installed.')
+    APPORO_TUNNEL_DIR.mkdir(parents=True, exist_ok=True)
+    APPORO_TUNNEL_DIR.chmod(0o700)
+    install_gated_unit('apporo-cockpit-tunnel.container', text, 'apporo-cockpit-tunnel.service')
+    return {'state': 'account-gated', 'units': ['apporo-cockpit-tunnel.service'],
+            'gates': [ACCOUNT_GATES['apporo-cockpit-tunnel.service']['id']], 'image': image,
+            'per_device': list(COMPONENTS['apporo-ingress']['per_device'])}
+
+
+def patch_woowtechbot(repo):
+    """The installer overlay for an image build (WTB_PULL_BASE_OVERLAY); a source it does not fit stops the step."""
+    script = Path(repo) / 'scripts/install.sh'
+    text = script.read_text()
+    if WTB_PULL_BASE_OVERLAY in text:
+        return False
+    if text.count(WTB_PULL_BASE) != 1:
+        raise SystemExit('woowtechbot: scripts/install.sh of the pinned source has no single base-image step; the '
+                         'overlay does not fit. Nothing was installed.')
+    script.write_text(text.replace(WTB_PULL_BASE, WTB_PULL_BASE_OVERLAY, 1))
+    return True
+
+
+def woowtechbot_receipt(repo, ident):
+    """The installer's receipt for the locked image (its own format, wtb_record_verified_image): written only after
+    component_image checked the content ID against the lock. install.sh still runs its Antigravity probe."""
+    repo = Path(repo)
+    base = re.findall(r'^WTB_BASE_IMAGE=(sha256:[0-9a-f]{64})$', (repo / 'scripts/common.sh').read_text(), re.M)
+    version = (repo / 'VERSION').read_text().strip()
+    if len(base) != 1 or not re.fullmatch(r'[0-9A-Za-z.+-]+', version) or not re.fullmatch('[0-9a-f]{64}', ident):
+        raise SystemExit('woowtechbot: the pinned source does not name its base image and version; nothing was installed.')
+    folder = Path.home() / '.local/state/woow-quadlet/woowtechbot/verified-images'
+    folder.mkdir(parents=True, exist_ok=True)
+    folder.chmod(0o700)
+    receipt = folder / ident
+    receipt.write_text('\n'.join((WTB_RECEIPT_HEADER, ident, version, base[0])) + '\n')
+    receipt.chmod(0o600)
+    return receipt
+
+
+def component_woowtechbot(log, public_only=False):
+    """woowtechbot and its Cockpit page, only when the authorized materials include its image (images leaves it out
+    otherwise). INTERNAL-ONLY: the image contains the Google Antigravity runtime (provenance.json internal_only)."""
+    ident = LOCK['containers']['woowtechbot']['image_id']
+    if not image_exists(ident):
+        return {'state': 'not-in-materials', 'internal_only': False}
+    component_image('woowtechbot')
+    repo = SOURCES / COMPONENTS['woowtechbot']['repo']
+    patch_woowtechbot(repo)
+    woowtechbot_receipt(repo, ident)
+    run_component_installer('woowtechbot', [repo / 'scripts/install.sh', '--accept-defaults'], log)
+    # the Cockpit page for this host's administrators; its root helper runs podman as the service account
+    page = subprocess.run(['sudo', 'bash', str(repo / 'scripts/cockpit-page.sh'), 'install', '--owner',
+                           output(['id', '-un'])], stdout=log, stderr=subprocess.STDOUT, umask=0o022)
+    if page.returncode:
+        raise SystemExit(f'component woowtechbot: the Cockpit page failed (exit {page.returncode}); inspect the private '
+                         f'log: {STATE / "component-woowtechbot.log"}.')
+    return {'state': 'running', 'containers': ['woowtechbot'], 'internal_only': True}
+
+
+COMPONENT_INSTALLERS = {'mcp-edge': component_mcp_edge, 'hc-watchdog': component_hc_watchdog,
+                        'headscale-ngrok': component_headscale_ngrok, 'apporo-ingress': component_apporo_ingress,
+                        'woowtechbot': component_woowtechbot}
+
+
+def components_record(path=None):
+    """What the components step installed ({} before it ran)."""
+    path = STATE / COMPONENTS_RECORD if path is None else Path(path)
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except (ValueError, OSError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def lock_components(lock=None):
+    """The build components the lock pins (its repository and containers); verify checks only these."""
+    lock = LOCK if lock is None else lock
+    return [name for name, spec in COMPONENTS.items() if spec['repo'] in lock.get('sources', {}) and
+            all(c in lock.get('containers', {}) for c in (*spec['containers'], *spec.get('per_device', ())))]
+
+
+def install_components(selected=None, public_only=False):
+    """apply step components (golden-image build-plan steps component-*): each selected component, default all."""
+    patch_images()  # every unit of the locked sources runs its locked image with Pull=never (idempotent)
+    record = components_record()
+    for name in selected or list(COMPONENTS):
+        print('Installing component ' + name, flush=True)
+        with (STATE / f'component-{name}.log').open('a') as log:
+            state = COMPONENT_INSTALLERS[name](log, public_only)
+        record[name] = state
+        save_json(STATE / COMPONENTS_RECORD, record)
+        mark = ' (INTERNAL-ONLY)' if state.get('internal_only') else ''
+        print(f'component {name}: {state["state"]}{mark}', flush=True)
+    return record
+
 
 def pi_entrance(path=None):
     """This device's Pi entrance for Cockpit's deploy.py, or None when it has none.
@@ -1079,6 +1431,103 @@ def verify_brand(selection=None):
         # No subprocess stdout, config, or credentials enter the public report.
         return {'passed': False, 'release_eligible': False, 'error': str(error)}
 
+# What verify accepts for a lock container that is not running, besides 'running and healthy': each is a state the
+# components step records and reports plainly, never a failure.
+ACCEPTED_ABSENCE = ('account-gated', 'per-device', 'not-in-materials')
+
+
+def gate_marker(unit):
+    """The .ready marker of a gated user unit (first-boot-plan.json account_gated)."""
+    return ACCOUNT_MARKERS / (ACCOUNT_GATES[unit]['id'] + '.ready')
+
+
+def device_ci_scope(path=None):
+    """The CI scope of the image this device was made from (image.json ci_scope: build.py --ci-scope, throwaway CI
+    virtual machines only), or None: a shippable image, or a device installed by apply."""
+    path = IMAGE_BUILD_FILES[1] if path is None else Path(path)
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except (ValueError, OSError):
+        data = {}
+    scope = data.get('ci_scope') if isinstance(data, dict) else None
+    return scope if isinstance(scope, str) and scope else None
+
+
+def image_left_out(state):
+    """Why a component installed without its locked image is not acceptable here, or None.
+
+    components records image 'not-in-this-build' only with --public-images-only, which build.py passes to CI-scoped
+    builds: a device of a CI-scoped image accepts it (named, never asked for); any other device fails it."""
+    if (state or {}).get('image') != 'not-in-this-build' or device_ci_scope() is not None:
+        return None
+    return ('installed without its locked image (--public-images-only is for CI-scoped images only): load the image '
+            'with the images step and run the components step again')
+
+
+def component_absence(container, record=None):
+    """Why a lock container of a build component is not running, when that is its expected state; else None.
+
+    account-gated: its unit waits for the device's own account (no .ready marker yet); per-device: each device
+    installs it itself; not-in-materials: the internal-only image was not in the authorized materials."""
+    record = components_record() if record is None else record
+    for name, spec in COMPONENTS.items():
+        state = record.get(name) if isinstance(record.get(name), dict) else {}
+        if container in spec['containers'] and spec.get('gated') and state.get('state') == 'account-gated':
+            unit = spec['gated'][spec['containers'].index(container)]
+            left_out = image_left_out(state)
+            if left_out:
+                return {'status': 'image-not-in-this-build', 'unit': unit, 'detail': left_out}
+            if not gate_marker(unit).exists():
+                return {'status': 'account-gated', 'unit': unit, 'gate': ACCOUNT_GATES[unit]['id'],
+                        'detail': f"waits for {ACCOUNT_GATES[unit]['account']}: create {gate_marker(unit).name} "
+                                  'after configuring it, then start the unit' +
+                                  ('; its locked image is private material, not in this CI-scoped image'
+                                   if state.get('image') == 'not-in-this-build' else '')}
+        if container in spec.get('per_device', ()) and name in record:
+            return {'status': 'per-device', 'detail': 'each device installs it itself (parallel-ingress.py) once it has '
+                                                      'its own Apporo public origin and Pi entrance'}
+        if container in spec['containers'] and spec.get('optional') and state.get('state') == 'not-in-materials':
+            return {'status': 'not-in-materials', 'detail': 'internal-only image not in the authorized materials of '
+                                                            'this install; the component was left out'}
+    return None
+
+
+def container_passes(c):
+    """A lock container passes when it runs its locked image and is not unhealthy or starting, or when its absence
+    is an accepted component state (ACCEPTED_ABSENCE)."""
+    if c.get('status') in ACCEPTED_ABSENCE:
+        return True
+    return bool(c.get('running') and c.get('image_matches') and c.get('health') not in ('unhealthy', 'starting'))
+
+
+def components_status(record=None):
+    """verify's components entry: what each build component's step recorded, and the watchdog's units active.
+
+    A component the step never installed fails (apply installs every one; a golden image runs the steps); a
+    component left out because its internal-only image was not in the materials passes and says so. A component
+    installed without its locked image (--public-images-only) fails unless the device's image is CI-scoped."""
+    record = components_record() if record is None else record
+    status = {}
+    for name in lock_components():
+        spec = COMPONENTS[name]
+        state = record.get(name) if isinstance(record.get(name), dict) else None
+        entry = {'state': state.get('state') if state else 'not-installed',
+                 'internal_only': bool(state and state.get('internal_only'))}
+        if spec.get('units'):
+            entry['units'] = {unit: unit_active(unit, user=True) for unit in spec['units']}
+        left_out = image_left_out(state)
+        if left_out:
+            entry['problem'] = left_out
+        elif (state or {}).get('image') == 'not-in-this-build':
+            # named in the output, never silent: the CI scope installed it without its private image on purpose
+            entry['image'] = ('not-in-this-build: installed with --public-images-only (CI scope '
+                              f'{device_ci_scope()}); its locked image is private material, not in this image')
+        entry['passed'] = state is not None and all(entry.get('units', {}).values()) and not left_out
+        status[name] = entry
+    return {'components': status, 'passed': all(e['passed'] for e in status.values()),
+            'internal_only': sorted(n for n, e in status.items() if e['internal_only'])}
+
+
 def verify(selection=None, allow_development=False):
     result = {'release': RELEASE, 'containers': {}, 'external_authorizations_pending': LOCK['external_authorizations']}
     result['sources'] = {}
@@ -1131,9 +1580,14 @@ def verify(selection=None, allow_development=False):
     for name, rec in LOCK['containers'].items():
         c = inspected.get(name)
         if c is None:
-            result['containers'][name] = {'status': 'missing'}
+            result['containers'][name] = component_absence(name) or {'status': 'missing'}
             continue
         result['containers'][name] = {'running': c['State']['Running'], 'image_matches': c['Image'].removeprefix('sha256:') == rec['image_id'], 'health': c['State'].get('Health', {}).get('Status', 'not-declared')}
+        absence = None if c['State']['Running'] else component_absence(name)
+        if absence and absence['status'] == 'account-gated':
+            # a gated container that an earlier start left stopped: still waiting for its account
+            result['containers'][name].update(absence)
+    result['components'] = components_status()
     result['http'] = {}
     for name, url in {'cockpit': 'http://127.0.0.1:9090/ping', 'ha': 'http://127.0.0.1:8123/', 'emqx': 'http://127.0.0.1:18083/', 'n8n': 'http://127.0.0.1:15678/healthz', 'nextcloud': 'http://127.0.0.1:18081/status.php', 'odoo': 'http://127.0.0.1:18080/web/login', 'litellm': 'http://127.0.0.1:4000/health/liveliness', 'pi-web': 'http://127.0.0.1:30141/'}.items():
         try:
@@ -1141,12 +1595,13 @@ def verify(selection=None, allow_development=False):
                 result['http'][name] = response.status
         except Exception as e:
             result['http'][name] = type(e).__name__
-    result['passed'] = all(c.get('running') and c.get('image_matches') and c.get('health') not in ('unhealthy', 'starting') for c in result['containers'].values()) and all(v == 200 for v in result['http'].values()) and all(p['matches'] for p in result['platform_packages'].values()) and all(result['native_units'].values())
+    result['passed'] = all(container_passes(c) for c in result['containers'].values()) and all(v == 200 for v in result['http'].values()) and all(p['matches'] for p in result['platform_packages'].values()) and all(result['native_units'].values())
     result['passed'] = result['passed'] and all(s['commit_matches'] for s in result['sources'].values()) and all(v['matches'] for v in result['native_versions'].values())
     result['passed'] = result['passed'] and all(result['maintenance'].values())
     result['passed'] = result['passed'] and result['native_startup_overlay_matches']
     result['passed'] = result['passed'] and result['pi_entrance']['passed']
     result['passed'] = result['passed'] and all(p['matches'] for p in result['vendor_packages'].values() if p['required'])
+    result['passed'] = result['passed'] and result['components']['passed']
     result['branding'] = verify_brand(selection)
     result['runtime_passed'] = result['passed'] and result['branding']['passed']
     result['release_eligible'] = result['branding']['release_eligible']
@@ -1161,6 +1616,13 @@ def main():
     p.add_argument('--materials', type=Path, default=Path('/mnt/materials/images'))
     p.add_argument('--address', help='LAN IPv4 address; detected automatically for a fresh device')
     p.add_argument('--apps', nargs='+', choices=APPS)
+    p.add_argument('--components', nargs='+', choices=COMPONENTS,
+                   help='images and components: these build components only (default: all)')
+    p.add_argument('--public-images-only', action='store_true',
+                   help='CI scopes only (build.py --ci-scope): images loads no private image material and '
+                        'components installs an account-gated unit whose locked image is private without that '
+                        'image; never for a device (verify fails such a component unless image.json names a CI '
+                        'scope)')
     p.add_argument('--brand', choices=brands.BRANDS, help='Presentation only; defaults to installed brand, otherwise woowtech')
     p.add_argument('--brand-lock', type=Path, help='Committed material lock inside distribution/brand-materials')
     p.add_argument('--development', action='store_true', help='Allow a local Cockpit commit for plan/brand only; never release eligible')
@@ -1208,7 +1670,9 @@ def main():
             if step == 'vendor': vendor_install()
             elif step == 'platform': platform_install()
             elif step == 'sources': fetch_sources(args.materials); source_modes()
-            elif step == 'images': import_images(args.materials, args.apps); patch_images(); patch_first_boot()
+            elif step == 'images':
+                import_images(args.materials, args.apps, args.components, args.public_images_only)
+                patch_images(); patch_first_boot()
             elif step == 'apps': patch_first_boot(); configure(args.address); install_apps(args.apps or list(APPS))
             elif step == 'office': office(args.address)
             elif step == 'native': native()
@@ -1219,6 +1683,7 @@ def main():
             elif step == 'mcp': mcp()
             elif step == 'local-links': run(['python3', ROOT / 'installer/local-links.py'])
             elif step == 'backup-catalog': run(['python3', ROOT / 'installer/backup-catalog.py'])
+            elif step == 'components': install_components(args.components, args.public_images_only)
             elif step == 'verify' and not verify(selection): raise SystemExit(1)
 
 if __name__ == '__main__':

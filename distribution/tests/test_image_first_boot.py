@@ -35,6 +35,7 @@ class FakeRunner:
         self.growpart_rc = 0
         self.visudo_rc = 0
         self.show_rc = 0
+        self.mcp_configs = {}  # MCP admin container -> the text of its /data/config.json
         self.seen = []  # (command, what the disk looked like when it ran)
 
     def sudoers_state(self):
@@ -84,6 +85,8 @@ class FakeRunner:
             rc = self.growpart_rc
         elif args[:2] == ['podman', 'images']:
             out = '\n'.join('sha256:' + i for i in self.images)
+        elif args[:2] == ['podman', 'exec'] and args[3:] == ['cat', lib.MCP_ADMIN_CONFIG]:
+            out, rc = (self.mcp_configs[args[2]], 0) if args[2] in self.mcp_configs else ('', 125)
         elif len(args) > 2 and args[1].endswith('woow-release.py'):
             rc = self.release_rc.get(args[2], 0)
         if check and rc:
@@ -436,7 +439,10 @@ class FirstBootTests(unittest.TestCase):
         actions = [c[2:] for c in self.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
         self.assertEqual(actions, [['apps', '--address', '198.51.100.20'], ['office', '--address', '198.51.100.20'],
                                    ['native'], ['cockpit', '--address', '198.51.100.20'], ['mcp'], ['local-links'],
-                                   ['backup-catalog']])
+                                   ['backup-catalog'], ['components']])
+        # the builtin step after the components: this image has no MCP edge
+        tokens = json.loads((home / lib.USER_STEPS / 'mcp-edge-tokens.json').read_text())
+        self.assertEqual((tokens['edge'], tokens['products']), ('not-installed', {}))
         self.assertFalse((home / '.config/systemd/user/app.service.d' / lib.GATE_DROPIN).exists())
         self.assertTrue((home / '.config/systemd/user/headscale-ngrok.service.d' / lib.ACCOUNT_DROPIN).is_file())
         self.assertTrue((home / lib.USER_DONE).is_file())
@@ -457,6 +463,64 @@ class FirstBootTests(unittest.TestCase):
         self.user_boot(release).user_phase()
         actions = [c[2:] for c in self.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
         self.assertEqual(actions, [['apps', '--address', '198.51.100.20', '--apps', 'emqx', 'n8n'], ['native']])
+
+    def edge_device(self, salt='5' * 32, build_tokens=()):
+        """A device whose image has the MCP edge and two MCP admins; the seal record carries the build fingerprints."""
+        home = self.root / 'srv/woow'
+        qdir = home / '.config/containers/systemd'
+        write(qdir, lib.MCP_EDGE_UNIT, '[Container]\nContainerName=woow-mcp-edge\n')
+        for product in ('emqx', 'n8n'):
+            write(qdir, f'{product}-mcp-admin.container', f'[Container]\nContainerName={product}-mcp-admin\n')
+        path = self.root / lib.SEAL_RECORD
+        record = {'salt': salt, 'build_fingerprints': {f'build-{n}': lib.token_fingerprint(salt, token)
+                                                       for n, token in enumerate(build_tokens)}}
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), state='booted', mcp_path_tokens=record)))
+        return self.boot()
+
+    def test_mcp_edge_tokens_are_the_devices_own_and_recorded_without_values(self):
+        boot = self.edge_device(build_tokens=('b' * 64,))
+        self.runner.mcp_configs = {'emqx-mcp-admin': json.dumps({'mcp_auth_token': 'e' * 64, 'admin_password': 'p'}),
+                                   'n8n-mcp-admin': json.dumps({'mcp_auth_token': '', 'mcp_auth_revoked': True})}
+        result = boot.mcp_edge_tokens()
+        self.assertEqual(result['edge'], 'installed')
+        self.assertEqual(result['products']['emqx-mcp-admin'],
+                         {'state': 'present', 'fingerprint': lib.token_fingerprint('5' * 32, 'e' * 64), 'build_value': False})
+        self.assertEqual(result['products']['n8n-mcp-admin'], {'state': 'revoked'})
+        self.assertEqual(result['missing'], [])
+        self.assertNotIn('e' * 64, json.dumps(result))
+        self.assertNotIn('"p"', json.dumps(result))
+        # a token of the build machine stops first boot: that product kept the build machine's volume
+        self.runner.mcp_configs['n8n-mcp-admin'] = json.dumps({'mcp_auth_token': 'b' * 64})
+        with self.assertRaises(fb.Failure) as cloned:
+            boot.mcp_edge_tokens()
+        self.assertIn('n8n-mcp-admin is the build machine', str(cloned.exception))
+        self.assertNotIn('b' * 64, str(cloned.exception))
+
+    def test_mcp_edge_tokens_wait_for_the_first_start_and_record_one_still_missing(self):
+        clock = iter(range(0, 10000, 100))
+        boot = self.edge_device()
+        boot.monotonic = lambda: next(clock)
+        boot.plan = dict(boot.plan, mcp_token_wait_seconds=600)
+        later = iter([''] * 3 + [json.dumps({'mcp_auth_token': 'c' * 64})])
+        real_run = self.runner.run
+
+        def run(args, **kw):  # emqx issues its token at its third look; n8n never answers
+            if [str(a) for a in args][:3] == ['podman', 'exec', 'emqx-mcp-admin']:
+                self.runner.mcp_configs['emqx-mcp-admin'] = next(later, json.dumps({'mcp_auth_token': 'c' * 64}))
+            return real_run(args, **kw)
+        self.runner.run = run
+        result = boot.mcp_edge_tokens()
+        self.assertEqual(result['products']['emqx-mcp-admin']['state'], 'present')
+        self.assertEqual(result['products']['n8n-mcp-admin'], {'state': 'missing'})
+        self.assertEqual(result['missing'], ['n8n-mcp-admin'])
+        self.assertGreaterEqual(self.runner.count('podman', 'exec', 'emqx-mcp-admin'), 4)
+
+    def test_an_unknown_builtin_step_stops_the_user_phase(self):
+        release = self.release()
+        self.plan = dict(self.plan, user_steps=[*self.plan['user_steps'], {'id': 'x', 'builtin': 'something-new'}])
+        with self.assertRaises(fb.Failure) as failed:
+            self.user_boot(release).user_phase()
+        self.assertIn("unknown builtin first-boot step 'something-new'", str(failed.exception))
 
     def test_failed_release_step_resumes_at_that_step(self):
         release = self.release()

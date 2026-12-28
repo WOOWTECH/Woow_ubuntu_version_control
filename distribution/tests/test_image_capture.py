@@ -220,6 +220,32 @@ class CaptureRefusalTests(unittest.TestCase):
         self.assertLess(source.index('refuse_ci_scoped(manifest, args.ci_throwaway_vm)'),
                         source.index('print(json.dumps(flash(args.image'))
 
+    def test_the_internal_only_mark_follows_the_seal_record_and_is_printed_by_capture_and_flash(self):
+        # build.py marks an image with an internal-only component in image.json, seal.py copies it into the seal
+        # record; capture copies it into the manifest, and capture and flash print it
+        self.assertIsNone(cap.internal_only_mark({}))
+        self.assertIsNone(cap.internal_only_mark(None))
+        self.assertIsNone(cap.internal_only_mark({'internal_only_components': []}))
+        mark = cap.internal_only_mark({'internal_only_components': ['woowtechbot']})
+        self.assertTrue(mark.startswith('INTERNAL-ONLY: this image contains woowtechbot. '), mark)
+        self.assertIn('Google Antigravity', mark)
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'woow.img.zst'
+            image.write_bytes(b'not really an image')
+            plain = cap.write_sidecars(image, 'r' * 64, 1, b'{}', {'release': 'r1'})
+            self.assertEqual((plain['internal_only'], plain['internal_only_components']), (True, []))
+            self.assertEqual(plain['internal_only_reason'], cap.INTERNAL_ONLY_WITHOUT_COMPONENTS)
+            marked = cap.write_sidecars(image, 'r' * 64, 1, b'{}', {'release': 'r1',
+                                                                   'internal_only_components': ['woowtechbot']})
+            self.assertEqual((marked['internal_only'], marked['internal_only_components']), (True, ['woowtechbot']))
+            self.assertEqual(marked['internal_only_reason'], cap.INTERNAL_ONLY)
+            self.assertEqual(cap.internal_only_mark(marked), mark)
+        source = Path(cap.__file__).read_text()
+        flash_part = source[source.index('refuse_ci_scoped(manifest, args.ci_throwaway_vm)'):
+                            source.index('print(json.dumps(flash(args.image')]
+        self.assertIn('print(internal_only_mark(manifest), file=sys.stderr)', flash_part)
+        self.assertEqual(source.count('print(internal_only_mark(seal), file=sys.stderr)'), 2)  # capture: dry run and real
+
     def test_flash_requires_repeating_the_device(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()):
             code = cap.main(['flash', '--image', str(Path(tmp) / 'x.img.zst'), '--device', '/dev/null',

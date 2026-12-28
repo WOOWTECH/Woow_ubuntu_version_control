@@ -102,14 +102,46 @@ output if it is found; `capture.py verify` searches again on the finished file.
 | 4 | Produce the image and flash a second N100 | Waiting for phases 2 and 3; follow the acceptance checklist |
 
 `woow-release.py` installs release `2026.12.27-rc1`
-([its README](../releases/2026.12.27-rc1/README.md)). The five newer
-containers (woowtechbot, woow-mcp-edge, headscale-ngrok, apporo-cockpit-pwa,
-apporo-cockpit-tunnel) and the health-check watchdog have no pinned installer
-yet: they are steps in `build-plan.json` marked `pending-new-lock`. Tailscale,
-RustDesk and Node.js 20 are vendor packages pinned in that release's
-`provenance.json` (steps `remote-tailscale`, `remote-rustdesk`,
-`vendor-nodejs`). `build.py` refuses a release build while any step is pending;
-`--allow-pending` is for lab builds that are never shipped.
+([its README](../releases/2026.12.27-rc1/README.md)). Tailscale, RustDesk and
+Node.js 20 are vendor packages pinned in that release's `provenance.json`
+(steps `remote-tailscale`, `remote-rustdesk`, `vendor-nodejs`). `build.py`
+refuses a release build while any step is still marked `pending-new-lock`;
+`--allow-pending` is for lab builds that are never shipped. No step is pending
+now: the five build components below are real steps.
+
+### Build components
+
+The lock containers and packages that `release-apps` does not install are
+build components: one build-plan step `component-<name>` each, run by
+`woow-release.py components` (also the apply step `components`, before
+`verify`). Each comes from its locked commit and its locked image: the image
+is checked by content ID and the unit is pinned to `Pull=never`. Nothing per
+device goes into the image.
+
+| Component | Installed as | On each device |
+| --- | --- | --- |
+| `mcp-edge` (woow-mcp-edge) | the package's own `scripts/install.sh --yes`, running | Its `nginx.conf` holds no token: the path tokens of `/<product>/private_<token>/mcp` are each MCP product's own token, which the product issues at its first start on the device. Seal removes the rendered `nginx.conf` and settings; first boot runs the component again, then the step `mcp-edge-tokens` waits until every installed product has its token and records them as fingerprints salted per image (never values). A token equal to one of the build machine's (seal records their fingerprints) stops first boot |
+| `hc-watchdog` (podman-hc-watchdog) | the package's own `scripts/install.sh --yes`: program, timer and path unit, enabled and never gated | nothing; seal empties its state folder (`~/.local/state/podman-hc-watchdog`: the status, actions log, lock, incident snapshots and file backups of its runs during the build) |
+| `headscale-ngrok` | the package's optional unit, rendered by the package's own renderer (`installer/render-headscale-ngrok.sh`) from the device's Headscale settings, behind its account gate; never started | the device's own ngrok account: store the token with the package's `scripts/set-ngrok-token.sh`, set `HEADSCALE_NGROK_ENABLED=true` (and the domain), create `~/.config/woow-image/accounts/headscale-ngrok.ready`, run the package's `scripts/install.sh` |
+| `apporo-ingress` | the tunnel connector `apporo-cockpit-tunnel` (`overlays/apporo-cockpit-tunnel.container`: the reference machine's unit has no upstream template) on the locked woow-cf-tunnel image, behind its account gate; never started | the device's own Apporo tunnel token in `~/.config/apporo-cockpit-tunnel/token`, then `apporo-tunnel.ready`; the Apporo PWA (`apporo-cockpit-pwa`) needs the device's public origin and Pi entrance, so `distribution/installer/parallel-ingress.py` installs it per device (its image is already in the image) |
+| `woowtechbot` | only when the authorized materials include its private image (`images` leaves it out otherwise; the step records `not-in-materials`): the package's own installer from the loaded image (an installer overlay skips the base image, which only a build needs, and the step writes the installer's own image receipt after the content-ID check), and its Cockpit page | new settings and data volume at first boot; no Google sign-in from the build. An image that contains it is **INTERNAL-ONLY**: `build.py` writes `internal_only` and `internal_only_components` into the build record and `image.json`, `seal.py` copies them into the seal record, `capture.py capture` and `flash` print the mark. It is never built, pulled or copied in public CI |
+
+Account-gated units get the same account gate drop-in as `seal.py` writes,
+before the unit file goes in, so they never start without their `.ready`
+marker (also after a direct `apply`). `woow-release.py verify` reports a gated
+unit waiting for its account, the per-device Apporo PWA and a woowtechbot left
+out of the materials plainly instead of failing them; a gated unit installed
+without its locked image (`--public-images-only`, CI scopes only) fails unless
+the device's `image.json` names a CI scope. `verify.py static` and `dynamic`
+check each component (checklist B11 to B15, H15, H20): static compares each
+component unit with the image reference of the release lock in the repository
+copy; dynamic checks that each gated unit is loaded with its account gate and
+says whether systemd skipped it by that gate on this boot or never tried to
+start it. The MCP products are installed on the ports the edge's own map passes
+their token URLs to (`headscale` on 18500 to `k8s` on 18508;
+`test_pinned_sources.py` compares them with the pinned edge). The VM
+end-to-end workflow installs the four public components in its stage 2 (the
+Apporo tunnel image is private material and named outside the CI scope).
 
 ## Who does what
 
@@ -236,6 +268,28 @@ still uses the network:
 Decided 2026-12-27: first boot may use the network for exactly these needs. An
 offline mode for the Cockpit brand is not required for the first image; it stays a
 later improvement.
+
+### Unattended upgrades and first boot
+
+Delivered devices keep Ubuntu's unattended security upgrades (`apt-daily.timer`,
+`apt-daily-upgrade.timer`), but never during first boot (decided 2026-12-28). Seal
+writes two files, and `verify.py static` compares both with the texts in `imagelib.py`:
+
+- `/etc/systemd/system/apt-daily.service.d/05-woow-first-boot-hold.conf` and the same
+  for `apt-daily-upgrade.service`: both services are ordered after the first-boot units.
+  An upgrade that starts during first boot (by its timer, or by hand) waits as a queued
+  job and runs as soon as first boot has finished. It is held, never skipped, and the
+  timers keep their schedule. On later boots the first-boot units are skipped at once,
+  so nothing waits.
+- `/etc/needrestart/conf.d/woow-image.conf`: needrestart, which every apt upgrade runs,
+  never restarts `woow-first-boot-identity.service`, `woow-first-boot.service` or
+  `woow-first-login-check.service`. First boot installs packages itself, and an upgrade
+  can still run while a stopped first boot is started again by hand.
+
+If first boot is restarted anyway, it resumes from its step records (see "When first
+boot stops"). After first boot `verify.py dynamic` checks that both timers are active
+and enabled and that the loaded services carry the hold (`upgrade-timers-active`,
+`upgrade-hold-loaded`; checklist item F17).
 
 ## SSH on delivered devices
 
@@ -480,6 +534,9 @@ Decided 2026-12-27 (design decisions; they change no production machine):
   Cockpit brand, and downloads when a cache is incomplete (see "First boot and the
   network"). An offline Cockpit brand mode is not required for the first image; it
   is a later improvement.
+- **(7) Unattended upgrades** (decided 2026-12-28): delivered devices keep Ubuntu's
+  unattended security upgrades, but never during first boot (see "Unattended upgrades
+  and first boot").
 
 Still open:
 
