@@ -1,0 +1,670 @@
+{
+  "schema_version": 1,
+  "description": "What seal.py removes from the build machine before capture, and what must stay. Paths are absolute device paths; a leading ~ is the image service account's home. Actions never follow symlinks; 'except' names children that remove-contents keeps. Deleting a file does not erase its old blocks: capture.py copies ext4 file systems with e2image, which writes zeros for every free block, and refuses partitions it cannot copy that way. The build marker is replaced by the seal record as the last step, so an interrupted seal can resume.",
+  "placeholder_hostname": "woow-sealed",
+  "netplan_default": {
+    "path": "/etc/netplan/01-network-manager-all.yaml",
+    "mode": "0600",
+    "content": "# Let NetworkManager manage all devices on this system\nnetwork:\n  version: 2\n  renderer: NetworkManager\n"
+  },
+  "remove": [
+    {
+      "id": "machine-id",
+      "category": "identity",
+      "paths": [
+        "/etc/machine-id"
+      ],
+      "action": "truncate",
+      "reason": "Empty machine-id makes systemd generate a new one on the first boot of every device."
+    },
+    {
+      "id": "dbus-machine-id",
+      "category": "identity",
+      "paths": [
+        "/var/lib/dbus/machine-id"
+      ],
+      "action": "remove-if-regular-file",
+      "reason": "A copied D-Bus machine-id would duplicate the identity; the normal symlink to /etc/machine-id stays."
+    },
+    {
+      "id": "ssh-host-keys",
+      "category": "identity",
+      "paths": [
+        "/etc/ssh/ssh_host_*"
+      ],
+      "action": "remove",
+      "reason": "The build machine's SSH host keys must never reach a device: delivered devices have no SSH (release setting ssh), and a device that turns SSH on creates its own keys."
+    },
+    {
+      "id": "tls-self-signed",
+      "category": "identity",
+      "paths": [
+        "/etc/cockpit/ws-certs.d/*",
+        "/etc/ssl/private/ssl-cert-snakeoil.key",
+        "/etc/ssl/certs/ssl-cert-snakeoil.pem"
+      ],
+      "action": "remove",
+      "reason": "Self-signed TLS keys are per device; Cockpit and first boot create new ones."
+    },
+    {
+      "id": "systemd-seeds",
+      "category": "identity",
+      "paths": [
+        "/var/lib/systemd/random-seed",
+        "/var/lib/systemd/credential.secret"
+      ],
+      "action": "remove",
+      "reason": "Per-machine entropy seed and credential key."
+    },
+    {
+      "id": "network-identity",
+      "category": "identity",
+      "paths": [
+        "/etc/NetworkManager/system-connections/*",
+        "/var/lib/NetworkManager/*",
+        "/var/lib/dhcp/*",
+        "/var/lib/bluetooth/*"
+      ],
+      "action": "remove",
+      "reason": "Wi-Fi keys, DHCP leases, the NetworkManager secret key and Bluetooth pairings belong to the build site and machine."
+    },
+    {
+      "id": "network-profiles",
+      "category": "identity",
+      "special": "netplan-reset",
+      "paths": [
+        "/etc/netplan"
+      ],
+      "reason": "Ubuntu 24.04 stores NetworkManager profiles as /etc/netplan/90-NM-*.yaml, and the installer may write Wi-Fi or static settings into other netplan files (50-cloud-init.yaml). Every netplan file is removed and only the standard 01-network-manager-all.yaml (NetworkManager manages all devices, DHCP) is written."
+    },
+    {
+      "id": "cloud-init",
+      "category": "login",
+      "special": "cloud-init-off",
+      "paths": [
+        "/var/lib/cloud"
+      ],
+      "reason": "The installer's cloud-init data holds the build account and its password hash. cloud-init stays disabled (/etc/cloud/cloud-init.disabled) so flashed devices are never provisioned from leftovers."
+    },
+    {
+      "id": "swap-contents",
+      "category": "service-secret",
+      "special": "swap-files",
+      "reason": "Swap files (Ubuntu /swap.img, the release swap file) hold memory pages of the build, including passwords. Each swap file in /etc/fstab is switched off, overwritten with zeros and given a fresh swap header."
+    },
+    {
+      "id": "password-hashes",
+      "category": "login",
+      "special": "password-hashes",
+      "reason": "Password hashes of the build accounts (and the /etc/shadow- backup) must not travel: every account with a hash is locked without one; first boot gives the service account a new password."
+    },
+    {
+      "id": "rustdesk",
+      "category": "identity",
+      "paths": [
+        "/root/.config/rustdesk",
+        "~/.config/rustdesk",
+        "/root/.local/share/rustdesk",
+        "~/.local/share/rustdesk"
+      ],
+      "action": "remove-contents",
+      "reason": "A copied RustDesk ID and key pair would make every device the same remote-desktop peer."
+    },
+    {
+      "id": "tailscale",
+      "category": "identity",
+      "paths": [
+        "/var/lib/tailscale",
+        "~/.config/tailscale",
+        "~/.local/share/tailscale"
+      ],
+      "action": "remove-contents",
+      "reason": "Tailscale node key, login state and log identity (the client keeps a logtail configuration under ~/.local/share/tailscale); every device stays logged out until its owner joins it."
+    },
+    {
+      "id": "tunnels",
+      "category": "identity",
+      "paths": [
+        "~/.cloudflared",
+        "/etc/cloudflared",
+        "~/.config/ngrok",
+        "~/.ngrok2",
+        "~/.config/apporo-cockpit-tunnel"
+      ],
+      "action": "remove-contents",
+      "reason": "Tunnel identities (cloudflared, ngrok, Apporo) are per device and per customer."
+    },
+    {
+      "id": "crash-and-pro-ids",
+      "category": "identity",
+      "paths": [
+        "/var/lib/whoopsie/whoopsie-id",
+        "/var/lib/ubuntu-advantage/private",
+        "/var/lib/ubuntu-advantage/machine-id"
+      ],
+      "action": "remove",
+      "reason": "Crash-report and Ubuntu Pro machine identities."
+    },
+    {
+      "id": "agent-logins",
+      "category": "login",
+      "paths": [
+        "~/.claude",
+        "~/.claude.json",
+        "~/.claude.json.backup*",
+        "~/.codex",
+        "~/.gemini",
+        "~/.config/antigravity",
+        "~/.antigravity",
+        "~/.config/claude",
+        "~/.config/openai"
+      ],
+      "action": "remove",
+      "reason": "Claude, Codex, ChatGPT and Google logins never ship; each user signs in."
+    },
+    {
+      "id": "native-pi-user-data",
+      "category": "login",
+      "paths": [
+        "~/.local/share/pi-agent/home",
+        "~/.local/share/pi-agent/data",
+        "~/.local/share/pi-agent/logs",
+        "~/.local/share/pi-agent/tmp",
+        "~/.local/share/pi-agent/backups",
+        "~/.local/share/pi-agent/session-home.state",
+        "~/.local/share/pi-agent/litellm.env",
+        "~/.config/pi-web",
+        "~/.config/pi-agent",
+        "~/.config/pi-agent-host-integration"
+      ],
+      "action": "remove",
+      "reason": "Pi sessions, CLI logins, Omnigent host identity and Pi Web credentials; the Pi programs stay."
+    },
+    {
+      "id": "native-pi-update-history",
+      "category": "history",
+      "paths": [
+        "~/.local/share/pi-agent/.shared-helper-history",
+        "~/.local/share/pi-agent/.shared-runtime-completed-*"
+      ],
+      "action": "remove",
+      "reason": "Hidden history and rollback copies that the shared Pi runtime's helper updates leave behind (change plans, replaced helper files). Build-machine history, not needed on a device; the shared runtime itself is kept."
+    },
+    {
+      "id": "developer-logins",
+      "category": "login",
+      "paths": [
+        "~/.config/gh",
+        "~/.git-credentials",
+        "~/.config/git/credentials",
+        "~/.gitconfig",
+        "~/.docker",
+        "~/.config/containers/auth.json",
+        "/root/.docker",
+        "/root/.config/containers/auth.json",
+        "~/.npmrc",
+        "~/.pypirc",
+        "~/.netrc",
+        "~/.config/rclone",
+        "~/.config/goa-1.0",
+        "~/.local/share/keyrings",
+        "~/.gnupg"
+      ],
+      "action": "remove",
+      "reason": "GitHub, registry, npm, rclone, online-account and keyring credentials of the builder."
+    },
+    {
+      "id": "desktop-session-secrets",
+      "category": "login",
+      "paths": [
+        "~/.config/pulse/cookie",
+        "~/.Xauthority",
+        "~/.ICEauthority",
+        "/root/.Xauthority"
+      ],
+      "action": "remove",
+      "reason": "Per-session sound and display authorization cookies; recreated at the next login."
+    },
+    {
+      "id": "browsers",
+      "category": "login",
+      "paths": [
+        "~/.mozilla",
+        "~/snap/firefox/common/.mozilla",
+        "~/.config/google-chrome",
+        "~/.config/google-chrome-for-testing",
+        "~/.config/chromium"
+      ],
+      "action": "remove",
+      "reason": "Browser profiles hold cookies and saved logins."
+    },
+    {
+      "id": "ssh-access",
+      "category": "login",
+      "paths": [
+        "~/.ssh",
+        "/root/.ssh"
+      ],
+      "action": "remove-contents",
+      "reason": "The builder's authorized key must not open every customer device."
+    },
+    {
+      "id": "build-sudo",
+      "category": "login",
+      "paths": [
+        "/etc/sudoers.d/woow-image-build",
+        "/etc/sudoers.d/woow-first-boot",
+        "/etc/sudoers.d/.woow-image-build.partial",
+        "/etc/sudoers.d/.woow-first-boot.partial"
+      ],
+      "action": "remove",
+      "reason": "Temporary passwordless sudo used during the build (and a staged copy left by an interrupted install; sudo never reads names with a dot)."
+    },
+    {
+      "id": "build-canary",
+      "action": "remove",
+      "paths": ["~/.config/woow-image-canary", "/var/tmp/woow-image-canary"]
+    },
+    {
+      "id": "app-env-files",
+      "category": "service-secret",
+      "paths": [
+        "~/.config/*/*.env",
+        "~/.config/*/*.env.*",
+        "~/.config/*/*-extra.env",
+        "~/.config/*/*.bak*",
+        "~/.config/*/*before*",
+        "~/.config/*/initial-*",
+        "~/.config/*/htpasswd",
+        "~/.config/*/*/htpasswd",
+        "~/.config/*/token",
+        "~/.config/*/client-keys",
+        "~/.config/woow-secrets",
+        "~/.config/woow-release",
+        "~/.config/woow-mcp-edge/tokens",
+        "~/.config/woow-mcp-edge/nginx.conf",
+        "~/.config/woowtechbot/backup-notify.ini"
+      ],
+      "action": "remove",
+      "reason": "Generated application settings and credentials; first boot regenerates them from the package examples. The MCP edge configuration carries per-device private paths; first boot writes new ones."
+    },
+    {
+      "id": "release-state",
+      "category": "service-secret",
+      "paths": [
+        "~/.local/state/woow-release/*/device.json",
+        "~/.local/state/woow-release/*/*-account.json",
+        "~/.local/state/woow-release/*/*password*",
+        "~/.local/state/woow-release/*/*.log",
+        "~/.local/state/woow-release/*/*.lock",
+        "~/.local/state/woow-release/*/verification.json",
+        "~/.local/state/woow-release/*/native-omnigent.json",
+        "~/.local/state/woow-release/*/local-links.json",
+        "~/.local/state/woow-release/*/backup-catalog.json",
+        "~/.local/state/woow-release/*/k8s-pending.json",
+        "~/.local/state/woow-release/*/parallel-ingress",
+        "~/.local/state/woow-image/build/logs"
+      ],
+      "action": "remove",
+      "reason": "Device record, initial admin accounts, Pi Web password and installer logs; pinned sources and artifact caches stay."
+    },
+    {
+      "id": "installer-backups",
+      "category": "service-secret",
+      "paths": [
+        "~/.local/state/*/backups"
+      ],
+      "action": "remove",
+      "reason": "Copies of configuration files (for example authorized_keys or password scripts) that package installers saved during the build."
+    },
+    {
+      "id": "backup-keys-and-archives",
+      "category": "service-secret",
+      "paths": [
+        "/etc/woowtech-cockpit/backup/keys",
+        "/var/lib/woowtech-backup/archives",
+        "/var/lib/woowtech-backup/uploads",
+        "/var/lib/woowtech-backup/staging",
+        "/var/lib/woowtech-backup/pending",
+        "/var/lib/woowtech-backup/jobs"
+      ],
+      "action": "remove-contents",
+      "reason": "The backup emergency key is per device (the engine creates a new one); archives are owner data."
+    },
+    {
+      "id": "backup-requests",
+      "category": "service-secret",
+      "paths": [
+        "/var/lib/woowtech-backup/requests.json"
+      ],
+      "action": "remove",
+      "reason": "Backup job history of the build machine."
+    },
+    {
+      "id": "installer-system-backups",
+      "category": "service-secret",
+      "paths": [
+        "/var/backups/woowtech-*"
+      ],
+      "action": "remove",
+      "reason": "Root-only copies of Cockpit UI, catalog and configuration files that the Cockpit installer saved during the build (/var/backups/woowtech-cockpit*)."
+    },
+    {
+      "id": "cockpit-device-tls-and-ingress",
+      "category": "identity",
+      "action": "remove",
+      "paths": [
+        "/etc/woowtech-cockpit/piweb-gateway/*.pem",
+        "/etc/woowtech-cockpit/piweb-gateway-vpn/*.pem",
+        "/etc/cockpit/parallel-ingress-config/*",
+        "/etc/cockpit/cockpit.conf.*",
+        "/etc/woowtech-cockpit/backup/apps-history/*"
+      ],
+      "reason": "Gateway TLS keys, parallel-ingress (tunnel) settings, old Cockpit settings with the build address and backup history are per device."
+    },
+    {
+      "id": "first-boot-markers",
+      "category": "state",
+      "action": "remove",
+      "paths": [
+        "/var/lib/woow-image/first-boot",
+        "/var/lib/woow-image/first-boot.done",
+        "/var/lib/woow-image/first-boot-running",
+        "/var/lib/woow-image/handover",
+        "/etc/dconf/db/gdm.d/01-woow-initial-login",
+        "/etc/woow-image/allow-new-images",
+        "~/.local/state/woow-image/steps",
+        "~/.local/state/woow-image/logs",
+        "~/.local/state/woow-image/first-boot-user.done",
+        "~/.local/state/woow-image/first-boot-running"
+      ],
+      "reason": "A test boot of the build machine must not make flashed devices skip their own first boot, and the lab switch that lets first boot accept pulled images must never ship."
+    },
+    {
+      "id": "account-ready-markers",
+      "category": "accounts",
+      "action": "remove",
+      "paths": [
+        "/etc/woow-image/accounts/*.ready",
+        "~/.config/woow-image/accounts/*.ready"
+      ],
+      "reason": "Account services stay off until the customer configures their own account on the device."
+    },
+    {
+      "id": "podman-secrets",
+      "category": "service-secret",
+      "podman": "secrets",
+      "paths": [
+        "~/.local/share/containers/storage/secrets/*"
+      ],
+      "action": "remove",
+      "reason": "Database, admin and MCP passwords created by the build install; first boot creates new ones."
+    },
+    {
+      "id": "podman-volumes",
+      "category": "service-secret",
+      "podman": "volumes",
+      "paths": [
+        "~/.local/share/containers/storage/volumes/*"
+      ],
+      "action": "remove",
+      "reason": "Databases initialized with the build passwords and accounts; first boot initializes fresh ones from the same images."
+    },
+    {
+      "id": "podman-database",
+      "category": "service-secret",
+      "paths": [
+        "~/.local/share/containers/storage/db.sql",
+        "~/.local/share/containers/storage/db.sql-wal",
+        "~/.local/share/containers/storage/db.sql-shm",
+        "~/.local/share/containers/storage/libpod/bolt_state.db"
+      ],
+      "action": "remove",
+      "reason": "Podman's database keeps old container configurations, including environment values from the build, in freed pages. It is removed after every container and volume is gone; Podman creates an empty one on first use. Images are tracked separately and stay."
+    },
+    {
+      "id": "app-bind-data",
+      "category": "service-secret",
+      "special": "quadlet-bind-dirs",
+      "reason": "Read-write application data directories mounted from the account home (for example Home Assistant /config) are emptied; the directories stay so mounts still work."
+    },
+    {
+      "id": "shell-history",
+      "category": "history",
+      "paths": [
+        "~/.bash_history",
+        "~/.zsh_history",
+        "~/.python_history",
+        "~/.node_repl_history",
+        "~/.lesshst",
+        "~/.viminfo",
+        "~/.wget-hsts",
+        "~/.sqlite_history",
+        "~/.psql_history",
+        "~/.mysql_history",
+        "~/.sudo_as_admin_successful",
+        "~/.local/share/recently-used.xbel",
+        "/root/.bash_history",
+        "/root/.python_history",
+        "/root/.lesshst",
+        "/root/.viminfo"
+      ],
+      "action": "remove",
+      "reason": "Shell and tool history."
+    },
+    {
+      "id": "caches-and-trash",
+      "category": "owner-data",
+      "paths": [
+        "~/.cache",
+        "/root/.cache",
+        "~/.local/share/Trash",
+        "/var/crash",
+        "/var/lib/systemd/coredump",
+        "/var/lib/apport/coredump",
+        "/tmp",
+        "/var/tmp"
+      ],
+      "action": "remove-contents",
+      "except": [
+        "woow-release"
+      ],
+      "reason": "Caches, crash and core dumps and temporary files (the machine powers off right after sealing). ~/.cache/woow-release stays: it holds the checksummed Nextcloud Office archive that first boot reinstalls without Internet."
+    },
+    {
+      "id": "package-downloads",
+      "category": "owner-data",
+      "paths": [
+        "/var/cache/apt/archives/*.deb"
+      ],
+      "action": "remove",
+      "reason": "Downloaded package files are not needed in the image."
+    },
+    {
+      "id": "user-folders",
+      "category": "owner-data",
+      "paths": [
+        "~/Desktop",
+        "~/Documents",
+        "~/Downloads",
+        "~/Music",
+        "~/Pictures",
+        "~/Public",
+        "~/Templates",
+        "~/Videos"
+      ],
+      "action": "remove-contents",
+      "reason": "Owner files never ship; the empty folders stay."
+    },
+    {
+      "id": "logs",
+      "category": "log",
+      "special": "logs-reset",
+      "paths": [
+        "/var/log"
+      ],
+      "reason": "Journal and log files of the build machine: rotated files removed, current files emptied."
+    }
+  ],
+  "keep": [
+    {
+      "id": "images",
+      "paths": [
+        "~/.local/share/containers/storage/overlay-images",
+        "~/.local/share/containers/storage/overlay-layers",
+        "~/.local/share/containers/storage/overlay"
+      ],
+      "reason": "Preinstalled container images; first boot never pulls."
+    },
+    {
+      "id": "quadlets",
+      "paths": [
+        "~/.config/containers/systemd"
+      ],
+      "reason": "Application unit files."
+    },
+    {
+      "id": "user-units",
+      "paths": [
+        "~/.config/systemd/user"
+      ],
+      "reason": "Application timers and helper units (first-boot gates are added here)."
+    },
+    {
+      "id": "release-sources",
+      "paths": [
+        "~/.local/state/woow-release/*/sources",
+        "~/.local/state/woow-release/*/assets",
+        "~/.local/state/woow-release/*/branding",
+        "~/.local/state/woow-release/*/brand.json"
+      ],
+      "reason": "Pinned source commits, checksummed artifacts and the brand receipt that first boot reuses offline."
+    },
+    {
+      "id": "offline-artifact-cache",
+      "paths": [
+        "~/.cache/woow-release"
+      ],
+      "reason": "Checksummed application artifacts (the Nextcloud Office app archive) so the first-boot office step needs no download."
+    },
+    {
+      "id": "native-pi-programs",
+      "paths": [
+        "~/.local/share/pi-agent/bin",
+        "~/.local/share/pi-agent/node",
+        "~/.local/share/pi-agent/piweb",
+        "~/.local/share/pi-agent/clis",
+        "~/.local/share/pi-agent/plugins"
+      ],
+      "secret_scan": "skip-program-files",
+      "reason": "Pi Agent programs (no user data). Vendor files whose upstream docs and tests carry example keys: see secret_scan.kept_program_files_reason."
+    },
+    {
+      "id": "native-pi-runtimes",
+      "paths": [
+        "~/.local/share/pi-agent/omnigent/python",
+        "~/.local/share/pi-agent/omnigent/venv",
+        "~/.local/share/pi-agent/paseo-runtime"
+      ],
+      "secret_scan": "skip-program-files",
+      "reason": "Runtimes the native Pi installer sets up and seal never removed: the Python and virtual environment of the native Omnigent host and the Paseo runtime releases (program files, no user data). Vendor files: see secret_scan.kept_program_files_reason."
+    },
+    {
+      "id": "native-pi-shared-runtime",
+      "paths": [
+        "~/.local/share/pi-agent/shared-runtime"
+      ],
+      "secret_scan": "skip-program-files",
+      "reason": "The shared Pi runtime (its programs, skills, tests and node_modules; no user data). Its node_modules carry vendor test files with example keys (jose, zod): see secret_scan.kept_program_files_reason. Its hidden update history is removed (native-pi-update-history)."
+    },
+    {
+      "id": "image-tools",
+      "paths": [
+        "~/.local/share/woow-image/repo",
+        "/usr/local/lib/woow-image",
+        "/etc/woow-image/image.json"
+      ],
+      "reason": "First-boot tools and the repository copy at the build commit."
+    },
+    {
+      "id": "linger",
+      "paths": [
+        "/var/lib/systemd/linger"
+      ],
+      "reason": "The service account's user manager must start at boot for rootless Podman."
+    }
+  ],
+  "first_boot_gate": {
+    "never_gate_user_units": [
+      "podman-hc-watchdog.service"
+    ],
+    "system_units": [
+      "woowtech-piweb-gateway.service",
+      "woowtech-piweb-gateway-vpn.service",
+      "woowtech-piweb-gateway-public.service",
+      "cockpit-apporo-pi-local.service",
+      "cockpit-apporo-pi-public.service"
+    ]
+  },
+  "open_release_blockers": [
+    {
+      "id": "snapd-device-identity",
+      "paths": [
+        "/var/lib/snapd/device/private-keys-v1",
+        "/var/lib/snapd/state.json"
+      ],
+      "reason": "snapd's device key and the serial the Snap Store issued for it. Every flashed device would share one Snap Store device identity. No tested reset method yet, so seal does not touch it; verify.py static reports it as a warning. Open blocker for any external release; accepted for internal images (the image is internal-only anyway because of the woowtechbot terms) until a reset is tested on the real build machine (checklist D6)."
+    }
+  ],
+  "packages_not_in_image": [
+    {
+      "id": "popularity-contest",
+      "package": "popularity-contest",
+      "paths": [
+        "/usr/sbin/popularity-contest",
+        "/etc/popularity-contest.conf",
+        "/etc/cron.daily/popularity-contest",
+        "/etc/cron.d/popularity-contest",
+        "/var/lib/popularity-contest"
+      ],
+      "reason": "Opt-in usage reporting that writes a per-machine host ID (MY_HOSTID) into /etc/popularity-contest.conf, so every flashed device would report as one host. The image does not need it: build.py purges it (step purge-unneeded-packages) and verify.py static fails while the package, its configuration or its files are on the sealed tree."
+    }
+  ],
+  "secret_scan": {
+    "paths": [
+      "/etc",
+      "/root",
+      "~/.config",
+      "~/.local/state",
+      "~/.ssh",
+      "/var/lib/woow-image",
+      "/var/lib/woowtech-backup",
+      "/var/lib/tailscale",
+      "~/.local/share",
+      "/var/backups"
+    ],
+    "exclude": [
+      "~/.local/state/woow-release/*/sources",
+      "~/.local/state/woow-release/*/branding",
+      "~/.local/state/woow-release/*/assets",
+      "/etc/ssl/certs",
+      "/etc/ca-certificates"
+    ],
+    "exclude_under_paths": [
+      "~/.local/share/containers"
+    ],
+    "exclude_under_paths_reason": "Skipped only while walking 'paths': Podman's image storage is large and holds image layers. The Podman files that can hold build data are still searched for the canary through canary_extra_paths.",
+    "kept_program_files_reason": "Keep entries marked \"secret_scan\": \"skip-program-files\" are vendor program trees (Node, Python and their packages): upstream docs and tests (for example npm's config docs, the dotenv README, aws-sdk, zod, jose and Next.js files, cryptography and PyJWT) carry example keys and tokens. verify.py static does not search them for key formats; it still searches every file in them for the canary, and capture.py searches the whole image stream. The skipped folders are read from the keep entries, so what is kept and what is skipped cannot drift apart. Everything else under 'paths' stays searched.",
+    "max_bytes": 1048576,
+    "canary_extra_paths": [
+      "/var/log",
+      "/var/tmp",
+      "/var/lib/cloud",
+      "~/.local/share/containers/storage/db.sql",
+      "~/.local/share/containers/storage/libpod",
+      "~/.local/share/containers/storage/secrets",
+      "~/.local/share/containers/storage/overlay-containers"
+    ],
+    "canary_max_bytes": 268435456
+  }
+}

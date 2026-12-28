@@ -11,12 +11,33 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Disk tools for the golden-image capture round trip (tests skip without them)
+        run: |
+          export PATH="$PATH:/usr/sbin:/sbin"
+          missing=""
+          for tool in sfdisk mkfs.ext4 mkfs.vfat debugfs e2image e2fsck zstd; do
+            command -v "$tool" >/dev/null || missing="$missing $tool"
+          done
+          if [ -n "$missing" ]; then
+            echo "missing:$missing"
+            sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs fdisk dosfstools zstd \
+              || echo 'could not install the disk tools; the round-trip tests will be skipped'
+          fi
       - name: Validate immutable references and installer safety
         run: python3 -m unittest discover -s distribution/tests -v
       - name: Compile Python sources
-        run: python3 -m compileall -q distribution/installer distribution/tests
+        run: python3 -m compileall -q distribution/installer distribution/tests distribution/image
       - name: Render installation plan without changing the runner
         run: python3 distribution/installer/woow-release.py plan
+      - name: Render golden-image build plan without probing or changing the runner
+        run: python3 distribution/image/build.py --plan-only > /dev/null
+      - name: Check shell scripts
+        run: |
+          if command -v shellcheck >/dev/null; then
+            shellcheck -S warning distribution/installer/*.sh
+          else
+            echo 'shellcheck is not installed on this runner; skipped'
+          fi
   brand-plan:
     runs-on: ubuntu-24.04
     strategy:

@@ -1,0 +1,9 @@
+[Unit]
+Description=WOOW golden image: check whether the initial password has been changed
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,475 @@
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+IMAGE = Path(__file__).resolve().parents[1] / 'image'
+
+
+def load(name, filename):
+    spec = importlib.util.spec_from_file_location(name, IMAGE / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+preflight = load('golden_preflight_test', 'preflight.py')
+build = load('golden_build_test', 'build.py')
+
+FRESH = {'os': {'ID': 'ubuntu', 'VERSION_ID': '24.04'}, 'machine': 'x86_64', 'uid': 1000, 'free_bytes': 200 * 1024 ** 3,
+         'desktop_packages': ['ubuntu-desktop-minimal'], 'markers': [], 'containers': 0, 'images': 0,
+         'occupied_ports': [], 'build_marker_matches': False, 'in_sudo_group': True, 'uefi': True,
+         'root_fs': {'fstype': 'ext4', 'plain_partition': True}, 'swap_partitions': [],
+         'root_disk_ext_partitions': ['/dev/nvme0n1p2'],
+         'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'}],
+         'root_disk_other_partitions': []}
+USED = dict(FRESH, free_bytes=16 * 1024 ** 3, markers=['existing Quadlet directory with units'], containers=55, images=60,
+            occupied_ports=[9090, 8123])
+MOUNTINFO = '22 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n25 22 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw\n'
+SWAPS = 'Filename Type Size Used Priority\n/swap.img file 4194300 0 -2\n'
+
+
+def lsblk(*parts, disk='/dev/nvme0n1'):
+    """'lsblk --json --list --paths --output NAME,TYPE,FSTYPE,PKNAME,PARTTYPE' output.
+
+    Each part is (name, type, fstype, pkname) or (name, type, fstype, pkname, parttype).
+    """
+    devices = [{'name': disk, 'type': 'disk', 'fstype': None, 'pkname': None, 'parttype': None}]
+    devices += [{'name': p[0], 'type': p[1], 'fstype': p[2], 'pkname': p[3], 'parttype': p[4] if len(p) > 4 else None}
+                for p in parts]
+    return json.dumps({'blockdevices': devices})
+
+
+ESP = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b'
+LINUX_FS = '0fc63daf-8483-4772-8e79-3d69d8477de4'
+BASIC_DATA = 'ebd0a0a2-b9e5-4433-87c0-68b6b72699c7'
+BIOS_BOOT = '21686148-6449-6e6f-744e-656564454649'
+MS_RESERVED = 'e3c9e316-0b5c-4db8-817d-f92df00215ae'
+LINUX_SWAP = '0657fd6d-a4ab-43c4-84e5-0933c84b4f4f'
+UBUNTU_DEFAULT = (('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1', ESP),
+                  ('/dev/nvme0n1p2', 'part', 'ext4', '/dev/nvme0n1', LINUX_FS))
+
+
+class PreflightTests(unittest.TestCase):
+    def test_fresh_desktop_passes(self):
+        report = preflight.evaluate(dict(FRESH))
+        self.assertTrue(report['passed'])
+        self.assertFalse(report['changes_made'])
+
+    def test_used_host_is_refused_with_reasons(self):
+        report = preflight.evaluate(dict(USED))
+        self.assertFalse(report['passed'])
+        failed = {c['name'] for c in report['checks'] if not c['ok']}
+        self.assertEqual(failed, {'free-disk', 'no-woow-services', 'no-containers', 'no-images', 'profile-ports-free'})
+
+    def test_wrong_platform_is_refused(self):
+        for change in ({'os': {'ID': 'ubuntu', 'VERSION_ID': '22.04'}}, {'machine': 'aarch64'}, {'uid': 0},
+                       {'desktop_packages': []}, {'in_sudo_group': False}):
+            self.assertFalse(preflight.evaluate(dict(FRESH, **change))['passed'], change)
+
+    def test_layouts_capture_cannot_prove_clean_are_refused(self):
+        for change, name in (({'uefi': False}, 'uefi'),
+                             ({'root_fs': {'fstype': 'btrfs', 'plain_partition': True}}, 'root-ext4-partition'),
+                             ({'root_fs': {'fstype': 'ext4', 'plain_partition': False}}, 'root-ext4-partition'),
+                             ({'swap_partitions': ['/dev/nvme0n1p3']}, 'no-swap-partition'),
+                             ({'root_disk_ext_partitions': ['/dev/nvme0n1p2', '/dev/nvme0n1p3']}, 'one-ext-partition'),
+                             ({'root_disk_ext_partitions': []}, 'one-ext-partition'),
+                             ({'root_disk_ext_partitions': None}, 'one-ext-partition'),
+                             ({'root_disk_fat_partitions': None}, 'fat-only-efi-partition'),
+                             ({'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': BASIC_DATA}]},
+                              'fat-only-efi-partition'),
+                             ({'root_disk_fat_partitions': [{'name': '/dev/nvme0n1p1', 'parttype': ESP},
+                                                            {'name': '/dev/nvme0n1p3', 'parttype': ESP}]},
+                              'fat-only-efi-partition'),
+                             ({'root_disk_other_partitions': None}, 'no-other-partitions'),
+                             ({'root_disk_other_partitions': [{'name': '/dev/nvme0n1p3', 'fstype': 'ntfs',
+                                                              'parttype': BASIC_DATA}]}, 'no-other-partitions')):
+            report = preflight.evaluate(dict(FRESH, **change))
+            self.assertFalse(report['passed'], change)
+            self.assertEqual({c['name'] for c in report['checks'] if not c['ok']}, {name})
+
+    def test_a_second_ext_file_system_on_the_root_disk_is_refused(self):
+        # A separate /home (or /var, /boot) would be copied by capture without the checks
+        # that read the root file system only; capture.py refuses such a disk, so does preflight.
+        home = ('/dev/nvme0n1p3', 'part', 'ext4', '/dev/nvme0n1')
+        found = preflight.root_disk_ext_partitions(lsblk(*UBUNTU_DEFAULT, home), '/dev/nvme0n1p2')
+        self.assertEqual(found, ['/dev/nvme0n1p2', '/dev/nvme0n1p3'])
+        report = preflight.evaluate(dict(FRESH, root_disk_ext_partitions=found))
+        self.assertFalse(report['passed'])
+        detail = next(c['detail'] for c in report['checks'] if c['name'] == 'one-ext-partition')
+        self.assertIn('exactly one ext2/3/4 partition', detail)
+        self.assertIn('found 2 (/dev/nvme0n1p2, /dev/nvme0n1p3)', detail)
+        self.assertIn('no separate /home', detail)
+        # ext2 and ext3 count too; partitions on other disks (the USB stick) do not
+        for fstype in ('ext2', 'ext3'):
+            other = ('/dev/nvme0n1p3', 'part', fstype, '/dev/nvme0n1')
+            self.assertEqual(len(preflight.root_disk_ext_partitions(lsblk(*UBUNTU_DEFAULT, other), '/dev/nvme0n1p2')), 2)
+        usb = (('/dev/sda', 'disk', None, None), ('/dev/sda1', 'part', 'ext4', '/dev/sda'))
+        self.assertEqual(preflight.root_disk_ext_partitions(lsblk(*UBUNTU_DEFAULT, *usb), '/dev/nvme0n1p2'),
+                         ['/dev/nvme0n1p2'])
+        # unknown layouts are refused, never guessed: LVM root, no root in the list, broken output
+        lvm = (('/dev/nvme0n1p3', 'part', 'LVM2_member', '/dev/nvme0n1'),
+               ('/dev/mapper/vg-root', 'lvm', 'ext4', '/dev/nvme0n1p3'))
+        for text, source in ((lsblk(*lvm), '/dev/mapper/vg-root'), (lsblk(*UBUNTU_DEFAULT), '/dev/sdz9'),
+                             ('not json', '/dev/nvme0n1p2'), ('', '/dev/nvme0n1p2'), ('[]', '/dev/nvme0n1p2')):
+            self.assertIsNone(preflight.root_disk_ext_partitions(text, source), (text, source))
+        report = preflight.evaluate(dict(FRESH, root_disk_ext_partitions=None))
+        check = next(c for c in report['checks'] if c['name'] == 'one-ext-partition')
+        self.assertIn('lsblk could not list the root disk', check['detail'])
+        self.assertIs(check['ok'], False)  # an unknown layout is refused, never treated as one partition
+        self.assertIs(report['passed'], False)
+        self.assertIn(check['detail'], report['reasons'])
+
+    def test_fat_only_as_the_one_efi_system_partition(self):
+        # capture.py copies FAT whole, deleted files included: only the EFI system partition may be FAT.
+        self.assertEqual(preflight.root_disk_fat_partitions(lsblk(*UBUNTU_DEFAULT), '/dev/nvme0n1p2'),
+                         [{'name': '/dev/nvme0n1p1', 'parttype': ESP}])
+        usb = (('/dev/sda', 'disk', None, None), ('/dev/sda1', 'part', 'vfat', '/dev/sda', BASIC_DATA))
+        self.assertEqual(len(preflight.root_disk_fat_partitions(lsblk(*UBUNTU_DEFAULT, *usb), '/dev/nvme0n1p2')), 1)
+        upper = (('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1', ESP.upper()), UBUNTU_DEFAULT[1])
+        found = preflight.root_disk_fat_partitions(lsblk(*upper), '/dev/nvme0n1p2')
+        self.assertTrue(preflight.evaluate(dict(FRESH, root_disk_fat_partitions=found))['passed'])
+        data = ('/dev/nvme0n1p3', 'part', 'vfat', '/dev/nvme0n1', BASIC_DATA)
+        cases = {'second FAT data partition': ((*UBUNTU_DEFAULT, data), '2 FAT partitions', '/dev/nvme0n1p3'),
+                 'FAT root-disk data partition only': ((UBUNTU_DEFAULT[1], data), '1 FAT partition', '/dev/nvme0n1p3'),
+                 'FAT without a partition type': (((*UBUNTU_DEFAULT[1:], ('/dev/nvme0n1p1', 'part', 'vfat', '/dev/nvme0n1'))),
+                                                  '1 FAT partition', '/dev/nvme0n1p1'),
+                 'two EFI system partitions': ((*UBUNTU_DEFAULT, ('/dev/nvme0n1p3', 'part', 'vfat', '/dev/nvme0n1', ESP)),
+                                               '2 FAT partitions', None)}
+        for case, (parts, count, not_esp) in cases.items():
+            found = preflight.root_disk_fat_partitions(lsblk(*parts), '/dev/nvme0n1p2')
+            report = preflight.evaluate(dict(FRESH, root_disk_fat_partitions=found))
+            check = next(c for c in report['checks'] if c['name'] == 'fat-only-efi-partition')
+            self.assertIs(check['ok'], False, case)
+            self.assertIs(report['passed'], False, case)
+            self.assertIn('only as one EFI system partition', check['detail'], case)
+            self.assertIn(count, check['detail'], case)
+            if not_esp:
+                self.assertIn('not an EFI system partition: ' + not_esp, check['detail'], case)
+            else:
+                self.assertNotIn('not an EFI system partition', check['detail'], case)
+        for text, source in ((lsblk(*UBUNTU_DEFAULT), '/dev/sdz9'), ('not json', '/dev/nvme0n1p2')):
+            self.assertIsNone(preflight.root_disk_fat_partitions(text, source))
+        report = preflight.evaluate(dict(FRESH, root_disk_fat_partitions=None))
+        check = next(c for c in report['checks'] if c['name'] == 'fat-only-efi-partition')
+        self.assertIs(check['ok'], False)
+        self.assertIs(report['passed'], False)
+        self.assertIn('lsblk could not list the root disk', check['detail'])
+        # no FAT partition on the root disk at all is not a FAT problem (the uefi check covers booting)
+        self.assertTrue(preflight.evaluate(dict(FRESH, root_disk_fat_partitions=[]))['passed'])
+
+    def test_only_partitions_capture_can_copy_are_on_the_root_disk(self):
+        # capture.py refuses every partition except ext, the one EFI system partition and a BIOS boot
+        # partition, but only after the whole build: preflight refuses such a disk before anything is built.
+        def other(*parts):
+            return preflight.root_disk_other_partitions(lsblk(*parts), '/dev/nvme0n1p2')
+
+        bios = ('/dev/nvme0n1p3', 'part', None, '/dev/nvme0n1', BIOS_BOOT)
+        self.assertEqual(other(*UBUNTU_DEFAULT), [])
+        self.assertEqual(other(*UBUNTU_DEFAULT, bios), [])  # GRUB's BIOS boot partition is copied as it is
+        self.assertEqual(other(*UBUNTU_DEFAULT, ('/dev/nvme0n1p3', 'part', None, '/dev/nvme0n1', BIOS_BOOT.upper())), [])
+        self.assertTrue(preflight.evaluate(dict(FRESH, root_disk_other_partitions=other(*UBUNTU_DEFAULT, bios)))['passed'])
+        cases = {'exFAT data': ('exfat', BASIC_DATA, '/dev/nvme0n1p3 (exfat, type ' + BASIC_DATA + ')'),
+                 'NTFS data': ('ntfs', BASIC_DATA, '/dev/nvme0n1p3 (ntfs, type ' + BASIC_DATA + ')'),
+                 'swap partition': ('swap', LINUX_SWAP, '/dev/nvme0n1p3 (swap, type ' + LINUX_SWAP + ')'),
+                 'LVM member': ('LVM2_member', LINUX_FS, '/dev/nvme0n1p3 (LVM2_member, type ' + LINUX_FS + ')'),
+                 'LUKS': ('crypto_LUKS', LINUX_FS, '/dev/nvme0n1p3 (crypto_LUKS, type ' + LINUX_FS + ')'),
+                 'Windows reserved, empty': (None, MS_RESERVED, '/dev/nvme0n1p3 (no file system, type ' + MS_RESERVED + ')'),
+                 'no type at all': (None, None, '/dev/nvme0n1p3 (no file system, type unknown)')}
+        for case, (fstype, parttype, shown) in cases.items():
+            found = other(*UBUNTU_DEFAULT, ('/dev/nvme0n1p3', 'part', fstype, '/dev/nvme0n1', parttype))
+            self.assertEqual([p['name'] for p in found], ['/dev/nvme0n1p3'], case)
+            report = preflight.evaluate(dict(FRESH, root_disk_other_partitions=found))
+            check = next(c for c in report['checks'] if c['name'] == 'no-other-partitions')
+            self.assertIs(check['ok'], False, case)
+            self.assertIs(report['passed'], False, case)
+            self.assertIn('found ' + shown, check['detail'], case)
+            self.assertIn('only after the whole build', check['detail'], case)
+            self.assertEqual({c['name'] for c in report['checks'] if not c['ok']}, {'no-other-partitions'}, case)
+        # partitions on other disks (the live USB stick, a data disk) do not count
+        usb = (('/dev/sda', 'disk', None, None), ('/dev/sda1', 'part', 'exfat', '/dev/sda', BASIC_DATA))
+        self.assertEqual(other(*UBUNTU_DEFAULT, *usb), [])
+        # an unknown layout is refused, never guessed
+        for text, source in ((lsblk(*UBUNTU_DEFAULT), '/dev/sdz9'), ('not json', '/dev/nvme0n1p2'), ('', '/dev/nvme0n1p2')):
+            self.assertIsNone(preflight.root_disk_other_partitions(text, source), (text, source))
+        report = preflight.evaluate(dict(FRESH, root_disk_other_partitions=None))
+        check = next(c for c in report['checks'] if c['name'] == 'no-other-partitions')
+        self.assertIs(check['ok'], False)
+        self.assertIs(report['passed'], False)
+        self.assertIn('lsblk could not list the root disk', check['detail'])
+        report = preflight.evaluate(dict(FRESH))
+        check = next(c for c in report['checks'] if c['name'] == 'no-other-partitions')
+        self.assertEqual((check['ok'], check['detail'].rsplit('; found ', 1)[1]), (True, 'none'))
+
+    def test_marked_build_machine_may_resume(self):
+        report = preflight.evaluate(dict(FRESH, containers=52, images=39, markers=['x'], build_marker_matches=True))
+        self.assertTrue(report['passed'])
+        self.assertTrue(report['resuming_marked_build'])
+
+    def test_gather_finds_markers_in_a_fake_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            for rel in ('srv/woow/.config/containers/systemd/app.container', 'etc/woow-image/seal.json'):
+                path = Path(root) / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('{}')
+            (Path(root) / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
+
+            calls = []
+
+            def runner(args):
+                calls.append(args)
+                out = {'id': 'woow sudo\n', 'lsblk': lsblk(*UBUNTU_DEFAULT)}.get(args[0], '')
+                return subprocess.CompletedProcess(args, 0, out, '')
+
+            (Path(root) / 'sys/class/block/nvme0n1p2').mkdir(parents=True)
+            (Path(root) / 'sys/class/block/nvme0n1p2/partition').write_text('2\n')
+            (Path(root) / 'sys/firmware/efi').mkdir(parents=True)
+            facts = preflight.gather(root=root, home='/srv/woow', runner=runner, port_probe=lambda port: port == 9090,
+                                     mountinfo=MOUNTINFO, swaps=SWAPS + '/dev/nvme0n1p3 partition 1000 0 -3\n')
+            self.assertIn(preflight.LSBLK, calls)  # read-only listing of the block devices
+            self.assertEqual(facts['root_disk_ext_partitions'], ['/dev/nvme0n1p2'])
+            self.assertEqual(facts['root_disk_fat_partitions'], [{'name': '/dev/nvme0n1p1', 'parttype': ESP}])
+            self.assertEqual(facts['root_disk_other_partitions'], [])
+            self.assertEqual(preflight.LSBLK[-1], 'NAME,TYPE,FSTYPE,PKNAME,PARTTYPE')
+            self.assertEqual(facts['root_fs'], {'fstype': 'ext4', 'plain_partition': True})
+            self.assertTrue(facts['uefi'])
+            self.assertEqual(facts['swap_partitions'], ['/dev/nvme0n1p3'])
+            self.assertEqual(facts['os']['VERSION_ID'], '24.04')
+            self.assertEqual(len(facts['markers']), 2)
+            self.assertEqual(facts['occupied_ports'], [9090])
+            self.assertTrue(facts['in_sudo_group'])
+
+    def test_gather_lists_a_swap_or_ntfs_partition_on_the_root_disk(self):
+        # gather() hands every partition capture cannot copy to no-other-partitions, also a swap partition
+        # that is not in use: /proc/swaps does not list it, so no-swap-partition cannot see it.
+        def gathered(*extra):
+            with tempfile.TemporaryDirectory() as root:
+                (Path(root) / 'etc').mkdir()
+                (Path(root) / 'etc/os-release').write_text('ID=ubuntu\nVERSION_ID="24.04"\n')
+                (Path(root) / 'sys/class/block/nvme0n1p2').mkdir(parents=True)
+                (Path(root) / 'sys/class/block/nvme0n1p2/partition').write_text('2\n')
+                (Path(root) / 'sys/firmware/efi').mkdir(parents=True)
+
+                def runner(args):
+                    out = {'id': 'woow sudo\n', 'lsblk': lsblk(*UBUNTU_DEFAULT, *extra)}.get(args[0], '')
+                    return subprocess.CompletedProcess(args, 0, out, '')
+
+                return preflight.gather(root=root, home='/srv/woow', runner=runner, port_probe=lambda port: False,
+                                        mountinfo=MOUNTINFO, swaps=SWAPS)
+
+        def checks(facts):
+            return {c['name']: c for c in preflight.evaluate(facts)['checks']}
+
+        control = gathered()
+        self.assertEqual(control['root_disk_other_partitions'], [])
+        failed_before = {name for name, c in checks(control).items() if not c['ok']}
+        self.assertNotIn('no-other-partitions', failed_before)
+        for fstype, parttype in (('swap', LINUX_SWAP), ('ntfs', BASIC_DATA)):
+            facts = gathered(('/dev/nvme0n1p3', 'part', fstype, '/dev/nvme0n1', parttype))
+            self.assertEqual(facts['root_disk_other_partitions'],
+                             [{'name': '/dev/nvme0n1p3', 'fstype': fstype, 'parttype': parttype}], fstype)
+            self.assertEqual(facts['root_disk_ext_partitions'], ['/dev/nvme0n1p2'], fstype)
+            self.assertEqual(facts['swap_partitions'], [], fstype)
+            found = checks(facts)
+            self.assertIs(found['no-other-partitions']['ok'], False, fstype)
+            self.assertIn(f'found /dev/nvme0n1p3 ({fstype}, type {parttype})', found['no-other-partitions']['detail'], fstype)
+            # only no-other-partitions changes: the other layout checks and no-swap-partition still pass
+            self.assertEqual({name for name, c in found.items() if not c['ok']} - failed_before, {'no-other-partitions'},
+                             fstype)
+
+
+def args(**kw):
+    base = dict(materials=Path('/mnt/materials/images'), address=None, brand=None, dry_run=True, plan_only=False,
+                only=None, force=None, allow_pending=False, allow_dirty=False, temporary_sudo=False,
+                min_free_gib=150, step_timeout=60)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+class RecordingRunner:
+    """Records commands and their stdin; answers 'podman images' with one image."""
+
+    def __init__(self):
+        self.dry_run = False
+        self.log = None
+        self.calls = []
+        self.inputs = {}
+
+    def run(self, args, check=True, input=None, env=None, capture=False, timeout=None, cwd=None):
+        args = [str(a) for a in args]
+        self.calls.append(args)
+        if input is not None:
+            self.inputs[' '.join(args)] = input
+        out = 'sha256:' + 'a' * 64 + '\n' if args[:2] == ['podman', 'images'] else ''
+        return subprocess.CompletedProcess(args, 0, out, '')
+
+
+class BuildTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.release = build.load_release()
+
+    def make(self, identity=('c' * 40, False), facts=None, marked=True, runner=None, **kw):
+        return build.Build(args(**kw), home=self.tmp.name, release=self.release, identity=identity, runner=runner,
+                           gather=lambda: dict(facts or FRESH), marked=lambda: marked)
+
+    def test_used_machine_cannot_be_marked_even_with_only(self):
+        builder = self.make(facts=USED, marked=False, allow_pending=True, only=['mark-build-machine'], temporary_sudo=True)
+        with self.assertRaises(build.lib.Refusal) as refused:
+            builder.run()
+        self.assertIn('Preflight refused', str(refused.exception))
+        self.assertEqual(builder.runner.calls, [])
+        with self.assertRaises(build.lib.Refusal):
+            builder.builtin({'id': 'mark-build-machine', 'kind': 'builtin'})
+        self.assertEqual(builder.runner.calls, [])
+
+    def test_temporary_sudo_is_checked_in_a_temporary_file_before_it_is_installed(self):
+        seen = []
+
+        class Checking(RecordingRunner):
+            def run(self, args, check=True, **kw):
+                if [str(a) for a in args[:2]] == ['sudo', 'visudo']:
+                    candidate = Path(str(args[-1]))
+                    seen.append({'path': candidate, 'text': candidate.read_text(),
+                                 'mode': candidate.stat().st_mode & 0o777, 'calls_before': len(self.calls)})
+                return super().run(args, check=check, **kw)
+
+        runner = Checking()
+        builder = self.make(runner=runner, temporary_sudo=True)
+        with mock.patch.object(build.lib, 'machine_id_sha256', return_value='e' * 64):
+            builder.builtin({'id': 'mark-build-machine', 'kind': 'builtin'})
+        self.assertEqual(len(seen), 1)
+        check = seen[0]
+        # checked in a private temporary file outside /etc/sudoers.d, which is gone afterwards
+        self.assertNotIn('/etc/sudoers.d', str(check['path']))
+        self.assertEqual(check['text'], f'{builder.user} ALL=(ALL) NOPASSWD: ALL\n')
+        self.assertEqual(check['mode'], 0o600)
+        self.assertFalse(check['path'].parent.exists())
+        # nothing reached /etc/sudoers.d before visudo accepted the rule
+        self.assertFalse([c for c in runner.calls[:check['calls_before']] if '/etc/sudoers.d' in ' '.join(c)])
+        sudoers = [c for c in runner.calls if '/etc/sudoers.d' in ' '.join(c) or 'visudo' in c]
+        self.assertEqual(sudoers, [
+            ['sudo', 'visudo', '-cf', str(check['path'])],
+            ['sudo', 'install', '-m', '0440', '-o', 'root', '-g', 'root', str(check['path']), build.SUDOERS_BUILD_STAGED],
+            ['sudo', 'mv', '-f', build.SUDOERS_BUILD_STAGED, build.SUDOERS_BUILD]])
+        self.assertTrue(Path(build.SUDOERS_BUILD_STAGED).name.startswith('.'))  # sudo never reads it
+        # without the option there is no sudo rule at all
+        plain = RecordingRunner()
+        with mock.patch.object(build.lib, 'machine_id_sha256', return_value='e' * 64):
+            self.make(runner=plain).builtin({'id': 'mark-build-machine', 'kind': 'builtin'})
+        self.assertFalse([c for c in plain.calls if 'sudoers' in ' '.join(c) or 'visudo' in c])
+
+    def test_steps_after_marking_need_the_marker(self):
+        builder = self.make(marked=False, allow_pending=True, only=['desktop-extras'])
+        with self.assertRaises(build.lib.Refusal) as refused, contextlib.redirect_stdout(io.StringIO()):
+            builder.run()
+        self.assertIn('build marker', str(refused.exception))
+        self.assertEqual(builder.runner.calls, [])
+
+    def test_plant_canary_spreads_one_marker_and_records_it_reversed(self):
+        runner = RecordingRunner()
+        builder = self.make(runner=runner)
+        builder.plant_canary()
+        names = [' '.join(c[:3]) for c in runner.calls]
+        for expected in ('podman secret create', 'logger -t woow-image-canary', 'podman create --pull=never',
+                         'podman rm --volumes', 'sudo tee /var/tmp/woow-image-canary', 'sudo tee /etc/woow-image/canary.json'):
+            self.assertIn(expected, names)
+        needle = runner.inputs['podman secret create woow-image-canary -']
+        self.assertRegex(needle, build.lib.CANARY_PATTERN)
+        self.assertEqual(runner.inputs['logger -t woow-image-canary'], needle + '\n')
+        record = json.loads(runner.inputs['sudo tee /etc/woow-image/canary.json'])
+        self.assertEqual(record['needle_reversed'], needle[::-1])
+        self.assertNotIn(needle, runner.inputs['sudo tee /etc/woow-image/canary.json'])
+        self.assertEqual(build.lib.canary_needle(record), needle.encode())
+        env = Path(self.tmp.name) / '.config/woow-image-canary/canary.env'
+        self.assertIn(needle, env.read_text())
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        create = next(c for c in runner.calls if c[:2] == ['podman', 'create'])
+        self.assertIn('a' * 64, create)
+        # existing system folders keep their mode (no install -d on /var/tmp)
+        self.assertNotIn(['sudo', 'install', '-d', '-m', '0755', '/var/tmp'], runner.calls)
+        self.assertIn(['sudo', 'mkdir', '-p', '-m', '0755', '/var/tmp'], runner.calls)
+
+    def test_plan_has_the_canary_before_verification(self):
+        order = [row['id'] for row in self.make().view()['steps']]
+        self.assertLess(order.index('release-images'), order.index('plant-canary'))
+        self.assertLess(order.index('plant-canary'), order.index('release-verify'))
+        extras = next(s for s in self.make().plan['steps'] if s['id'] == 'desktop-extras')
+        self.assertIn('cloud-guest-utils', extras['packages'])
+        self.assertIn('gdisk', extras['packages'])
+        self.assertIn('reference machine baseline', extras['summary'])
+
+    def test_plan_reuses_release_actions_and_blocks_unpinned_components(self):
+        view = self.make(address='198.51.100.9', brand='woowtech').view()
+        steps = {row['id']: row for row in view['steps']}
+        self.assertIn('woow-release.py apps --address 198.51.100.9', steps['release-apps']['commands'][0])
+        self.assertTrue(steps['release-cockpit']['commands'][0].endswith('cockpit --address 198.51.100.9 --brand woowtech'))
+        self.assertIn('--materials /mnt/materials/images', steps['release-images']['commands'][0])
+        self.assertTrue(steps['component-woowtechbot']['blocked'])
+        self.assertIsNone(steps['release-apps']['blocked'])
+        self.assertFalse(view['release_eligible'])
+        order = [row['id'] for row in view['steps']]
+        self.assertLess(order.index('preflight'), order.index('mark-build-machine'))
+        self.assertLess(order.index('release-verify'), order.index('install-first-boot'))
+
+    def test_release_build_refuses_pending_steps_and_dirty_checkouts(self):
+        with self.assertRaises(build.lib.Refusal):
+            self.make().run()
+        with self.assertRaises(build.lib.Refusal):
+            self.make(identity=('c' * 40, True), allow_pending=True).run()
+
+    def test_steps_are_logged_recorded_and_skipped_when_done(self):
+        builder = self.make(allow_pending=True, only=['desktop-extras'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            builder.run()
+        calls = [c[:3] for c in builder.runner.calls]
+        self.assertEqual(calls, [['sudo', 'apt-get', 'update'], ['sudo', 'apt-get', 'install']])
+        marker = Path(self.tmp.name) / build.lib.USER_STATE / 'build/steps/desktop-extras.json'
+        self.assertTrue(marker.is_file())
+        log = next((Path(self.tmp.name) / build.lib.USER_STATE / 'build/logs').glob('*desktop-extras.log'))
+        self.assertEqual(log.stat().st_mode & 0o077, 0)
+        again = self.make(allow_pending=True, only=['desktop-extras'])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            again.run()
+        self.assertEqual(again.runner.calls, [])
+        self.assertIn('[done] desktop-extras', out.getvalue())
+
+    def test_popularity_contest_is_purged_right_after_the_desktop_extras(self):
+        # Opt-in usage reporting with a per-machine host ID; the image does not carry it.
+        view = self.make().view()
+        order = [row['id'] for row in view['steps']]
+        self.assertEqual(order.index('purge-unneeded-packages'), order.index('desktop-extras') + 1)
+        row = next(r for r in view['steps'] if r['id'] == 'purge-unneeded-packages')
+        self.assertEqual(row['commands'], ['sudo apt-get purge -y popularity-contest'])
+        self.assertIsNone(row['blocked'])
+        builder = self.make(allow_pending=True, only=['purge-unneeded-packages'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            builder.run()
+        self.assertEqual(builder.runner.calls, [['sudo', 'apt-get', 'purge', '-y', 'popularity-contest']])
+        # the manifest makes verify.py static fail while any of it is on the sealed tree
+        manifest = json.loads((IMAGE / 'seal-manifest.json').read_text())
+        self.assertEqual([e['package'] for e in manifest['packages_not_in_image']], ['popularity-contest'])
+        self.assertNotIn('popcon-host-id', [b['id'] for b in manifest['open_release_blockers']])
+
+    def test_changed_commands_invalidate_a_done_step(self):
+        first = self.make(allow_pending=True, only=['release-apps'], address='198.51.100.9')
+        with contextlib.redirect_stdout(io.StringIO()):
+            first.run()
+        moved = self.make(allow_pending=True, address='198.51.100.10')
+        self.assertFalse(moved.done(next(s for s in moved.plan['steps'] if s['id'] == 'release-apps')))
+
+    def test_plan_only_main_prints_json(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(build.main(['--plan-only']), 0)
+        self.assertIn('steps', json.loads(out.getvalue()))
+
+
+if __name__ == '__main__':
+    unittest.main()
