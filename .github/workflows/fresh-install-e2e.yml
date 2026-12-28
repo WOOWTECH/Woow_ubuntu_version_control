@@ -5,9 +5,12 @@ name: Fresh-install runs of the locked Podman packages
 # checks and minimal real checks. Public sources only (repos at pinned commits, images by digest);
 # generated throwaway credentials are masked; artifacts hold logs and JSON results only.
 # See distribution/ci/fresh-install/README.md.
+# Final trigger: a push to main that changes this workflow or its harness, or a manual dispatch.
+# On such a push the run follows run-only.txt (today "none": nothing runs); a dispatch can name
+# package ids in "only" to run them.
 on:
   push:
-    branches: [feat/fresh-install-e2e-20261227]
+    branches: [main]
     paths:
       - '.github/workflows/fresh-install-e2e.yml'
       - 'distribution/ci/fresh-install/**'
