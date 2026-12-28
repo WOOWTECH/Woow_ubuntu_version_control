@@ -4,7 +4,7 @@
 throwaway GitHub-hosted Ubuntu 24.04 runners, starting from the versions the reference machine runs (release lock
 `distribution/releases/2026.12.27-rc1`, with its provenance), one step at a time. The whole path runs as N samples
 (job `update-path`, at most 2 at a time; N is the dispatch input `samples`, 1 to 6, default 2, also on a push to main
-that changes the workflow or this folder; a full acceptance run uses 6, as run 52207324200 did; the later validation
+that changes the workflow, this folder or the release lock; a full acceptance run uses 6, as run 52207324200 did; the later validation
 run of the harness fixes ran 2), each on a fresh runner:
 
 1. **Owner sudo block** (`owner-sudo-step.sh`): pasted as one heredoc block into an interactive shell of a

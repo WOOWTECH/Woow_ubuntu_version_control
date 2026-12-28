@@ -17,13 +17,14 @@ name: Update path run (Cockpit, EMQX, Nextcloud)
 # candidates' product paths are still the tested ones. Public sources only (repos at pinned commits, images by
 # digest, Node.js by checksum); generated throwaway credentials are masked; artifacts hold logs and JSON results only.
 # See distribution/ci/update-path/README.md.
-# Final trigger: a push to main that changes this workflow or its harness (2 samples), or a manual dispatch.
+# Final trigger: a push to main that changes this workflow, its harness or the release lock (2 samples), or a manual dispatch.
 on:
   push:
     branches: [main]
     paths:
       - '.github/workflows/update-path-e2e.yml'
       - 'distribution/ci/update-path/**'
+      - 'distribution/releases/2026.12.27-rc1/**'
   workflow_dispatch:
     inputs:
       samples:
