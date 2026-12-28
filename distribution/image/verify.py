@@ -9,7 +9,10 @@ static   a sealed tree before capture (the build disk mounted read-only from the
 dynamic  a flashed device after its first boot (run with sudo on the device):
          new identities, SSH still masked with nothing listening on port 22,
          services healthy, account services still off, no image pulled, no
-         build-machine address left.
+         build-machine address left. A device flashed from a CI-scoped image
+         (build.py --ci-scope, CI virtual machines only) warns 'ci-scoped-image';
+         the application entry points and service secrets its scope does not
+         install are named in the check (outside_ci_scope), not asked for.
 
 Reports carry check names, paths, counts and hashes only, never file contents.
 Exit 0 when nothing failed, 1 when a check failed, 2 when the check was refused.
@@ -66,6 +69,12 @@ HTTP = {'cockpit': 'http://127.0.0.1:9090/ping', 'ha': 'http://127.0.0.1:8123/',
         'n8n': 'http://127.0.0.1:15678/healthz', 'nextcloud': 'http://127.0.0.1:18081/status.php',
         'odoo': 'http://127.0.0.1:18080/web/login', 'litellm': 'http://127.0.0.1:4000/health/liveliness',
         'pi-web': 'http://127.0.0.1:30141/'}
+# The release installer package (woow-release.py --apps) behind each application entry point of HTTP. Cockpit
+# (platform) and Pi Web (native Pi Agent) have none: every image, CI-scoped or not, must answer on both.
+HTTP_PACKAGES = {'ha': 'homeassistant', 'emqx': 'emqx', 'n8n': 'n8n', 'nextcloud': 'nextcloud', 'odoo': 'odoo18',
+                 'litellm': 'litellm'}
+# outside_ci_scope of podman-secrets-created on a device whose CI scope installs no application
+NO_APPLICATION = 'every application'
 
 
 class Report:
@@ -73,11 +82,12 @@ class Report:
         self.mode = mode
         self.checks = []
 
-    def add(self, name, status, detail=''):
-        self.checks.append({'name': name, 'status': status, 'detail': detail})
+    def add(self, name, status, detail='', **extra):
+        """extra: outside_ci_scope, the parts of a check a CI-scoped device leaves out (dynamic_checks)."""
+        self.checks.append({'name': name, 'status': status, 'detail': detail, **extra})
 
-    def ok(self, name, condition, detail='', warn_only=False):
-        self.add(name, 'pass' if condition else ('warn' if warn_only else 'fail'), detail)
+    def ok(self, name, condition, detail='', warn_only=False, **extra):
+        self.add(name, 'pass' if condition else ('warn' if warn_only else 'fail'), detail, **extra)
 
     def result(self):
         failed = [c['name'] for c in self.checks if c['status'] == 'fail']
@@ -128,6 +138,41 @@ class Context:
                    f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus']
             args = ['runuser', '-u', self.user, '--', *env, *args]
         return self.runner.run(args, check=False, capture=True)
+
+
+# -- the service account's user manager and login option A (imagelib.py, PAM_SYSTEMD_USER) ------------------
+PAM_CHECK = 'service-account-manager-pam'
+PAM_DETAIL = {
+    'current': ("build.py's /{local}, equal to what build.py renders from /{vendor} now: the service account "
+                'alone gets pam_unix no_pass_expiry, so its user manager starts while the initial password must '
+                'still be changed; first-boot.py login-check removes the file once it has been changed'),
+    'drift': ("build.py's /{local} is no longer what build.py renders from /{vendor} (the vendor file was updated "
+              'after the build, or the local file was edited): PAM reads the local file, so that change is hidden. '
+              'Review the difference; on the build machine rerun build.py step install-first-boot'),
+    'foreign': '/{local} was not written by build.py; it replaces /{vendor} for every user manager',
+    'no-vendor': "build.py's /{local} is there, but /{vendor} is missing or has no single common-account include",
+    'absent': 'no /{local}: PAM reads /{vendor}',
+}
+
+
+def user_manager_pam_check(ctx, report, device=False):
+    """The local systemd-user PAM file of build.py: in the image it must be there and current (drift is a
+    warning); on a device it may be gone once the initial password has been changed (login-check)."""
+    state = lib.user_manager_pam_state(ctx.root, ctx.user)
+    detail = PAM_DETAIL[state].format(local=lib.PAM_SYSTEMD_USER, vendor=lib.PAM_SYSTEMD_USER_VENDOR)
+    if state == 'current':
+        report.add(PAM_CHECK, 'pass', detail)
+    elif state == 'drift' or (device and state in ('foreign', 'no-vendor')):
+        report.add(PAM_CHECK, 'warn', detail)
+    elif state == 'absent' and device:
+        pending = lib.password_change_pending(ctx.root, ctx.user)
+        report.ok(PAM_CHECK, pending is False, detail + ('; the initial password has been changed, so the vendor file '
+                                                          'applies again' if pending is False else
+                                                          '; the initial password must still be changed, so the '
+                                                          "service account's user manager will not start after a "
+                                                          'reboot'))
+    else:
+        report.add(PAM_CHECK, 'fail', detail + ('; the image needs the file for first boot' if state == 'absent' else ''))
 
 
 # -- static -----------------------------------------------------------------------
@@ -374,6 +419,14 @@ def static_checks(ctx):
     report = Report('static')
     seal = ctx.seal
     report.ok('seal-record', seal.get('state') == 'sealed', f"{lib.SEAL_RECORD} state {seal.get('state')!r}")
+    image_meta = lib.under(ctx.root, 'etc/woow-image/image.json')
+    scope = (lib.load_json(image_meta).get('ci_scope') if image_meta.is_file() else None) or seal.get('ci_scope')
+    # A CI-scoped build (build.py --ci-scope, refused without --ci-throwaway-vm) is a warning here, not a
+    # failure, so the CI run can verify its own image; capture.py flash refuses such an image.
+    report.add('ci-scoped-image', 'warn' if scope else 'pass',
+               (f'built with build.py --ci-scope {scope} for a throwaway CI virtual machine: never shippable; '
+                'capture.py flash refuses it without --ci-throwaway-vm, and it must not be released') if scope else
+               'not a CI-scoped build')
     for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS, lib.CANARY_RECORD):
         report.ok('no-build-marker:' + Path(marker).name, not lib.exists(lib.under(ctx.root, marker)), marker)
     if not ctx.user:
@@ -459,6 +512,7 @@ def static_checks(ctx):
     entry = next((line.split(':') for line in shadow.read_text().splitlines() if line.split(':')[0] == ctx.user), None) if shadow.is_file() else None
     report.ok('service-account-locked', bool(entry) and len(entry) > 1 and entry[1].startswith(('!', '*')),
               'locked until first boot gives it a new password')
+    user_manager_pam_check(ctx, report)
     hostname = lib.under(ctx.root, 'etc/hostname')
     report.ok('placeholder-hostname', hostname.is_file() and hostname.read_text().strip() == ctx.manifest['placeholder_hostname'],
               'the build hostname must not travel')
@@ -640,10 +694,63 @@ def native_cli_versions(ctx, report):
               ', '.join(f'{name} {version}' for name, version in sorted(pins.items())))
 
 
+def image_record(ctx):
+    """/etc/woow-image/image.json of the tree ({} when it is missing or not an object)."""
+    meta = lib.under(ctx.root, 'etc/woow-image/image.json')
+    try:
+        data = lib.load_json(meta) if meta.is_file() else {}
+    except (ValueError, OSError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def ci_scope(ctx):
+    """(scope, packages) of a device flashed from an image built with build.py --ci-scope, else None.
+
+    Such an image (CI only: refused without --ci-throwaway-vm, never release eligible, capture.py flash
+    refuses it without --ci-throwaway-vm) installs part of the release on purpose. The scope counts only
+    when image.json, the seal record and the installed first-boot plan all name the same one; packages are
+    the --apps of the plan's 'apps' steps: an empty set when the scope installs no application, None when an
+    'apps' step has no --apps (every application). Any disagreement: None, and every check applies.
+    """
+    name = image_record(ctx).get('ci_scope')
+    plan = ctx.plan if isinstance(ctx.plan, dict) else {}
+    if not isinstance(name, str) or not name or name != ctx.seal.get('ci_scope') or name != plan.get('ci_scope'):
+        return None
+    packages = set()
+    for step in plan.get('user_steps', []):
+        if not isinstance(step, dict) or step.get('release_action') != 'apps':
+            continue
+        args = [str(a) for a in step.get('args') or []]
+        if '--apps' not in args:
+            return name, None
+        for arg in args[args.index('--apps') + 1:]:
+            if arg.startswith('-'):
+                break
+            packages.add(arg)
+    return name, packages
+
+
+def ci_scope_check(ctx, report, scope):
+    """dynamic 'ci-scoped-image', as in static: a device flashed from a CI-scoped image is never a delivered one."""
+    recorded = image_record(ctx).get('ci_scope') or ctx.seal.get('ci_scope')
+    if not recorded:
+        report.add('ci-scoped-image', 'pass', 'not a CI-scoped build')
+    elif scope is not None:
+        report.add('ci-scoped-image', 'warn', f'flashed from an image built with build.py --ci-scope {scope[0]} for a '
+                   'throwaway CI virtual machine: never a delivered device; what the scope does not install is named '
+                   'in the checks it leaves out (outside_ci_scope), not checked')
+    else:
+        report.add('ci-scoped-image', 'warn', f'a CI scope is recorded ({recorded!r}), but image.json, the seal record '
+                   'and the first-boot plan do not name the same one: every check applies')
+
+
 def dynamic_checks(ctx, http=http_status, port_open=None):
     report = Report('dynamic')
     seal = ctx.seal
     build = seal.get('build_identity') or {}
+    scope = ci_scope(ctx)
+    ci_scope_check(ctx, report, scope)
     report.ok('seal-record-present', bool(seal), 'travels with the image')
     report.ok('seal-state-booted', seal.get('state') == 'booted', 'first boot marked the disk booted, so capture.py refuses it')
     report.ok('first-boot-done', lib.under(ctx.root, lib.FIRST_BOOT_DONE).is_file())
@@ -692,11 +799,18 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
         report.ok('rustdesk-id-new', bool(rid) and lib.sha256_bytes(rid.encode()) not in build.get('rustdesk_id_sha256', []))
     handover = lib.under(ctx.root, lib.SYSTEM_STATE + '/handover/device-handover.json')
     report.ok('handover-private', handover.is_file() and (handover.stat().st_mode & 0o077) == 0, 'root-only handover record')
+    user_manager_pam_check(ctx, report, device=True)
     native_cli_versions(ctx, report)
 
     secrets = ctx.as_user(['podman', 'secret', 'ls', '--noheading', '--format', '{{.Name}}'])
     count = len((secrets.stdout or '').split())
-    report.ok('podman-secrets-created', secrets.returncode == 0 and count > 0, f'{count} secrets')
+    if scope is not None and scope[1] == set():
+        # build.py --ci-scope without an application (stage1): no package creates a service secret
+        report.ok('podman-secrets-created', secrets.returncode == 0,
+                  f'{count} secrets; CI scope {scope[0]} installs no application, so first boot creates no service '
+                  'secret', outside_ci_scope=[NO_APPLICATION])
+    else:
+        report.ok('podman-secrets-created', secrets.returncode == 0 and count > 0, f'{count} secrets')
     images = ctx.as_user(['podman', 'images', '--no-trunc', '--format', '{{.ID}}'])
     actual = {line.removeprefix('sha256:') for line in (images.stdout or '').split()}
     extra = sorted(actual - set(seal.get('images', [])))
@@ -746,9 +860,18 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
     names = [line.split()[0] for line in (system_failed.stdout or '').splitlines() if line.strip()]
     report.ok('no-failed-system-units', not names, ', '.join(names), warn_only=True)
 
-    statuses = {name: http(url) for name, url in HTTP.items()}
+    # A CI-scoped device answers for the applications its scope installs (and Cockpit and Pi Web); the others
+    # are named, not asked. Every other device answers on every entry point.
+    outside = ([name for name, package in HTTP_PACKAGES.items() if package not in scope[1]]
+               if scope is not None and scope[1] is not None else [])
+    statuses = {name: http(url) for name, url in HTTP.items() if name not in outside}
     bad = [f'{n}={s}' for n, s in statuses.items() if s != 200]
-    report.ok('http-entry-points', not bad, ', '.join(bad))
+    if outside:
+        report.ok('http-entry-points', not bad, '; '.join(filter(None, [', '.join(bad), f'not asked, outside CI scope '
+                                                                       f'{scope[0]}: ' + ', '.join(outside)])),
+                  outside_ci_scope=outside)
+    else:
+        report.ok('http-entry-points', not bad, ', '.join(bad))
     build_ips = set(build.get('ipv4_sha256', []))
     found = [ctx.rel(p) for base in (ctx.home / '.config', lib.under(ctx.root, 'etc/cockpit'))
              if base.is_dir() for p in base.rglob('*') if build_ips and ipv4_hashes(p) & build_ips]

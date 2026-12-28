@@ -1,0 +1,85 @@
+name: Golden image VM end-to-end
+# Runs the golden-image pipeline for real, in virtual machines on a throwaway GitHub-hosted
+# runner: build machine (Ubuntu 24.04 cloud image turned into a desktop install), build.py,
+# seal.py, capture.py, verify.py, flash, first boot of a device VM, reboot. Public sources
+# only; credentials are generated in the job; no disk image is uploaded.
+on:
+  push:
+    branches: [feat/golden-image-vm-e2e-20261227]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: golden-image-vm-e2e-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  # Dated release folder; cloud-image.sh checks the signed SHA256SUMS of the folder and this pin.
+  CLOUD_IMAGE_URL: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
+  CLOUD_IMAGE_SHA256: ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+jobs:
+  harness-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck the harness
+        run: shellcheck -S style -x distribution/ci/vm-e2e/*.sh distribution/ci/vm-e2e/guest/*.sh
+      - name: Unit tests of the harness and the CI-only build scope
+        run: python3 -m unittest -v distribution.tests.test_vm_e2e_harness distribution.tests.test_image_build_ci_scope
+  vm-e2e:
+    needs: harness-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    name: vm-e2e (stage ${{ matrix.stage }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1: platform, remote access, native Pi Agent, Cockpit. 2: plus the packages whose images
+        # are all public (EMQX, n8n, code-server), pulled by digest, with their smoke tests.
+        stage: [1, 2]
+    env:
+      VME2E_STAGE: ${{ matrix.stage }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Runner setup (disk space, KVM, QEMU, OVMF, cloud-init seed tool)
+        run: bash distribution/ci/vm-e2e/runner-setup.sh
+      - name: Cloud image (dated release folder, signed SHA256SUMS)
+        run: bash distribution/ci/vm-e2e/cloud-image.sh
+      - name: 'Build VM: create (cloud-init seed, throwaway access)'
+        timeout-minutes: 30
+        run: bash distribution/ci/vm-e2e/build-vm.sh create
+      - name: 'Build VM: prepare (desktop disk layout)'
+        timeout-minutes: 45
+        run: bash distribution/ci/vm-e2e/build-vm.sh prepare
+      - name: 'Build VM: build (preflight, build.py)'
+        timeout-minutes: 120
+        run: bash distribution/ci/vm-e2e/build-vm.sh build
+      - name: 'Build VM: seal'
+        timeout-minutes: 30
+        run: bash distribution/ci/vm-e2e/build-vm.sh seal
+      - name: Capture and static verification
+        timeout-minutes: 60
+        run: bash distribution/ci/vm-e2e/capture.sh
+      - name: Flash and boot the device VM
+        timeout-minutes: 210
+        run: bash distribution/ci/vm-e2e/device.sh
+      - name: Evaluate the checklist (known lock gaps are listed as failures)
+        if: always()
+        run: |
+          python3 -I distribution/ci/vm-e2e/evaluate.py "$RESULTS" --stage "$VME2E_STAGE" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - name: Results to upload (logs, JSON and checksums only)
+        if: always()
+        run: |
+          if [ -z "${RESULTS:-}" ] || [ ! -d "$RESULTS" ]; then exit 0; fi
+          find "$RESULTS" -type f \( -name '*.img' -o -name '*.raw' -o -name '*.qcow2' -o -name '*.zst' -o -size +200M \) -print -delete
+          du -sh "$RESULTS"
+          find "$RESULTS" -type f | sort
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: golden-image-vm-e2e-results-stage${{ matrix.stage }}
+          path: ${{ env.RESULTS }}
+          retention-days: 7
+          if-no-files-found: ignore

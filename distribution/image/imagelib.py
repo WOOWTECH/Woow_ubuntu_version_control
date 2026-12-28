@@ -74,6 +74,22 @@ ESP_TYPE = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
 # GPT type of a BIOS boot partition (GRUB's core image on a GPT disk): copied as it is.
 BIOS_BOOT_TYPE = '21686148-6449-6E6F-744E-656564454649'
 
+# The service account's user manager (user@<uid>.service, started by linger at boot) has to start while
+# the initial password of login option A must still be changed (first-boot.py: chage -d 0). Ubuntu's
+# systemd-user PAM service (Debian's /usr/lib/pam.d/systemd-user) includes common-account, where pam_unix
+# answers 'new password required', and systemd then refuses to start the user manager: after any reboot
+# before the first desktop login no account service would run (found by the VM end-to-end run). build.py
+# writes a local /etc/pam.d/systemd-user, which PAM reads instead of the vendor file: the vendor file whole
+# and in order, with two lines in front of the common-account include that give the service account alone
+# pam_unix no_pass_expiry (upstream systemd ships systemd-user with that option for this reason). An
+# expired account is still refused; every other account keeps the vendor checks. The service keeps its
+# name: pam_systemd knows the user manager by the PAM service name systemd-user. The local file is only
+# needed until the initial password has been changed: first-boot.py login-check removes it then, and the
+# vendor file applies again (with its later updates and any account module added to common-account).
+PAM_SYSTEMD_USER = 'etc/pam.d/systemd-user'
+PAM_SYSTEMD_USER_VENDOR = 'usr/lib/pam.d/systemd-user'
+USER_MANAGER_PAM_HEAD = '# Written by build.py (install-first-boot) from /' + PAM_SYSTEMD_USER_VENDOR + '.\n'
+
 # Patterns for values that must never be inside an image or a public report.
 # Matches are reported by pattern name and file path only, never by value.
 SECRET_PATTERNS = {
@@ -332,6 +348,63 @@ def has_password_hash(field):
     """True when a shadow password field holds a (possibly locked) hash."""
     value = field.lstrip('!')
     return bool(value) and value != '*'
+
+
+def password_change_pending(root, user):
+    """True while the account's password must be changed (shadow 'last change' 0, login option A; an empty
+    field also counts, as it always did for the banner: the initial password may still be in use); False
+    once it has been changed; None when the account has no shadow entry."""
+    shadow = under(root, 'etc/shadow')
+    for line in shadow.read_text().splitlines() if shadow.is_file() else []:
+        fields = line.split(':')
+        if fields[0] == user and len(fields) > 2:
+            return fields[2] in ('', '0')
+    return None
+
+
+def user_manager_pam(vendor_text, account):
+    """The local /etc/pam.d/systemd-user: the vendor file, where pam_unix no_pass_expiry alone decides the
+    account check of the service account (see PAM_SYSTEMD_USER); every other account keeps common-account."""
+    if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', account or ''):
+        raise Refusal(f'unexpected service account name {account!r}; /{PAM_SYSTEMD_USER} was not written.')
+    lines = vendor_text.splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines) if line.split('#', 1)[0].split() == ['@include', 'common-account']]
+    if len(hits) != 1:
+        raise Refusal(f'/{PAM_SYSTEMD_USER_VENDOR} should include common-account exactly once (found '
+                      f'{len(hits)}); /{PAM_SYSTEMD_USER} was not written.')
+    lines.insert(hits[0], (
+        f'# {account}: the initial password must be changed at the first desktop login (chage -d 0). The user\n'
+        '# manager is no login and starts anyway; an expired account is still refused. Others: common-account.\n'
+        f'account [success=ignore default=1] pam_succeed_if.so quiet user = {account}\n'
+        'account [success=done default=die] pam_unix.so no_pass_expiry\n'))
+    return USER_MANAGER_PAM_HEAD + ''.join(lines)
+
+
+def user_manager_pam_state(root, account):
+    """State of the local systemd-user PAM file of a tree, for verify.py and first-boot.py login-check.
+
+    'absent'     no local file: PAM reads the vendor file
+    'current'    written by build.py and equal to what build.py renders from the vendor file now
+    'drift'      written by build.py, but no longer what it renders from the vendor file (the vendor file
+                 was updated after the build, or the local file was edited): it hides that change
+    'foreign'    a local file build.py did not write (build.py refuses to replace one)
+    'no-vendor'  a file of build.py, but the vendor file is missing or not renderable
+    """
+    local, vendor = under(root, PAM_SYSTEMD_USER), under(root, PAM_SYSTEMD_USER_VENDOR)
+    if not os.path.lexists(local):
+        return 'absent'
+    if local.is_symlink() or not local.is_file():
+        return 'foreign'
+    text = local.read_text(errors='replace')
+    if not text.startswith(USER_MANAGER_PAM_HEAD):
+        return 'foreign'
+    if vendor.is_symlink() or not vendor.is_file():
+        return 'no-vendor'
+    try:
+        expected = user_manager_pam(vendor.read_text(errors='replace'), account)
+    except Refusal:
+        return 'no-vendor'
+    return 'current' if text == expected else 'drift'
 
 
 def fstab_swaps(root):

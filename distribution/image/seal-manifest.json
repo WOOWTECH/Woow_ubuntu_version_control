@@ -54,7 +54,10 @@
         "/var/lib/systemd/credential.secret"
       ],
       "action": "remove",
-      "reason": "Per-machine entropy seed and credential key."
+      "stop_before_removal": [
+        "systemd-random-seed.service"
+      ],
+      "reason": "Per-machine entropy seed and credential key. systemd-random-seed saves a new seed when it stops, so seal stops it before the removal."
     },
     {
       "id": "network-identity",
@@ -66,7 +69,10 @@
         "/var/lib/bluetooth/*"
       ],
       "action": "remove",
-      "reason": "Wi-Fi keys, DHCP leases, the NetworkManager secret key and Bluetooth pairings belong to the build site and machine."
+      "stop_before_removal": [
+        "NetworkManager.service"
+      ],
+      "reason": "Wi-Fi keys, DHCP leases, the NetworkManager secret key and Bluetooth pairings belong to the build site and machine. NetworkManager writes its state files when it stops, so seal stops it before the removal (connections stay up until the power-off)."
     },
     {
       "id": "network-profiles",

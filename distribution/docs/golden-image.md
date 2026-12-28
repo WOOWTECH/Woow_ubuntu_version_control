@@ -126,13 +126,13 @@ All tools are Python 3 standard library only and live in `distribution/image/`.
 | Tool | Runs on | Purpose |
 | --- | --- | --- |
 | `preflight.py` | build machine, as the service account | Refuses unless the machine is a fresh Ubuntu 24.04 Desktop on x86_64 with at least 150 GiB free, UEFI boot, the root file system on ext4 directly on a partition (no LVM or encryption), exactly one ext2/3/4 partition on the root disk (`one-ext-partition`: the root, no separate `/home`, `/var` or `/boot`; read with `lsblk`), swap as a file (not a partition), at most one FAT partition on the root disk and only as the EFI system partition (`fat-only-efi-partition`, by GPT type from `lsblk`: capture copies FAT whole), no other partition on the root disk except a BIOS boot partition (`no-other-partitions`: no swap, LVM, LUKS, NTFS or exFAT partition, which capture would refuse only after the whole build), and no WOOW services, containers, images or busy appliance ports. Read-only; prints every reason. |
-| `build.py` | build machine, as the service account | Every run first evaluates the preflight, whatever `--only` says; every step after marking needs the build marker of this machine. Runs `build-plan.json`: preflight, marks the build machine, installs desktop extras, purges popularity-contest if it is installed (`purge-unneeded-packages`), then the `woow-release.py` actions (platform, sources, images, apps, office, native, cockpit, mcp, local-links, backup-catalog), plants the canary, runs the release verification, installs the first-boot tools. Every step is logged privately and recorded, so a rerun resumes. `--dry-run` changes nothing. `--temporary-sudo` checks the rule with `sudo visudo -cf` in a private temporary file, then installs it with mode 0440 (under a name sudo skips, renamed into place), so no unchecked file is ever in `/etc/sudoers.d`. |
+| `build.py` | build machine, as the service account | Every run first evaluates the preflight, whatever `--only` says; every step after marking needs the build marker of this machine. Runs `build-plan.json`: preflight, marks the build machine, installs desktop extras, purges popularity-contest if it is installed (`purge-unneeded-packages`), then the `woow-release.py` actions (platform, sources, images, apps, office, native, cockpit, mcp, local-links, backup-catalog), plants the canary, runs the release verification, installs the first-boot tools (with them the local `/etc/pam.d/systemd-user`, see "The service account's user manager and the initial password"). Every step is logged privately and recorded, so a rerun resumes. `--dry-run` changes nothing. `--temporary-sudo` checks the rule with `sudo visudo -cf` in a private temporary file, then installs it with mode 0440 (under a name sudo skips, renamed into place), so no unchecked file is ever in `/etc/sudoers.d`. |
 | `seal.py` | build machine, with sudo, last step before capture | Stops services and the service account's user manager, removes everything in `seal-manifest.json` (including network profiles, cloud-init data, password hashes, Podman's database, the journal folders named after the machine-id and the journal namespace folders, Tailscale state, the Cockpit installer's copies in `/var/backups` and the lab switch `allow-new-images`), zeroes swap files, keeps images, unit files and the offline download cache, adds first-boot and account gates, enables the first-boot units, masks `ssh.service` and `ssh.socket` (links to `/dev/null` written into the tree, never through `systemctl`; release setting `ssh`, default off; the openssh-server package stays), writes `/etc/woow-image/seal.json` (`"state": "sealed"`, the canary, the service account and its home, the SSH setting). Refuses an SSH setting other than `off` or `on`. Refuses unless the machine carries the build marker with its own machine-id (an interrupted seal resumes only when its progress record names the same machine), or `--root` is a test tree without symlinked top-level folders. Never writes through a symlinked folder. |
-| `verify.py static` | live USB, sealed disk mounted read-only | Checks the sealed tree: seal record `sealed` and no trace of a start since sealing (`not-booted`); no identities, logins, secrets, logs (also no journal folder named after a machine-id), history, network profiles, password hashes or swap contents (an empty regular `/etc/machine-id`, never a symlink); no lab switch (`no-allow-new-images`); no key formats outside the kept program trees (`secret-scan`); the canary is recorded and absent from kept files, kept program trees included; images, Quadlets, gates and first-boot units present; SSH masked (`ssh-masked`; a warning instead when the release keeps SSH) and the openssh-server package kept (`ssh-package-kept`, a warning); popularity-contest not installed and none of its files left (`package-absent:popularity-contest`); the kept Pi Web launcher replaces its Next.js preview keys before every start (`piweb-preview-key-rotation`; a warning when the tree has no Pi Web). Warns about the open release blocker `snapd-device-identity` (names only, never values). |
+| `verify.py static` | live USB, sealed disk mounted read-only | Checks the sealed tree: seal record `sealed` and no trace of a start since sealing (`not-booted`); no identities, logins, secrets, logs (also no journal folder named after a machine-id), history, network profiles, password hashes or swap contents (an empty regular `/etc/machine-id`, never a symlink); no lab switch (`no-allow-new-images`); no key formats outside the kept program trees (`secret-scan`); the canary is recorded and absent from kept files, kept program trees included; images, Quadlets, gates and first-boot units present; SSH masked (`ssh-masked`; a warning instead when the release keeps SSH) and the openssh-server package kept (`ssh-package-kept`, a warning); popularity-contest not installed and none of its files left (`package-absent:popularity-contest`); the kept Pi Web launcher replaces its Next.js preview keys before every start (`piweb-preview-key-rotation`; a warning when the tree has no Pi Web); build.py's local `/etc/pam.d/systemd-user` is there and equal to what build.py renders from the vendor file now (`service-account-manager-pam`; a warning when it drifted from the vendor file, a failure when it is missing or not build.py's). Warns about the open release blocker `snapd-device-identity` (names only, never values). |
 | `capture.py capture` | live USB, as root | Refuses a mounted, swapped or busy disk (it holds the disk exclusively while reading), a partition, an output on the same disk, a disk without a seal record or canary, a disk whose seal record is not exactly `sealed` or that shows any trace of a start since sealing (see "A disk that has started is never an image"), build-time files left on the disk, a partition other than the EFI system partition, BIOS boot or ext4, a FAT partition that is not the one EFI system partition (by GPT type; a FAT partition is copied whole, deleted files included), more than one ext2/3/4 partition (a separate `/home`, `/var` or `/boot` would escape the checks), and an ext4 file system that is not cleanly unmounted or fails `e2fsck -fn`. All of this is checked before the output file is created. Writes the filesystem-aware copy into `.img.zst` plus `.sha256` and `.manifest.json` (with `seal_state` and `started_since_seal_checked`); deletes the output when the canary appears. `--dry-run` prints the copy plan; the canary search runs only during a real capture, so a dry run cannot prove the copy clean. |
 | `capture.py verify` / `flash` | any / live USB on the target | `verify` checks both checksums, searches the image for the canary again, and checks the disk inside the image like capture does (layout, seal state and traces of a start). For that it decompresses into a sparse temporary copy in `--work-dir` (default: the image folder; it must exist and needs free space for the used part of the disk plus 1 GiB, otherwise verify reports a problem and does not pass) and always deletes it. `flash` writes the image only when the disk path is repeated with `--confirm-erase`, holds the disk exclusively, flushes and reads it back. |
-| `first-boot.py` + `systemd/*.service` | every flashed device, automatically | Refuses unless the disk carries a sealed image and no build marker. `identity`: first changes the seal record to `"state": "booted"` (before anything else, so this disk can never be captured again), then the new machine-id check, grows the root partition onto a larger disk, SSH host keys only when the release keeps SSH (by default it creates none and never unmasks SSH), certificate, hostname `woow-xxxxxx`, a new service-account password that must be changed at the first login. `run`: new RustDesk password, then the user phase through `runuser` with a temporary sudo rule (checked with `visudo -cf` in a private temporary file, then installed with mode 0440): new device record, then the release installer actions from `first-boot-plan.json` using the preinstalled images (no pulls), checks that no image was added, then opens the gates and starts the account-free services. The user phase refuses unless the seal record says `booted`. Each step leaves a marker; an interrupted first boot resumes. |
-| `verify.py dynamic` | flashed device after first boot, with sudo | Seal record `booted` (`seal-state-booted`), new identities, SSH still masked with nothing listening on TCP port 22 (`ssh-masked`, `no-ssh-listener`; `ssh-host-keys-absent` warns about host keys made on the device and fails on a build machine key; `ssh-host-keys-new` instead when the release keeps SSH), all non-account containers running and healthy, account services still off, no image pulled, no build address left, Tailscale not joined, the root partition fills the disk; `--with-release-verify` also runs `woow-release.py verify`. |
+| `first-boot.py` + `systemd/*.service` | every flashed device, automatically | Refuses unless the disk carries a sealed image and no build marker. `identity`: first changes the seal record to `"state": "booted"` (before anything else, so this disk can never be captured again), then the new machine-id check, grows the root partition onto a larger disk, SSH host keys only when the release keeps SSH (by default it creates none and never unmasks SSH), certificate, hostname `woow-xxxxxx`, a new service-account password that must be changed at the first login. `run`: new RustDesk password, then the user phase through `runuser` with a temporary sudo rule (checked with `visudo -cf` in a private temporary file, then installed with mode 0440): new device record, then the release installer actions from `first-boot-plan.json` using the preinstalled images (no pulls), checks that no image was added, then opens the gates and starts the account-free services (only the gated system units the image installs; systemd reports the others not-found). The user phase refuses unless the seal record says `booted`. Each step leaves a marker; an interrupted first boot resumes. `login-check` (`woow-first-login-check.timer`, every 2 minutes): once the initial password has been changed, removes the login-screen banner and build.py's local `/etc/pam.d/systemd-user`, then turns its timer off. |
+| `verify.py dynamic` | flashed device after first boot, with sudo | Seal record `booted` (`seal-state-booted`), new identities, SSH still masked with nothing listening on TCP port 22 (`ssh-masked`, `no-ssh-listener`; `ssh-host-keys-absent` warns about host keys made on the device and fails on a build machine key; `ssh-host-keys-new` instead when the release keeps SSH), all non-account containers running and healthy, account services still off, no image pulled, no build address left, Tailscale not joined, the root partition fills the disk, and the systemd-user PAM file (`service-account-manager-pam`: build.py's local file passes while it is current; once the initial password has been changed, no local file passes too; no local file while the password must still be changed fails; a drifted or foreign file warns); `--with-release-verify` also runs `woow-release.py verify`. On a device flashed from a CI-scoped image (`build.py --ci-scope`, CI virtual machines only) it warns `ci-scoped-image` and names what the scope does not install in the checks it leaves out (`outside_ci_scope`: the entry points of those applications, and the service secrets when no application is in the scope) instead of asking for it; it trusts the scope only when `image.json`, the seal record and the installed first-boot plan name the same one, and checks everything otherwise. |
 | `lock-from-host.py` | reference machine, read-only | Writes a candidate lock in the rc1 lock format plus a gaps report; refuses to write a lock that would contain host details (addresses, host or user names, home paths, e-mails), a token-shaped value or private key, or an entry of the optional local deny list `WOOW_HOST_DENYLIST` (this machine's own names, comma-separated; set only in the environment, never written into the repository; reported by position, never by value). |
 
 ## Step by step
@@ -206,8 +206,13 @@ Replace the values in angle brackets. The service account in the examples is `wo
     "When first boot stops".
 11. **Hand-over.** `sudo cat /var/lib/woow-image/handover/device-handover.json`
     shows the initial login password and the RustDesk ID and password. The login
-    screen shows the initial password until it has been changed.
+    screen shows the initial password until it has been changed. Within about two
+    minutes after the change, the first-login check removes the banner, the initial
+    password in the hand-over record and build.py's local `/etc/pam.d/systemd-user`
+    (see "The service account's user manager and the initial password").
 12. **Dynamic check.** `sudo python3 /usr/local/lib/woow-image/verify.py dynamic --with-release-verify`.
+    `service-account-manager-pam` passes before the password change (build.py's file)
+    and after it (no local file).
 13. **Turn on an account service** only after the customer configured their own
     account: `mkdir -p ~/.config/woow-image/accounts && touch ~/.config/woow-image/accounts/<id>.ready`
     then `systemctl --user start <unit>` (system units: `/etc/woow-image/accounts/<id>.ready`
@@ -281,6 +286,63 @@ only when SSH may open right away.
 
 `verify.py dynamic` then reports `ssh-masked` and `no-ssh-listener` as failures
 and `ssh-host-keys-absent` as a warning on that device; record the exception.
+
+## The service account's user manager and the initial password
+
+Login option A (decision 1) gives every device an initial password that must be
+changed at the first desktop login: first boot sets it expired (`chage -d 0`). The
+service account's user manager (`user@<uid>.service`, started at boot because the
+account lingers) runs every account service, and systemd checks the account with the
+PAM service `systemd-user` before it starts that manager. Ubuntu's file for it,
+`/usr/lib/pam.d/systemd-user`, includes `common-account`, where `pam_unix` answers
+"new password required" for the expired password, and systemd then refuses to start
+the user manager: after any reboot before the first desktop login, no account service
+would run (found by the VM end-to-end run).
+
+`build.py` (step `install-first-boot`) therefore writes a local
+`/etc/pam.d/systemd-user`, which PAM reads instead of the vendor file. It is the
+vendor file whole and in order, under the first line
+`# Written by build.py (install-first-boot) from /usr/lib/pam.d/systemd-user.`,
+with a comment and two rules in front of the vendor file's `@include common-account`:
+
+```
+account [success=ignore default=1] pam_succeed_if.so quiet user = woow
+account [success=done default=die] pam_unix.so no_pass_expiry
+```
+
+For the service account (here `woow`), `pam_unix` with `no_pass_expiry` alone
+decides the account check: an expired password no longer stops its user manager, an
+expired account (the shadow file's expiry date) still does. Every other account skips the second rule and
+keeps the vendor checks (`common-account`). Upstream systemd ships its own
+`systemd-user` PAM file with `no_pass_expiry` for this reason: starting a user manager
+is no login. The PAM service keeps the name `systemd-user` because `pam_systemd`
+knows the user manager by that name. `build.py` refuses to replace a local file it
+did not write, an account name outside `[a-z_][a-z0-9_-]{0,31}`, and a vendor file
+that does not include `common-account` exactly once.
+
+Checks (both `verify.py` modes report `service-account-manager-pam`):
+
+| State of `/etc/pam.d/systemd-user` | `verify.py static` (sealed image) | `verify.py dynamic` (device) |
+| --- | --- | --- |
+| build.py's file, equal to what build.py renders from the vendor file now | pass | pass |
+| build.py's file, but different (the vendor file was updated after the build, or the local file was edited; PAM reads the local file, so that change is hidden) | warning: review the difference, rerun step `install-first-boot` on the build machine | warning |
+| a local file build.py did not write, or build.py's file without a readable vendor file | fail | warning |
+| no local file | fail: the image needs it for first boot | pass once the initial password has been changed; fail while it must still be changed (the user manager would not start after a reboot) |
+
+Removal: `woow-first-login-check.timer` runs `first-boot.py login-check` two minutes
+after boot and every two minutes after that, while the login-screen banner marker or
+the local file exists. As long as the initial password must still be changed, it
+keeps both. Once the password has been changed (the account's last-change field in
+`/etc/shadow` is neither 0 nor empty), it removes the local file (only build.py's own, current or drifted,
+and only while the vendor file is there to take over; any other file is kept and
+named in its result), removes the banner and the initial password in the hand-over
+record, and disables its timer. From then on PAM reads the vendor file again, with
+its later updates and any account module added to `common-account`. The VM
+end-to-end run tests who the file lets through (row VM-PAM-SCOPE) and its removal
+after a password change (VM-PAM-RESTORED).
+
+The file stays as built until the owner's security review (see "Known limitations
+and open items").
 
 ## When first boot stops
 
@@ -382,6 +444,10 @@ and `ssh-host-keys-absent` as a warning on that device; record the exception.
 - The login-screen banner with the initial password is compiled into a database
   that every local program can read (the login screen must read it) until the
   password is changed; see decision 1.
+- **Open: the owner's security review of the local `/etc/pam.d/systemd-user`** (see
+  "The service account's user manager and the initial password"). Until the initial
+  password has been changed, the service account's user manager starts although its
+  password is expired; the file stays as built until the review.
 - Capture (including the started-disk check), flash, the exclusive disk hold and
   growing the root partition were tested on disk image files, not yet on real
   N100 disks.
@@ -398,7 +464,10 @@ Decided 2026-12-27 (design decisions; they change no production machine):
 
 - **(1) Service-account password:** a random initial password per device, shown on
   the login screen, with a forced change at the first login (implemented; until the
-  change, any program on the device can read that password).
+  change, any program on the device can read that password). So that the account
+  services start before the change, the image carries a local systemd-user PAM file
+  that first boot's login check removes after the change (see "The service account's
+  user manager and the initial password").
 - **(2) SSH:** delivered devices have no SSH (release setting `ssh`, default off;
   see "SSH on delivered devices"). The build machine uses SSH while building; seal
   is the last step over SSH.

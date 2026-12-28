@@ -311,11 +311,47 @@ class RecordingRunner:
         return subprocess.CompletedProcess(args, 0, out, '')
 
 
+# /usr/lib/pam.d/systemd-user as Ubuntu 24.04 ships it: Debian's debian/extra/pam.d/systemd-user (systemd
+# 255.4), account checks from common-account; no copy in /etc/pam.d
+SYSTEMD_USER_PAM = '''# This file is part of systemd.
+#
+# Used by systemd --user instances.
+
+@include common-account
+
+session  required pam_selinux.so close
+session  required pam_selinux.so nottys open
+session  required pam_loginuid.so
+session  required pam_limits.so
+@include common-session-noninteractive
+session  optional pam_keyinit.so force revoke
+session  optional pam_systemd.so
+'''
+
+
+# the real paths, before the tests point them into their folder: the service keeps the name systemd-user
+REAL_PAM_PATHS = (build.USER_MANAGER_PAM, build.USER_MANAGER_PAM_VENDOR)
+
+
+def hermetic_pam_files(test, module):
+    """install-first-boot reads the build machine's systemd-user PAM files: tests use a fixed vendor
+    copy and a local file that does not exist yet, both in the test folder."""
+    local = Path(test.tmp.name) / 'etc-pam.d-systemd-user'
+    vendor = Path(test.tmp.name) / 'usr-lib-pam.d-systemd-user'
+    vendor.write_text(SYSTEMD_USER_PAM)
+    for name, value in (('USER_MANAGER_PAM', str(local)), ('USER_MANAGER_PAM_VENDOR', str(vendor))):
+        patcher = mock.patch.object(module, name, value)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+    return local, vendor
+
+
 class BuildTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.release = build.load_release()
+        self.pam_local, self.pam_vendor = hermetic_pam_files(self, build)
 
     def make(self, identity=('c' * 40, False), facts=None, marked=True, runner=None, **kw):
         return build.Build(args(**kw), home=self.tmp.name, release=self.release, identity=identity, runner=runner,
@@ -397,6 +433,47 @@ class BuildTests(unittest.TestCase):
         # existing system folders keep their mode (no install -d on /var/tmp)
         self.assertNotIn(['sudo', 'install', '-d', '-m', '0755', '/var/tmp'], runner.calls)
         self.assertIn(['sudo', 'mkdir', '-p', '-m', '0755', '/var/tmp'], runner.calls)
+
+    def test_service_account_user_manager_starts_while_the_initial_password_must_change(self):
+        # Found by the VM end-to-end run: after first-boot.py's chage -d 0 (login option A), Ubuntu's
+        # systemd-user PAM stack refused user@1000.service on the next boot, so no account service ran.
+        # A PAM service of another name made the start time out (pam_systemd knows the user manager by
+        # the name systemd-user), so the exception lives in the local systemd-user file.
+        self.assertEqual(REAL_PAM_PATHS, ('/etc/pam.d/systemd-user', '/usr/lib/pam.d/systemd-user'))
+        runner = RecordingRunner()
+        with mock.patch.object(build.subprocess, 'run',
+                               return_value=subprocess.CompletedProcess([], 0, 'c' * 40 + '\n', '')):
+            made = self.make(runner=runner)
+            made.install_first_boot()
+        pam = runner.inputs['sudo tee ' + str(self.pam_local)]
+        self.assertTrue(pam.startswith(build.USER_MANAGER_PAM_HEAD))
+        # Debian's file stays whole, in order; only the service account's two account lines come first
+        rules = [line for line in pam.splitlines() if line.strip() and not line.startswith('#')]
+        vendor_rules = [line for line in SYSTEMD_USER_PAM.splitlines() if line.strip() and not line.startswith('#')]
+        self.assertEqual(rules, [f'account [success=ignore default=1] pam_succeed_if.so quiet user = {made.user}',
+                                 'account [success=done default=die] pam_unix.so no_pass_expiry', *vendor_rules])
+        # written before the daemon-reload; nothing renames the PAM service of user@.service
+        order = [' '.join(c) for c in runner.calls]
+        self.assertLess(order.index('sudo tee ' + str(self.pam_local)), order.index('sudo systemctl daemon-reload'))
+        self.assertFalse([c for c in order if 'user@' in c] + [k for k in runner.inputs if 'user@' in k])
+        # anything but exactly one common-account include, or an odd account name, is refused
+        for text in ('session optional pam_systemd.so\n', '@include common-account\n@include common-account\n',
+                     '# @include common-account\n'):
+            with self.assertRaises(build.lib.Refusal):
+                build.user_manager_pam(text, 'woow')
+        for account in ('', 'root user', 'woow\naccount required pam_permit.so', 'Woow'):
+            with self.assertRaises(build.lib.Refusal):
+                build.user_manager_pam(SYSTEMD_USER_PAM, account)
+        # a resumed build rewrites its own local file; a local file of anybody else is refused
+        self.pam_local.write_text(pam)
+        self.assertEqual(build.user_manager_pam_files(made.user), pam)
+        self.pam_local.write_text('account required pam_permit.so\nsession optional pam_systemd.so\n')
+        with self.assertRaises(build.lib.Refusal):
+            build.user_manager_pam_files(made.user)
+        self.pam_local.unlink()
+        self.pam_vendor.unlink()
+        with self.assertRaises(build.lib.Refusal):
+            build.user_manager_pam_files(made.user)
 
     def test_plan_has_the_canary_before_verification(self):
         order = [row['id'] for row in self.make().view()['steps']]

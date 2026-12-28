@@ -34,6 +34,7 @@ class FakeRunner:
         self.root_source = ''
         self.growpart_rc = 0
         self.visudo_rc = 0
+        self.show_rc = 0
         self.seen = []  # (command, what the disk looked like when it ran)
 
     def sudoers_state(self):
@@ -66,6 +67,11 @@ class FakeRunner:
             (self.root / 'etc/ssh/ssh_host_ed25519_key.pub').write_text(f'ssh-ed25519 AAAANEWKEY{self.keygen} root@device\n')
         elif args[:2] == ['rustdesk', '--get-id']:
             out = self.rustdesk_id
+        elif args[:2] == ['systemctl', 'show'] and args[2:5] == ['--property', 'LoadState', '--value']:
+            # a unit file of the image, or not-found as systemd says for a unit no package installed
+            places = ('etc/systemd/system', 'usr/lib/systemd/system', 'lib/systemd/system')
+            out = 'loaded' if any((self.root / place / args[5]).is_file() for place in places) else 'not-found'
+            rc = self.show_rc
         elif args[:2] == ['systemctl', 'start'] and args[2].startswith('user@'):
             bus = self.root / f'run/user/{self.uid}/bus'
             bus.parent.mkdir(parents=True, exist_ok=True)
@@ -117,6 +123,7 @@ class FirstBootTests(unittest.TestCase):
         write(self.root, 'usr/bin/rustdesk', '')
         (self.root / 'etc/ssh').mkdir(parents=True)
         write(self.root, 'etc/systemd/system/woowtech-piweb-gateway.service.d/' + lib.GATE_DROPIN, '[Unit]\n')
+        write(self.root, 'usr/lib/systemd/system/woowtech-piweb-gateway.service', '[Service]\n')
         self.runner = FakeRunner(self.root)
 
     def boot(self, **kw):
@@ -151,6 +158,35 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(self.runner.count('runuser', '-u', 'woow'), 1)
         self.assertEqual(self.runner.count('systemctl', 'start', '--no-block', 'woowtech-piweb-gateway.service'), 1)
         self.assertTrue(self.runner.count('systemctl', 'disable'))
+
+    def test_only_gated_system_units_the_image_installs_are_started(self):
+        units = ['woowtech-piweb-gateway.service', 'cockpit-apporo-pi-local.service', 'cockpit-apporo-pi-public.service']
+        record = json.loads((self.root / lib.SEAL_RECORD).read_text())
+        record['first_boot_gated_system_units'] = units
+        write(self.root, lib.SEAL_RECORD, json.dumps(record))
+        for unit in units:
+            write(self.root, f'etc/systemd/system/{unit}.d/' + lib.GATE_DROPIN, '[Unit]\n')
+        # an account gate drop-in alone (seal.py writes one for every account-gated unit) is no unit file
+        write(self.root, 'etc/systemd/system/cockpit-apporo-pi-public.service.d/10-woow-account-gate.conf', '[Unit]\n')
+        self.boot().run()
+        starts = [c for c in self.runner.calls if c[:2] == ['systemctl', 'start'] and not c[-1].startswith('user@')]
+        self.assertEqual(starts, [['systemctl', 'start', '--no-block', 'woowtech-piweb-gateway.service']])
+        for unit in units:  # every first-boot gate is removed, installed or not
+            self.assertFalse((self.root / f'etc/systemd/system/{unit}.d' / lib.GATE_DROPIN).exists())
+        step = json.loads((self.root / lib.SYSTEM_STATE / 'first-boot/open-system-gates.json').read_text())
+        self.assertEqual(step['started'], ['woowtech-piweb-gateway.service'])
+        self.assertEqual(step['not_installed'], ['cockpit-apporo-pi-local.service', 'cockpit-apporo-pi-public.service'])
+        # no gated unit installed: nothing to start
+        runner = FakeRunner(self.root)
+        boot = fb.FirstBoot(self.root, runner=runner, plan=self.plan, home='/srv/woow', uid=1000, gid=1000,
+                            sleep=lambda seconds: None)
+        (self.root / 'usr/lib/systemd/system/woowtech-piweb-gateway.service').unlink()
+        self.assertEqual(boot.open_system_gates(), {'started': [], 'not_installed': units})
+        self.assertEqual(runner.count('systemctl', 'start'), 0)
+        # when systemctl cannot say, the unit is asked to start as before
+        runner.show_rc = 1
+        self.assertEqual(boot.open_system_gates()['started'], units)
+        self.assertEqual(runner.count('systemctl', 'start', '--no-block'), 1)
 
     def test_identity_marks_the_seal_record_booted_before_anything_else(self):
         self.boot().identity()
@@ -412,6 +448,16 @@ class FirstBootTests(unittest.TestCase):
         self.assertEqual(self.user_boot(release).user_phase(), {'skipped': 'user phase already done'})
         self.assertEqual(len(self.runner.calls), calls)
 
+    def test_plan_entry_options_reach_the_release_installer(self):
+        # a CI-scoped image (build.py --ci-scope stage2) names its packages in the plan: --apps ...
+        release = self.release()
+        steps = [s for s in self.plan['user_steps'] if s.get('builtin') or s.get('release_action') in ('apps', 'native')]
+        steps = [dict(s, args=['--apps', 'emqx', 'n8n']) if s.get('release_action') == 'apps' else s for s in steps]
+        self.plan = dict(self.plan, user_steps=steps)
+        self.user_boot(release).user_phase()
+        actions = [c[2:] for c in self.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
+        self.assertEqual(actions, [['apps', '--address', '198.51.100.20', '--apps', 'emqx', 'n8n'], ['native']])
+
     def test_failed_release_step_resumes_at_that_step(self):
         release = self.release()
         self.runner.release_rc = {'office': 1}
@@ -507,6 +553,52 @@ class FirstBootTests(unittest.TestCase):
         self.assertFalse((self.root / fb.GDM_BANNER).exists())
         handover = json.loads((self.root / fb.HANDOVER / 'device-handover.json').read_text())
         self.assertIsNone(handover['initial_password'])
+
+    def test_login_check_restores_the_vendor_pam_file_once_the_password_changed(self):
+        # build.py's local /etc/pam.d/systemd-user lets the service account's user manager start while the
+        # initial password must change (login option A). Afterwards pam_unix passes without it, and the
+        # vendor file (with its later updates and any new common-account module) applies again.
+        vendor = ('@include common-account\nsession optional pam_systemd.so\n')
+        write(self.root, lib.PAM_SYSTEMD_USER_VENDOR, vendor)
+        local = self.root / lib.PAM_SYSTEMD_USER
+        write(self.root, lib.PAM_SYSTEMD_USER, lib.user_manager_pam(vendor, 'woow'))
+        self.boot().run()
+        result = self.boot().login_check()
+        self.assertEqual(result['user_manager_pam'], 'kept until the initial password is changed')
+        self.assertTrue(local.is_file())
+        self.assertNotIn(['systemctl', 'disable', 'woow-first-login-check.timer'], self.runner.calls)
+        (self.root / 'etc/shadow').write_text('woow:$6$new:19500:0:99999:7:::\n')
+        result = self.boot().login_check()
+        self.assertEqual((result['user_manager_pam'], result['banner']), ('removed', 'removed'))
+        self.assertFalse(lib.exists(local))
+        self.assertTrue((self.root / lib.PAM_SYSTEMD_USER_VENDOR).is_file())
+        self.assertIn(['systemctl', 'disable', 'woow-first-login-check.timer'], self.runner.calls)
+        # without a banner (show_on_login_screen off) the file still goes; a file of anybody else stays,
+        # and so does build.py's file while the vendor file is missing (PAM would fall back to 'other')
+        for text, vendor_present, expected in ((lib.user_manager_pam(vendor, 'woow') + '# edited\n', True,
+                                                'removed (it differed from the vendor file rendering)'),
+                                               ('account required pam_permit.so\n', True, 'kept: not written by build.py'),
+                                               (lib.user_manager_pam(vendor, 'woow'), False,
+                                                'kept: /usr/lib/pam.d/systemd-user is missing')):
+            write(self.root, lib.PAM_SYSTEMD_USER, text)
+            if not vendor_present:
+                (self.root / lib.PAM_SYSTEMD_USER_VENDOR).unlink()
+            result = self.boot().login_check()
+            self.assertEqual((result['user_manager_pam'], result['banner']), (expected, 'not shown'))
+            self.assertEqual(lib.exists(local), not expected.startswith('removed'), expected)
+        # the unit runs while either the banner marker or the local PAM file is there
+        unit = (IMAGE / 'systemd/woow-first-login-check.service').read_text()
+        self.assertIn('ConditionPathExists=|/var/lib/woow-image/handover/initial-password-shown\n', unit)
+        self.assertIn('ConditionPathExists=|/' + lib.PAM_SYSTEMD_USER + '\n', unit)
+
+    def test_first_boot_on_the_build_machine_names_the_build_machine(self):
+        # checklist F11: before sealing the build machine has no seal record either; the refusal says why
+        (self.root / lib.SEAL_RECORD).unlink()
+        write(self.root, lib.BUILD_MARKER, '{}')
+        with self.assertRaises(lib.Refusal) as refused:
+            self.boot().identity()
+        self.assertIn('this is the build machine, not a flashed device', str(refused.exception))
+        self.assertEqual(self.runner.calls, [])
 
     def test_system_phases_require_root(self):
         if os.geteuid() == 0:

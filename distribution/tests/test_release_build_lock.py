@@ -254,6 +254,40 @@ class NativeClis(unittest.TestCase):
                 r.native()
         self.assertEqual(order[:3], ['install.sh', 'clis', 'patch-native-startup.py'])
 
+    def test_pi_web_password_file_exists_before_the_pinned_installer_starts_pi_web(self):
+        # VM end-to-end run: on a flashed device the release drop-in names ~/.config/woow-release/piweb.env
+        # as pi-web's EnvironmentFile while seal.py removed the build's file; the pinned installer started
+        # pi-web.service before this step wrote the file, so it failed three times and hit its start limit.
+        seen = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            state, home = Path(tmp) / 'state', Path(tmp) / 'home'
+            asset = r.LOCK['native_assets']['piweb']
+            cached = state / 'assets' / asset['url'].rsplit('/', 1)[-1]
+            cached.parent.mkdir(parents=True)
+            cached.write_text('artifact')
+            envfile = home / '.config/woow-release/piweb.env'
+
+            def installer(args, **kwargs):
+                seen['env_at_install'] = envfile.read_text() if envfile.is_file() else None
+                seen['mode'] = envfile.stat().st_mode & 0o777 if envfile.is_file() else None
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(r, 'STATE', state), patch.object(r, 'SOURCES', state / 'sources'), \
+                    patch.object(r.Path, 'home', return_value=home), patch.object(r, 'digest', return_value=asset['sha256']), \
+                    patch.object(r.subprocess, 'run', side_effect=installer), \
+                    patch.object(r, 'install_native_clis', side_effect=lambda log: None), \
+                    patch.object(r, 'run', side_effect=lambda args, **kw: None):
+                r.native()
+                password = (state / 'piweb-password').read_text()
+                self.assertEqual(seen['env_at_install'], 'PI_WEB_PASSWORD=' + password + '\n')
+                self.assertEqual(seen['mode'], 0o600)
+                self.assertEqual(envfile.read_text(), 'PI_WEB_PASSWORD=' + password + '\n')
+                r_auth = home / '.config/systemd/user/pi-web.service.d/release-auth.conf'
+                self.assertIn('EnvironmentFile=%h/.config/woow-release/piweb.env', r_auth.read_text())
+                # a second run keeps the device's password
+                r.native()
+                self.assertEqual((state / 'piweb-password').read_text(), password)
+
     def test_startup_overlay_only_for_the_reviewed_plugin_and_accepts_the_upstream_default(self):
         script = DIST / 'installer/patch-native-startup.py'
         old = 'const result = await run(command, args, { env, timeoutMs: 5_000 });'

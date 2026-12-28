@@ -66,6 +66,11 @@ def unsealed_problem(root, seal, states=FIRST_BOOT_STATES):
     'sealed' is a flashed device before its first boot; 'booted' is written by the
     identity phase as its first act, so a resumed first boot sees 'booted'.
     """
+    # The build machine first: before it is sealed it has no seal record either, and the refusal should
+    # say what the machine is (checklist F11), not only what it lacks.
+    for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
+        if lib.exists(lib.under(root, marker)):
+            return marker + ' exists: this is the build machine, not a flashed device'
     state = seal.get('state')
     if not seal:
         return 'no golden-image seal record (/' + lib.SEAL_RECORD + '); first boot runs only on a flashed device'
@@ -76,9 +81,6 @@ def unsealed_problem(root, seal, states=FIRST_BOOT_STATES):
         why = ': seal.py did not finish on this disk' if state == 'in-progress' else ''
         return (f'the seal record (/{lib.SEAL_RECORD}) says {state!r}, not ' + ' or '.join(map(repr, states)) + why +
                 '; first boot runs only on a flashed device made from a sealed golden image')
-    for marker in (lib.BUILD_MARKER, lib.SEAL_IN_PROGRESS):
-        if lib.exists(lib.under(root, marker)):
-            return marker + ' exists: this is the build machine, not a flashed device'
     return None
 
 
@@ -370,16 +372,28 @@ class FirstBoot:
                 if lib.exists(path):
                     path.unlink()
 
+    def unit_load_state(self, unit):
+        """systemd's LoadState of a system unit ('loaded', 'not-found', ...); None when systemctl cannot say."""
+        shown = self.runner.run(['systemctl', 'show', '--property', 'LoadState', '--value', unit], check=False,
+                                capture=True)
+        return (shown.stdout or '').strip() or None if shown.returncode == 0 else None
+
     def open_system_gates(self):
+        """Removes the first-boot gate of the system units seal.py gated and starts them. The seal record names
+        every gated system unit of the image tools, also those of packages this image does not install (legacy
+        gateway units, or a CI-scoped build): systemd reports those not-found, and they are not asked to start."""
         units = self.seal.get('first_boot_gated_system_units', [])
         for unit in units:
             dropin = self.device(f'etc/systemd/system/{unit}.d/{lib.GATE_DROPIN}')
             if lib.exists(dropin):
                 dropin.unlink()
         self.runner.run(['systemctl', 'daemon-reload'], check=False)
-        if units:
+        missing = [unit for unit in units if self.unit_load_state(unit) == 'not-found']
+        start = [unit for unit in units if unit not in missing]
+        if start:
             # Units that still wait for an account keep their account gate and stay off.
-            self.runner.run(['systemctl', 'start', '--no-block', *units], check=False)
+            self.runner.run(['systemctl', 'start', '--no-block', *start], check=False)
+        return {'started': start, 'not_installed': missing}
 
     def run(self):
         if self.device(lib.FIRST_BOOT_DONE).exists():
@@ -432,6 +446,8 @@ class FirstBoot:
         command = ['python3', self.user_repo() / 'distribution/installer/woow-release.py', entry['release_action']]
         if entry.get('address'):
             command += ['--address', address]
+        # extra installer options of the plan entry (a CI-scoped image names its packages: --apps ...)
+        command += [str(arg) for arg in entry.get('args', [])]
         logs = self.user_path(lib.USER_STATE + '/logs')
         logs.mkdir(parents=True, exist_ok=True)
         log_path = logs / f'{number:02d}-{entry["id"]}.log'
@@ -516,28 +532,36 @@ class FirstBoot:
 
     # -- after the first login ----------------------------------------------------------
     def login_check(self):
+        """After the initial password has been changed (login option A): hide it on the login screen and
+        remove build.py's local systemd-user PAM file, so the vendor file applies again with its later
+        updates (imagelib.py, PAM_SYSTEMD_USER). Both stay while the password must still be changed."""
         marker = self.device(HANDOVER + '/initial-password-shown')
-        if not marker.exists():
-            return {'banner': 'not shown'}
-        shadow = self.device('etc/shadow')
-        changed = False
-        for line in shadow.read_text().splitlines() if shadow.is_file() else []:
-            fields = line.split(':')
-            if fields[0] == self.user and len(fields) > 2:
-                changed = fields[2] not in ('', '0')
-        if not changed:
-            return {'banner': 'kept until the initial password is changed'}
-        banner = self.device(GDM_BANNER)
-        if lib.exists(banner):
-            banner.unlink()
-        self.dconf_update()
-        data = self.handover()
-        data.update({'initial_password': None, 'initial_password_changed_seen_utc': lib.utc_now(),
-                     'must_change_at_first_login': False})
-        self.save_handover(data)
-        marker.unlink()
+        if lib.password_change_pending(self.root, self.user) is not False:
+            return {'banner': 'kept until the initial password is changed' if marker.exists() else 'not shown',
+                    'user_manager_pam': 'kept until the initial password is changed'}
+        result = {'user_manager_pam': self.remove_user_manager_pam(), 'banner': 'not shown'}
+        if marker.exists():
+            banner = self.device(GDM_BANNER)
+            if lib.exists(banner):
+                banner.unlink()
+            self.dconf_update()
+            data = self.handover()
+            data.update({'initial_password': None, 'initial_password_changed_seen_utc': lib.utc_now(),
+                         'must_change_at_first_login': False})
+            self.save_handover(data)
+            marker.unlink()
+            result['banner'] = 'removed'
         self.runner.run(['systemctl', 'disable', 'woow-first-login-check.timer'], check=False)
-        return {'banner': 'removed'}
+        return result
+
+    def remove_user_manager_pam(self):
+        """Only build.py's own file goes, and only while the vendor file is there to take over."""
+        state = lib.user_manager_pam_state(self.root, self.user)
+        if state in ('current', 'drift'):
+            self.device(lib.PAM_SYSTEMD_USER).unlink()
+            return 'removed' + (' (it differed from the vendor file rendering)' if state == 'drift' else '')
+        return {'absent': 'absent', 'foreign': 'kept: not written by build.py',
+                'no-vendor': 'kept: /' + lib.PAM_SYSTEMD_USER_VENDOR + ' is missing'}[state]
 
     def status(self):
         def markers(base):

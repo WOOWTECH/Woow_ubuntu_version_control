@@ -51,6 +51,42 @@ CANARY_ROOT_FILE = '/var/tmp/woow-image-canary'
 FETCH = lib.IMAGE_DIR / 'fetch-verified.py'
 # Vendor packages are staged here; seal empties ~/.cache, and each step removes its file after installing it.
 DOWNLOADS = '.cache/woow-image/downloads'
+# CI ONLY: reduced builds for a throwaway virtual machine on a CI runner
+# (distribution/ci/vm-e2e). --ci-scope is refused unless --ci-throwaway-vm is
+# also given, and a scoped build is never release eligible. A scope keeps every
+# step of the kinds it names (builtin and apt always; vendor and remote: the
+# vendor packages of provenance.json, Node.js 20, Tailscale and RustDesk), the
+# release actions it names and no component; first boot then re-runs only the
+# release actions the scoped image contains.
+CI_SCOPES = {
+    'stage1': {
+        'summary': 'platform packages, Node.js 20 (vendor), remote access (Tailscale, RustDesk), native Pi Agent '
+                   'and Cockpit; no application containers',
+        'kinds': ('builtin', 'apt', 'vendor', 'remote'),
+        'release_actions': ('platform', 'sources', 'native', 'cockpit'),
+        'first_boot_release_actions': ('native', 'cockpit'),
+    },
+    'stage2': {
+        'summary': 'stage1 plus the application packages whose images are all public (EMQX, n8n, code-server), '
+                   'pulled by the digest the lock records; no private image, no MCP, office, local links or components',
+        'kinds': ('builtin', 'apt', 'vendor', 'remote'),
+        'release_actions': ('platform', 'sources', 'images', 'apps', 'native', 'cockpit'),
+        'first_boot_release_actions': ('apps', 'native', 'cockpit'),
+        # woow-release.py --apps: images and apps of these packages only (their images import as public pulls)
+        'apps': ('emqx', 'n8n', 'woow-code-server'),
+    },
+}
+# woow-release.py actions that take --apps
+CI_SCOPE_APP_ACTIONS = ('images', 'apps')
+# The service account's user manager has to start while the initial password of login option A must
+# still be changed: build.py writes a local /etc/pam.d/systemd-user (the reasons, the rules and when
+# first-boot.py removes the file again are explained in imagelib.py, PAM_SYSTEMD_USER; the VM end-to-end
+# run found the problem, iteration 5 showed the service must keep the name systemd-user).
+USER_MANAGER_PAM_VENDOR = '/' + lib.PAM_SYSTEMD_USER_VENDOR
+USER_MANAGER_PAM = '/' + lib.PAM_SYSTEMD_USER
+USER_MANAGER_PAM_HEAD = lib.USER_MANAGER_PAM_HEAD
+CI_SCOPE_REFUSAL = ('--ci-scope is for throwaway CI virtual machines only (distribution/ci/vm-e2e); '
+                    'it is refused unless --ci-throwaway-vm is also given. A scoped build is never shippable.')
 
 
 def load_release():
@@ -84,6 +120,48 @@ def repo_identity():
             bool(dirty.stdout.strip()) if dirty.returncode == 0 else True)
 
 
+def ci_scope_problem(scope, throwaway_vm):
+    """Why the CI-only options cannot be used as given, or None."""
+    if scope is None and not throwaway_vm:
+        return None
+    if scope is None:
+        return '--ci-throwaway-vm only accompanies --ci-scope.'
+    if scope not in CI_SCOPES:
+        return f'unknown CI scope {scope!r}.'
+    if not throwaway_vm:
+        return CI_SCOPE_REFUSAL
+    return None
+
+
+def scoped_first_boot_plan(plan, scope):
+    """The first-boot plan of a CI-scoped image: only the user steps whose release action it contains."""
+    keep = CI_SCOPES[scope]['first_boot_release_actions']
+    apps = CI_SCOPES[scope].get('apps')
+    steps = []
+    for step in plan['user_steps']:
+        if step.get('builtin') or step.get('release_action') in keep:
+            if apps and step.get('release_action') in CI_SCOPE_APP_ACTIONS:
+                step = dict(step, args=['--apps', *apps])
+            steps.append(step)
+    return dict(plan, user_steps=steps, ci_scope=scope)
+
+
+# the renderer is shared with verify.py (drift check) and first-boot.py (removal after the password change)
+user_manager_pam = lib.user_manager_pam
+
+
+def user_manager_pam_files(account):
+    """The text for the local systemd-user PAM file. A local file that build.py did not write is
+    refused: PAM reads it instead of the vendor file, and its rules are not build.py's to replace."""
+    vendor, local = USER_MANAGER_PAM_VENDOR, USER_MANAGER_PAM
+    if Path(local).exists() and not Path(local).read_text(errors='replace').startswith(USER_MANAGER_PAM_HEAD):
+        raise lib.Refusal(f'{local} exists and was not written by build.py; it replaces {vendor} for every '
+                          'user manager. Move it away (review its rules first) and rerun.')
+    if not Path(vendor).is_file():
+        raise lib.Refusal(f'{vendor} is missing (systemd-user PAM service of Ubuntu 24.04); {local} was not written.')
+    return user_manager_pam(Path(vendor).read_text(), account)
+
+
 def marker_matches(root='/'):
     """True when this machine carries the build marker bound to its own machine-id."""
     marker = lib.under(root, lib.BUILD_MARKER)
@@ -110,6 +188,8 @@ class Build:
         self.user = os.environ.get('USER') or self.home.name
         self.gather = gather or (lambda: preflight.gather(home=self.home))
         self.marked = marked or marker_matches
+        self.ci_scope = getattr(args, 'ci_scope', None)
+        self.ci_throwaway_vm = bool(getattr(args, 'ci_throwaway_vm', False))
 
     def preflight_report(self):
         return preflight.evaluate(self.gather(), self.args.min_free_gib)
@@ -130,6 +210,9 @@ class Build:
             command += ['--address', self.args.address]
         if step['action'] == 'cockpit' and self.args.brand:
             command += ['--brand', self.args.brand]
+        apps = CI_SCOPES[self.ci_scope].get('apps') if self.ci_scope is not None else None
+        if apps and step['action'] in CI_SCOPE_APP_ACTIONS:
+            command += ['--apps', *apps]
         return [command]
 
     def remote_package(self, step):
@@ -200,6 +283,15 @@ class Build:
             return commands
         return []
 
+    def in_scope(self, step):
+        """False for a step outside the CI scope (CI-only reduced builds); every step is in a normal build."""
+        if self.ci_scope is None:
+            return True
+        scope = CI_SCOPES[self.ci_scope]
+        if step['kind'] in scope['kinds']:
+            return True
+        return step['kind'] == 'release' and step.get('action') in scope['release_actions']
+
     def blocked(self, step):
         if step.get('status') == 'pending-new-lock':
             return 'pending-new-lock: ' + step.get('repo', step['id']) + ' has no pinned installer in release ' + self.release
@@ -214,6 +306,8 @@ class Build:
     def digest(self, step):
         payload = {'step': step, 'commands': [[str(a) for a in c] for c in self.commands(step)],
                    'commit': self.commit, 'lock_sha256': self.lock_sha256}
+        if self.ci_scope is not None:
+            payload['ci_scope'] = self.ci_scope
         return lib.sha256_bytes(json.dumps(payload, sort_keys=True).encode())
 
     def marker(self, step):
@@ -231,12 +325,19 @@ class Build:
     def view(self):
         rows = []
         for number, step in enumerate(self.plan['steps'], 1):
-            rows.append({'n': number, 'id': step['id'], 'kind': step['kind'], 'summary': step.get('summary'),
-                         'commands': [' '.join(str(a) for a in c) for c in self.commands(step)],
-                         'blocked': self.blocked(step), 'done': self.done(step)})
-        return {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
+            row = {'n': number, 'id': step['id'], 'kind': step['kind'], 'summary': step.get('summary'),
+                   'commands': [' '.join(str(a) for a in c) for c in self.commands(step)],
+                   'blocked': self.blocked(step), 'done': self.done(step)}
+            if self.ci_scope is not None:
+                row['in_ci_scope'] = self.in_scope(step)
+            rows.append(row)
+        view = {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
                 'repo_commit': self.commit, 'repo_dirty': self.dirty, 'steps': rows,
-                'release_eligible': not any(r['blocked'] for r in rows) and not self.dirty}
+                'release_eligible': not any(r['blocked'] for r in rows) and not self.dirty and self.ci_scope is None}
+        if self.ci_scope is not None:
+            view['ci_scope'] = {'name': self.ci_scope, 'summary': CI_SCOPES[self.ci_scope]['summary'],
+                                'note': 'CI only (throwaway virtual machine); never release eligible'}
+        return view
 
     # -- execution ----------------------------------------------------------
     def sudo_write(self, path, text, mode='0644'):
@@ -268,9 +369,12 @@ class Build:
         elif step['id'] == 'build-record':
             record = {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
                       'repo_commit': self.commit, 'completed_utc': lib.utc_now(),
-                      'steps': {s['id']: ('done' if self.done(s) else (self.blocked(s) or 'not-run'))
+                      'steps': {s['id']: ('done' if self.done(s) else
+                                          ('outside-ci-scope' if not self.in_scope(s) else (self.blocked(s) or 'not-run')))
                                 for s in self.plan['steps'] if s['id'] != 'build-record'},
                       'release_eligible': self.view()['release_eligible']}
+            if self.ci_scope is not None:
+                record['ci_scope'] = self.ci_scope
             lib.write_json(self.state / 'record.json', record, mode=0o644)
             self.sudo_write('/' + lib.SYSTEM_STATE + '/build-record.json', json.dumps(record, indent=2) + '\n')
         else:
@@ -331,12 +435,21 @@ class Build:
     def install_first_boot(self):
         run = self.runner.run
         run(['sudo', 'install', '-d', '-m', '0755', TOOLS_DIR, TOOLS_DIR + '/systemd'])
+        plan_path = lib.IMAGE_DIR / 'first-boot-plan.json'
+        plan_text = None
+        if self.ci_scope is not None:
+            # CI only: first boot re-runs only the release actions this scoped image contains.
+            plan_text = json.dumps(scoped_first_boot_plan(lib.load_json(plan_path), self.ci_scope), indent=2) + '\n'
         for path in sorted(lib.IMAGE_DIR.iterdir()):
-            if path.suffix in ('.py', '.json') and path.is_file():
+            if path == plan_path and plan_text is not None:
+                self.sudo_write(TOOLS_DIR + '/' + path.name, plan_text)
+            elif path.suffix in ('.py', '.json') and path.is_file():
                 run(['sudo', 'install', '-m', '0755' if path.suffix == '.py' else '0644', path, TOOLS_DIR + '/' + path.name])
         for unit in UNITS:
             run(['sudo', 'install', '-m', '0644', lib.IMAGE_DIR / 'systemd' / unit, TOOLS_DIR + '/systemd/' + unit])
             run(['sudo', 'install', '-m', '0644', lib.IMAGE_DIR / 'systemd' / unit, '/etc/systemd/system/' + unit])
+        # The service account's user manager starts while the initial password still has to be changed.
+        self.sudo_write(USER_MANAGER_PAM, user_manager_pam_files(self.user))
         # Installed, never enabled here: a reboot during the build must not run first boot.
         run(['sudo', 'systemctl', 'daemon-reload'])
         dest = self.home / USER_REPO
@@ -350,9 +463,12 @@ class Build:
         image = {'schema_version': lib.SCHEMA, 'release': self.release, 'lock_sha256': self.lock_sha256,
                  'repo_commit': self.commit, 'service_user': self.user, 'uid': os.getuid(),
                  'tools_dir': TOOLS_DIR, 'user_repo': USER_REPO,
-                 'first_boot_plan_sha256': lib.sha256_file(lib.IMAGE_DIR / 'first-boot-plan.json'),
+                 'first_boot_plan_sha256': (lib.sha256_file(plan_path) if plan_text is None
+                                            else lib.sha256_bytes(plan_text.encode())),
                  # verify.py dynamic checks the installed Claude Code and Codex against these.
                  'native_clis': self.native_clis()}
+        if self.ci_scope is not None:
+            image['ci_scope'] = self.ci_scope
         self.sudo_write('/etc/woow-image/image.json', json.dumps(image, indent=2) + '\n')
 
     def native_clis(self):
@@ -379,17 +495,23 @@ class Build:
         lib.write_json(self.marker(step), {'step': step['id'], 'digest': self.digest(step), 'completed_utc': lib.utc_now()})
 
     def run(self):
+        problem = ci_scope_problem(self.ci_scope, self.ci_throwaway_vm)
+        if problem:
+            raise lib.Refusal(problem)
         if os.getuid() == 0:
             raise lib.Refusal('Run the build as the image service account, not root.')
         if self.dirty and not self.args.allow_dirty:
             raise lib.Refusal('The repository checkout has uncommitted changes; a golden image must come from a commit.')
-        blocked = [s['id'] + ' (' + self.blocked(s) + ')' for s in self.plan['steps'] if self.blocked(s)]
+        blocked = [s['id'] + ' (' + self.blocked(s) + ')' for s in self.plan['steps'] if self.in_scope(s) and self.blocked(s)]
         if blocked and not self.args.allow_pending:
             raise lib.Refusal('Release build blocked until the new lock pins these steps: ' + '; '.join(blocked) +
                               '. Use --allow-pending only for a lab build that is never shipped.')
         self.require_preflight()
         for number, step in enumerate(self.plan['steps'], 1):
             if self.args.only and step['id'] not in self.args.only:
+                continue
+            if not self.in_scope(step):
+                print(f'[ci-scope] {step["id"]}: outside the CI scope {self.ci_scope}', flush=True)
                 continue
             if self.blocked(step):
                 print(f'[skip] {step["id"]}: {self.blocked(step)}', flush=True)
@@ -426,7 +548,17 @@ def main(argv=None):
     parser.add_argument('--temporary-sudo', action='store_true', help='Install a NOPASSWD sudo drop-in for unattended steps; seal removes it')
     parser.add_argument('--min-free-gib', type=int, default=preflight.MIN_FREE_GIB)
     parser.add_argument('--step-timeout', type=int, default=4 * 3600)
+    parser.add_argument('--ci-scope', choices=sorted(CI_SCOPES),
+                        help='CI ONLY: reduced build on a throwaway CI virtual machine (refused without '
+                             '--ci-throwaway-vm; never shippable). stage1: ' + CI_SCOPES['stage1']['summary'])
+    parser.add_argument('--ci-throwaway-vm', action='store_true',
+                        help='CI ONLY: confirms that this build runs on a throwaway CI virtual machine; '
+                             'required by --ci-scope and refused without it')
     args = parser.parse_args(argv)
+    problem = ci_scope_problem(args.ci_scope, args.ci_throwaway_vm)
+    if problem:
+        print('REFUSED: ' + problem, file=sys.stderr)
+        return 2
     build = Build(args)
     if args.plan_only:
         print(json.dumps(build.view(), indent=2))

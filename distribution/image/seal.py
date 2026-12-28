@@ -262,6 +262,10 @@ class Sealer:
         self.as_user(['podman', 'stop', '--all', '--time', '90'])
         self.as_user(['podman', 'rm', '--all', '--force'])
         system_units = list(self.manifest['first_boot_gate']['system_units']) + ['rustdesk.service', 'tailscaled.service', 'cockpit.service', 'cockpit.socket']
+        # Services that write a removed file when they stop (the entropy seed, the NetworkManager
+        # state): stopped now, before the removal, or the power-off after sealing writes the file
+        # again and every device starts with the build machine's copy.
+        system_units += [unit for entry in self.manifest['remove'] for unit in entry.get('stop_before_removal', [])]
         self.runner.run(['systemctl', 'stop', *system_units], check=False)
 
     def podman_secrets_and_volumes(self):
@@ -497,6 +501,9 @@ class Sealer:
                       'build_identity': self.identity_hashes(), 'images': self.image_ids(),
                       'quadlets': self.quadlet_digests(), 'placeholder_hostname': self.manifest['placeholder_hostname'],
                       'canary': self.canary()}
+            if image.get('ci_scope'):
+                # build.py --ci-scope: capture.py copies it into the image manifest, and flash refuses the image
+                record['ci_scope'] = image['ci_scope']
             if not self.dry_run:
                 lib.write_json(progress, record, mode=0o644, root=self.root)
         self.stop_services()

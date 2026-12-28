@@ -19,6 +19,7 @@ def load(name, filename):
 
 seal = load('golden_seal', 'seal.py')
 verify = load('golden_verify', 'verify.py')
+build = load('golden_build_for_verify', 'build.py')  # scoped_first_boot_plan: the plan a CI-scoped image installs
 lib = seal.lib
 
 BUILD_ID = '0123456789abcdef0123456789abcdef'
@@ -31,6 +32,17 @@ FAKE_KEY = ''.join(['-----BEGIN OPENSSH ', 'PRIVATE KEY-----\nAAAA\n-----END OPE
 # What npm's config documentation shows as an example (assembled the same way).
 VENDOR_EXAMPLE = ''.join(['cert and key options take PEM text, for example "-----BEGIN RSA ',
                           'PRIVATE KEY-----\\nXXXX..." (example only)\n'])
+
+
+# Debian's systemd-user PAM service, as Ubuntu 24.04 ships it in /usr/lib/pam.d
+VENDOR_SYSTEMD_USER_PAM = ('# This file is part of systemd.\n'
+                           '@include common-account\n\n'
+                           'session  required pam_selinux.so close\n'
+                           'session  required pam_loginuid.so\n'
+                           'session  required pam_limits.so\n'
+                           '@include common-session-noninteractive\n'
+                           'session  optional pam_keyinit.so force revoke\n'
+                           'session  optional pam_systemd.so\n')
 
 
 def write(root, rel, text='', mode=None):
@@ -79,6 +91,9 @@ def build_tree(root):
     for unit in ('woow-first-boot-identity.service', 'woow-first-boot.service', 'woow-first-login-check.timer'):
         write(root, 'etc/systemd/system/' + unit, (IMAGE / 'systemd' / unit).read_text())
     write(root, 'usr/local/lib/woow-image/first-boot.py', '# installed copy\n')
+    # build.py's local systemd-user PAM file for login option A, rendered from the vendor file
+    write(root, lib.PAM_SYSTEMD_USER_VENDOR, VENDOR_SYSTEMD_USER_PAM)
+    write(root, lib.PAM_SYSTEMD_USER, lib.user_manager_pam(VENDOR_SYSTEMD_USER_PAM, 'woow'))
     write(root, 'var/lib/tailscale/tailscaled.state', '{"private": "node key"}')
     write(root, 'root/.config/rustdesk/RustDesk.toml', "id = '123456789'\npassword = 'x'\n")
     write(root, 'var/log/syslog', 'build log line\n' * 50)
@@ -225,6 +240,53 @@ class SealTests(unittest.TestCase):
         for name in ('not-booted', 'no-allow-new-images', 'journal-empty', 'snapd-device-identity',
                      'package-absent:popularity-contest', 'ssh-masked', 'ssh-package-kept', 'removed:native-pi-update-history'):
             self.assertEqual(checks[name]['status'], 'pass', name)
+
+    def test_verify_static_checks_the_user_manager_pam_file_against_the_vendor_file(self):
+        # The local /etc/pam.d/systemd-user of build.py (login option A) must be in the image and equal to
+        # what build.py renders from the vendor file; a vendor update after the build is a warning, because
+        # the local file hides it on every device until the initial password is changed.
+        self.sealer().run()
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+
+        def pam():
+            return next(c for c in verify.static_checks(context())['checks'] if c['name'] == verify.PAM_CHECK)
+
+        self.assertEqual(pam()['status'], 'pass')
+        vendor = self.root / lib.PAM_SYSTEMD_USER_VENDOR
+        vendor.write_text(VENDOR_SYSTEMD_USER_PAM + 'session  optional pam_umask.so\n')  # a later vendor update
+        check = pam()
+        self.assertEqual(check['status'], 'warn')
+        self.assertIn('no longer what build.py renders', check['detail'])
+        self.assertTrue(verify.static_checks(context())['passed'])  # a warning, not a failure
+        vendor.write_text(VENDOR_SYSTEMD_USER_PAM)
+        local = self.root / lib.PAM_SYSTEMD_USER
+        local.write_text(local.read_text().replace('no_pass_expiry', 'no_pass_expiry debug'))  # edited by hand
+        self.assertEqual(pam()['status'], 'warn')
+        local.write_text('account required pam_permit.so\n')  # not build.py's
+        self.assertEqual(pam()['status'], 'fail')
+        local.unlink()
+        check = pam()
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('the image needs the file for first boot', check['detail'])
+
+    def test_a_ci_scoped_build_is_marked_in_the_seal_record_and_warned_by_verify(self):
+        context = lambda: verify.Context(self.root, user='woow', home=self.home)
+        self.sealer().run()
+        checks = {c['name']: c for c in verify.static_checks(context())['checks']}
+        self.assertEqual(checks['ci-scoped-image']['status'], 'pass')
+        self.assertNotIn('ci_scope', json.loads((self.root / lib.SEAL_RECORD).read_text()))
+        # a build made with build.py --ci-scope (image.json names the scope), on a new build tree
+        self.root = Path(self.tmp.name) / 'scoped'
+        self.home = build_tree(self.root)
+        meta = self.root / 'etc/woow-image/image.json'
+        meta.write_text(json.dumps(dict(json.loads(meta.read_text()), ci_scope='stage1')))
+        self.sealer().run()
+        self.assertEqual(json.loads((self.root / lib.SEAL_RECORD).read_text())['ci_scope'], 'stage1')
+        result = verify.static_checks(context())
+        check = next(c for c in result['checks'] if c['name'] == 'ci-scoped-image')
+        self.assertEqual(check['status'], 'warn')
+        self.assertIn('never shippable', check['detail'])
+        self.assertIn('ci-scoped-image', result['warnings'])
 
     def test_seal_removes_new_scope_items(self):
         self.sealer().run()
@@ -616,6 +678,50 @@ class SealTests(unittest.TestCase):
         self.assertEqual(sealer.actions['ssh-off'], ['/etc/systemd/system/ssh.socket'])
         self.assertEqual(calls, [])
 
+    def test_services_that_write_identity_files_when_they_stop_are_stopped_before_the_removal(self):
+        # Found by the VM end-to-end run: seal removed these files, then the power-off let
+        # systemd-random-seed save a new seed and NetworkManager write its state, so the captured
+        # image carried both and verify.py static failed (removed:systemd-seeds, removed:network-identity).
+        written_on_stop = {
+            'systemd-random-seed.service': ['var/lib/systemd/random-seed'],
+            'NetworkManager.service': ['var/lib/NetworkManager/NetworkManager.state',
+                                       'var/lib/NetworkManager/seen-bssids', 'var/lib/NetworkManager/timestamps'],
+        }
+        root = self.root
+        for rels in written_on_stop.values():
+            for rel in rels:
+                write(root, rel, 'build machine\n')
+
+        class Machine:
+            """A build machine where these two services write their files when they stop."""
+            dry_run = False
+
+            def __init__(self):
+                self.active = set(written_on_stop)
+
+            def stop(self, units):
+                for unit in units:
+                    if unit in self.active:
+                        self.active.discard(unit)
+                        for rel in written_on_stop[unit]:
+                            write(root, rel, 'written when the service stopped\n')
+
+            def run(self, args, **kw):
+                args = [str(a) for a in args]
+                if args[:2] == ['systemctl', 'stop']:
+                    self.stop(args[2:])
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+        machine = Machine()
+        sealer = self.sealer(runner=machine)
+        sealer.system = True
+        sealer.stop_services()  # the order of Sealer.run: stop the services, then remove the files
+        sealer.apply_entries()
+        machine.stop(sorted(machine.active))  # the power-off after sealing stops whatever still runs
+        for rels in written_on_stop.values():
+            for rel in rels:
+                self.assertFalse(lib.exists(root / rel), rel)
+
     def test_ssh_release_setting(self):
         plan = json.loads((IMAGE / 'first-boot-plan.json').read_text())
         self.assertEqual(plan['ssh']['delivered_devices'], 'off')  # decided 2026-12-27: no SSH by default
@@ -927,6 +1033,136 @@ class DynamicSshTests(unittest.TestCase):
             self.assertNotIn(name, checks)
         write(self.root, 'etc/ssh/ssh_host_ed25519_key.pub', 'ssh-ed25519 AAAABUILD build\n')
         self.assertEqual(self.checks()['ssh-host-keys-new']['status'], 'fail')  # still the build machine key
+
+
+class DynamicUserManagerPamTests(unittest.TestCase):
+    """verify.py dynamic: build.py's local systemd-user PAM file until the initial password is changed."""
+
+    setUp = DynamicSshTests.setUp  # the same flashed device after its first boot
+    checks = DynamicSshTests.checks
+
+    def device(self, last_change, local=True):
+        write(self.root, 'etc/shadow', f'root:*:20000:0:99999:7:::\nwoow:$y$j9T$salt$hash:{last_change}:0:99999:7:::\n')
+        write(self.root, lib.PAM_SYSTEMD_USER_VENDOR, VENDOR_SYSTEMD_USER_PAM)
+        path = self.root / lib.PAM_SYSTEMD_USER
+        if local:
+            write(self.root, lib.PAM_SYSTEMD_USER, lib.user_manager_pam(VENDOR_SYSTEMD_USER_PAM, 'woow'))
+        elif path.exists():
+            path.unlink()
+        return self.checks()[verify.PAM_CHECK]
+
+    def test_the_file_is_needed_until_the_initial_password_is_changed(self):
+        self.assertEqual(self.device('0')['status'], 'pass')
+        check = self.device('0', local=False)
+        self.assertEqual(check['status'], 'fail')
+        self.assertIn('will not start after a reboot', check['detail'])
+        check = self.device('20500', local=False)  # login-check removed it after the change
+        self.assertEqual(check['status'], 'pass')
+        self.assertIn('vendor file applies again', check['detail'])
+        self.assertEqual(self.device('20500')['status'], 'pass')  # removal pending: the timer runs every 2 minutes
+
+    def test_drift_and_foreign_files_warn_on_the_device(self):
+        self.device('0')
+        (self.root / lib.PAM_SYSTEMD_USER_VENDOR).write_text(VENDOR_SYSTEMD_USER_PAM + 'session optional pam_env.so\n')
+        self.assertEqual(self.checks()[verify.PAM_CHECK]['status'], 'warn')
+        (self.root / lib.PAM_SYSTEMD_USER).write_text('account required pam_permit.so\n')
+        self.assertEqual(self.checks()[verify.PAM_CHECK]['status'], 'warn')
+
+
+class DynamicCiScopeTests(unittest.TestCase):
+    """verify.py dynamic on a device flashed from a CI-scoped image (build.py --ci-scope, CI virtual machines only):
+    what the scope does not install is named, never failed; every other device is checked as before."""
+
+    setUp = DynamicSshTests.setUp  # the same flashed device after its first boot
+    PLAN = lib.load_json(IMAGE / 'first-boot-plan.json')
+
+    def scoped(self, scope, image=True, seal=True, plan=True):
+        """Record the scope the way build.py (image.json, the installed plan) and seal.py (the seal record) do."""
+        if image:
+            write(self.root, 'etc/woow-image/image.json', json.dumps({'release': 'r', 'ci_scope': scope}))
+        if seal:
+            write(self.root, lib.SEAL_RECORD, json.dumps(dict(self.seal, ci_scope=scope)))
+        return build.scoped_first_boot_plan(self.PLAN, scope) if plan else self.PLAN
+
+    def checks(self, plan=None, secrets='', secrets_exit=0, down=()):
+        asked = []
+
+        class Device:
+            def run(self, args, **kw):
+                if args[:3] == ['podman', 'secret', 'ls']:
+                    return subprocess.CompletedProcess(args, secrets_exit, secrets, '')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+        def http(url):
+            name = next(n for n, u in verify.HTTP.items() if u == url)
+            asked.append(name)
+            return 'URLError' if name in down else 200
+
+        ctx = verify.Context(self.root, user='woow', home='home/woow', runner=Device(), plan=plan or self.PLAN)
+        return {c['name']: c for c in verify.dynamic_checks(ctx, http=http)['checks']}, asked
+
+    def test_a_device_of_a_normal_image_answers_on_every_entry_point(self):
+        checks, asked = self.checks(secrets='app-db\n', down=('litellm',))
+        self.assertEqual(asked, list(verify.HTTP))
+        self.assertEqual((checks['http-entry-points']['status'], checks['http-entry-points']['detail']),
+                         ('fail', 'litellm=URLError'))
+        self.assertEqual(checks['ci-scoped-image']['status'], 'pass')
+        self.assertEqual(checks['podman-secrets-created']['status'], 'pass')
+        self.assertFalse([name for name, c in checks.items() if 'outside_ci_scope' in c])
+        checks, _ = self.checks()  # no service secret on a device that installs every application
+        self.assertEqual(checks['podman-secrets-created']['status'], 'fail')
+
+    def test_stage2_asks_only_for_the_applications_of_its_scope(self):
+        plan = self.scoped('stage2')
+        checks, asked = self.checks(plan, secrets='emqx-dashboard\nn8n-db\n')
+        self.assertEqual(asked, ['cockpit', 'emqx', 'n8n', 'pi-web'])
+        check = checks['http-entry-points']
+        self.assertEqual((check['status'], check['outside_ci_scope']), ('pass', ['ha', 'nextcloud', 'odoo', 'litellm']))
+        self.assertEqual(check['detail'], 'not asked, outside CI scope stage2: ha, nextcloud, odoo, litellm')
+        self.assertEqual(checks['ci-scoped-image']['status'], 'warn')
+        self.assertEqual(checks['podman-secrets-created']['status'], 'pass')
+        self.assertNotIn('outside_ci_scope', checks['podman-secrets-created'])
+        # an application of the scope, Cockpit and Pi Web still have to answer; its packages need their secrets
+        for down in ('emqx', 'n8n', 'cockpit', 'pi-web'):
+            check = self.checks(plan, secrets='emqx-dashboard\n', down=(down,))[0]['http-entry-points']
+            self.assertEqual(check['status'], 'fail', down)
+            self.assertTrue(check['detail'].startswith(down + '=URLError; not asked'), check['detail'])
+        self.assertEqual(self.checks(plan)[0]['podman-secrets-created']['status'], 'fail')
+
+    def test_stage1_installs_no_application(self):
+        plan = self.scoped('stage1')
+        checks, asked = self.checks(plan)
+        self.assertEqual(asked, ['cockpit', 'pi-web'])
+        self.assertEqual(checks['http-entry-points']['outside_ci_scope'],
+                         ['ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'])
+        check = checks['podman-secrets-created']
+        self.assertEqual((check['status'], check['outside_ci_scope']), ('pass', [verify.NO_APPLICATION]))
+        self.assertIn('CI scope stage1 installs no application', check['detail'])
+        self.assertEqual(self.checks(plan, secrets_exit=125)[0]['podman-secrets-created']['status'], 'fail')
+        self.assertEqual(self.checks(plan, down=('pi-web',))[0]['http-entry-points']['status'], 'fail')
+
+    def test_a_scope_that_the_records_do_not_agree_on_changes_nothing(self):
+        for missing in ('image', 'seal', 'plan'):
+            with self.subTest(missing=missing):
+                self.setUp()
+                plan = self.scoped('stage2', **{missing: False})
+                checks, asked = self.checks(plan, secrets='emqx-dashboard\n')
+                self.assertEqual(asked, list(verify.HTTP))
+                self.assertEqual(checks['ci-scoped-image']['status'], 'warn')
+                self.assertIn('do not name the same one', checks['ci-scoped-image']['detail'])
+                self.assertFalse([name for name, c in checks.items() if 'outside_ci_scope' in c])
+        self.setUp()
+        self.scoped('stage1')
+        checks, asked = self.checks(self.scoped('stage2', image=False, seal=False))  # stage1 records, stage2 plan
+        self.assertEqual(asked, list(verify.HTTP))
+        self.assertEqual(checks['podman-secrets-created']['status'], 'fail')
+
+    def test_an_apps_step_without_apps_installs_every_application(self):
+        plan = self.scoped('stage2')
+        plan['user_steps'] = [dict(s, args=[]) if s.get('release_action') == 'apps' else s for s in plan['user_steps']]
+        checks, asked = self.checks(plan, secrets='x\n')
+        self.assertEqual(asked, list(verify.HTTP))
+        self.assertNotIn('outside_ci_scope', checks['http-entry-points'])
 
 
 class AcceptanceChecklistTests(unittest.TestCase):
