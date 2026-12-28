@@ -26,7 +26,8 @@ name: Build lock vendor pins
 # fingerprint is printed (on a refusal, the status keywords and key IDs).
 on:
   push:
-    branches: [feat/build-from-release-lock-20261227]
+    branches: [main]
+    paths: ['distribution/releases/2026.12.27-rc1/**', 'distribution/installer/**', 'distribution/image/build.py', 'distribution/ci/build-lock/**', '.github/workflows/build-lock-vendor-pins.yml']
   workflow_dispatch:
 permissions:
   contents: read

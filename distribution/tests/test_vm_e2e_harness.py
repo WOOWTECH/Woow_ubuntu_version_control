@@ -20,9 +20,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / 'distribution/ci/vm-e2e'
 WORKFLOW = ROOT / '.github/workflows/golden-image-vm-e2e.yml'
-# The VM workflow runs on main, for changes of the image tools, the harness or the workflow (and by hand)
+# The VM workflow runs on main, for changes of the image tools, the installer and release locks the image build
+# and verify run, the harness or the workflow (and by hand)
 BRANCH = 'main'
-PATHS = "['distribution/image/**', 'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']"
+PATHS = ("['distribution/image/**', 'distribution/installer/**', 'distribution/releases/**', "
+         "'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']")
 
 
 def load(name, path):

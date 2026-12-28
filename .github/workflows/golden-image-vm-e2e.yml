@@ -9,7 +9,7 @@ name: Golden image VM end-to-end
 on:
   push:
     branches: [main]
-    paths: ['distribution/image/**', 'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']
+    paths: ['distribution/image/**', 'distribution/installer/**', 'distribution/releases/**', 'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']
   workflow_dispatch:
 permissions:
   contents: read

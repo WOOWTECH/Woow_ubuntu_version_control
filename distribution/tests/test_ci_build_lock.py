@@ -474,10 +474,15 @@ class Workflows(unittest.TestCase):
             forms.append(f"name: Reproducible Ubuntu distribution\non:\n  push:\n{paths}\n  pull_request:\n{paths}")
         self.assertIn(head, forms)
 
-    def test_the_vendor_pin_workflow_runs_only_for_its_branch_and_keeps_nothing(self):
+    def test_the_vendor_pin_workflow_runs_on_main_for_its_inputs_and_keeps_nothing(self):
+        # pushes to main that change the release lock, the installer, build.py, the build-lock helpers or the
+        # workflow itself, and by hand; never on pull requests
         text = self.text('build-lock-vendor-pins.yml')
         trigger = text.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
-        self.assertEqual(trigger, '  push:\n    branches: [feat/build-from-release-lock-20261227]\n  workflow_dispatch:')
+        paths = ("['distribution/releases/2026.12.27-rc1/**', 'distribution/installer/**', "
+                 "'distribution/image/build.py', 'distribution/ci/build-lock/**', "
+                 "'.github/workflows/build-lock-vendor-pins.yml']")
+        self.assertEqual(trigger, f'  push:\n    branches: [main]\n    paths: {paths}\n  workflow_dispatch:')
         for word in ('secrets.', 'upload-artifact', 'pull_request', 'printenv', 'set -x'):
             self.assertNotIn(word, text)
 
