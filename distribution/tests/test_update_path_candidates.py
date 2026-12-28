@@ -5,6 +5,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -210,6 +212,66 @@ class CandidatesTest(unittest.TestCase):
 
     def test_a_gone_merge_ref_differs(self):
         self.assertFalse(candidates.compare({'emqx': self.entry()}, {})['ok'])
+
+    def test_a_merged_pull_request_with_the_same_tree(self):
+        now = dict(self.entry(), sha='c' * 40, state='merged', ref='refs/heads/main')
+        report = candidates.compare({'emqx': self.entry()}, {'emqx': now})
+        self.assertTrue(report['ok'])
+        self.assertTrue(report['candidates']['emqx']['same_tree'])
+        self.assertEqual(report['candidates']['emqx']['now_state'], 'merged')
+
+
+def git(cwd, *args):
+    subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t', '-c', 'init.defaultBranch=main', *args],
+                   cwd=cwd, check=True, capture_output=True)
+
+
+@unittest.skipUnless(shutil.which('git'), 'git is not installed')
+class ResolveTest(unittest.TestCase):
+    """resolve_one against a local repository that stands in for GitHub (refs/pull/<n>/head and /merge)."""
+
+    def make_remote(self, root, merged, merge_ref):
+        work = os.path.join(root, 'work')
+        os.makedirs(work)
+        git(work, 'init', '-q')
+        os.makedirs(os.path.join(work, 'scripts'))
+        Path(work, 'scripts', 'install.sh').write_text('one\n')
+        git(work, 'add', '-A')
+        git(work, 'commit', '-q', '-m', 'base')
+        git(work, 'checkout', '-q', '-b', 'fix')
+        Path(work, 'scripts', 'install.sh').write_text('two\n')
+        git(work, 'commit', '-q', '-am', 'fix')
+        git(work, 'checkout', '-q', 'main')
+        if merged or merge_ref:
+            git(work, 'merge', '-q', '--no-ff', '-m', 'merge', 'fix')
+        remote = os.path.join(root, 'remote.git')
+        git(root, 'clone', '-q', '--bare', work, remote)
+        git(remote, 'update-ref', 'refs/pull/7/head', 'refs/heads/fix')
+        if merge_ref:
+            git(remote, 'update-ref', 'refs/pull/7/merge', 'refs/heads/main')
+            git(remote, 'update-ref', 'refs/heads/main', 'refs/heads/main~1')  # the base has not moved on
+        return remote
+
+    def resolve(self, merged, merge_ref):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as workdir:
+            remote = self.make_remote(root, merged, merge_ref)
+            return candidates.resolve_one('app', remote, 7, 'main', workdir)
+
+    def test_open_pull_request_uses_its_merge_ref(self):
+        entry = self.resolve(merged=False, merge_ref=True)
+        self.assertEqual((entry['state'], entry['ref']), ('open', 'refs/pull/7/merge'))
+        self.assertEqual(len(entry['parents']), 2)
+        self.assertIsNotNone(entry['product_paths']['scripts'])
+        self.assertIsNone(entry['product_paths']['Containerfile'])
+
+    def test_merged_pull_request_uses_the_base_head(self):
+        entry = self.resolve(merged=True, merge_ref=False)
+        self.assertEqual((entry['state'], entry['ref']), ('merged', 'refs/heads/main'))
+        self.assertEqual(entry['sha'], entry['base_head_now'])
+
+    def test_closed_pull_request_is_an_error(self):
+        with self.assertRaises(SystemExit):
+            self.resolve(merged=False, merge_ref=False)
 
 
 def write(path, data):

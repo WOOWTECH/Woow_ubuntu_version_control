@@ -408,7 +408,7 @@ candidate_checkout() { # candidate_checkout <label> <repo> <pr> <sha> <tree> <pa
     [[ $(git -C "$dir" rev-parse refs/remotes/candidate/merge) == "$sha" ]]; then
     method="refs/pull/$pr/merge"
   elif git -C "$dir" fetch --quiet origin "$sha" 2>/dev/null && [[ $(git -C "$dir" cat-file -t "$sha" 2>/dev/null) == commit ]]; then
-    method="fetched by its SHA (refs/pull/$pr/merge has moved on)"
+    method="fetched by its SHA (refs/pull/$pr/merge does not name it: moved on, or the pull request is merged)"
   else
     method="the same parents merged again (refs/pull/$pr/merge has moved on)"
   fi

@@ -6,11 +6,15 @@
       head), the pull request head and the base branch head now, and the git object of every product path. Prints
       the JSON (and writes it to --out); --github-output appends <name>_sha, <name>_tree and <name>_parents for the
       jobs that test the candidates, so that every sample tests the same commits even when a merge ref moves on.
+      Once a pull request is merged, GitHub drops its merge ref: the candidate is then the base branch head, which
+      holds the pull request head ("state": "merged"). A pull request without a merge ref that is not merged either
+      (closed, or in conflict with its base) is an error.
   compare --tested F [--json OUT]
-      resolve the merge refs again (now) and compare their product paths with the tested ones. Exit 0 when the
-      product paths of both candidates are identical, 1 otherwise. The product paths are what a package install
-      runs or installs: scripts/, quadlet/, systemd/, config/ and the Containerfile (a path a repository does not
-      have counts as identical when it is missing on both sides).
+      resolve the candidates again (now: the merge ref, or the base branch head of a merged pull request) and compare
+      their product paths with the tested ones. Exit 0 when the product paths of both candidates are identical, 1
+      otherwise. The product paths are what a package install runs or installs: scripts/, quadlet/, systemd/,
+      config/ and the Containerfile (a path a repository does not have counts as identical when it is missing on both
+      sides).
 
 Public repositories only; nothing is executed from them.
 """
@@ -48,21 +52,32 @@ def object_of(cwd, commit, path):
     return proc.stdout.strip() or None if proc.returncode == 0 else None
 
 
+def is_ancestor(cwd, older, newer):
+    return subprocess.run(['git', 'merge-base', '--is-ancestor', older, newer], cwd=cwd,
+                          capture_output=True).returncode == 0
+
+
 def resolve_one(name, repo, pr, base, workdir):
     merge_ref, head_ref, base_ref = f'refs/pull/{pr}/merge', f'refs/pull/{pr}/head', f'refs/heads/{base}'
     remote = ls_remote(repo, [merge_ref, head_ref, base_ref])
-    if merge_ref not in remote:
-        raise SystemExit(f'{name}: {repo} has no {merge_ref} (pull request #{pr} closed, merged or conflicting?)')
-    sha = remote[merge_ref]
     cwd = os.path.join(workdir, name)
     git('clone', '--quiet', '--bare', '--filter=blob:none', '--no-tags', repo, cwd)
-    git('fetch', '--quiet', 'origin', f'+{merge_ref}:refs/candidate', cwd=cwd)
-    got = git('rev-parse', 'refs/candidate', cwd=cwd)
-    if got != sha:  # the ref moved between ls-remote and fetch: take what was fetched
-        sha = got
+    if merge_ref in remote:
+        state, ref = 'open', merge_ref
+    elif head_ref in remote and base_ref in remote:
+        # no merge ref: merged (the base branch holds the pull request head), closed or in conflict
+        git('fetch', '--quiet', 'origin', f'+{head_ref}:refs/pr-head', f'+{base_ref}:refs/pr-base', cwd=cwd)
+        if not is_ancestor(cwd, 'refs/pr-head', 'refs/pr-base'):
+            raise SystemExit(f'{name}: {repo} has no {merge_ref}, and {base} does not hold the head of pull request '
+                             f'#{pr} (closed without a merge, or in conflict with {base})')
+        state, ref = 'merged', base_ref
+    else:
+        raise SystemExit(f'{name}: {repo} has neither {merge_ref} nor {head_ref} and {base_ref}')
+    git('fetch', '--quiet', 'origin', f'+{ref}:refs/candidate', cwd=cwd)
+    sha = git('rev-parse', 'refs/candidate', cwd=cwd)  # what was fetched (a ref can move after ls-remote)
     tree = git('rev-parse', f'{sha}^{{tree}}', cwd=cwd)
     parents = git('rev-list', '--parents', '-n', '1', sha, cwd=cwd).split()[1:]
-    return {'name': name, 'repo': repo, 'pull_request': pr, 'ref': merge_ref, 'sha': sha, 'tree': tree,
+    return {'name': name, 'repo': repo, 'pull_request': pr, 'state': state, 'ref': ref, 'sha': sha, 'tree': tree,
             'parents': parents, 'pr_head_now': remote.get(head_ref), 'base_branch': base,
             'base_head_now': remote.get(base_ref),
             'product_paths': {path: object_of(cwd, sha, path) for path in PRODUCT_PATHS}}
@@ -84,7 +99,9 @@ def compare(tested, now):
             paths[path] = {'tested': a, 'now': b, 'identical': a == b}
         same = all(p['identical'] for p in paths.values())
         report['candidates'][name] = {'tested_sha': entry.get('sha'), 'tested_tree': entry.get('tree'),
+                                      'now_state': current.get('state'), 'now_ref': current.get('ref'),
                                       'now_sha': current.get('sha'), 'now_tree': current.get('tree'),
+                                      'same_tree': entry.get('tree') == current.get('tree'),
                                       'now_pr_head': current.get('pr_head_now'),
                                       'now_base_head': current.get('base_head_now'),
                                       'same_commit': entry.get('sha') == current.get('sha'),
@@ -125,9 +142,10 @@ def main(argv=None):
             out.write(text + '\n')
     print(text)
     for name, entry in report['candidates'].items():
-        print(f'{name}: tested {entry["tested_sha"][:12]} (tree {entry["tested_tree"][:12]}), merge ref now '
-              f'{(entry["now_sha"] or "none")[:12]}: product paths '
-              f'{"identical" if entry["product_paths_identical"] else "DIFFERENT"}')
+        print(f'{name}: tested {entry["tested_sha"][:12]} (tree {entry["tested_tree"][:12]}); now '
+              f'{entry["now_state"] or "unresolved"} {entry["now_ref"] or ""} {(entry["now_sha"] or "none")[:12]} '
+              f'(tree {(entry["now_tree"] or "none")[:12]}{", the same tree" if entry["same_tree"] else ""}): '
+              f'product paths {"identical" if entry["product_paths_identical"] else "DIFFERENT"}')
     return 0 if report['ok'] else 1
 
 
