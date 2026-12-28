@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -64,6 +65,10 @@ def build_tree(root):
                               'helper:!$6$old$lockedhash:19000:0:99999:7:::\n')
     write(root, 'etc/shadow-', 'root:*:19000:0:99999:7:::\nwoow:$6$older$hash:19000:0:99999:7:::\n')
     write(root, 'etc/gshadow', 'sudo:*::woow\n')
+    # Ubuntu enables its unattended upgrade timers (package apt); they stay enabled in the image
+    (Path(root) / 'etc/systemd/system/timers.target.wants').mkdir(parents=True)
+    for timer in lib.UPGRADE_TIMERS:
+        os.symlink('/usr/lib/systemd/system/' + timer, Path(root) / 'etc/systemd/system/timers.target.wants' / timer)
     write(root, 'etc/fstab', 'UUID=abc / ext4 defaults 0 1\n/swap.img none swap sw 0 0\n')
     (Path(root) / 'swap.img').write_bytes(b'SWAPHEADER' + b'build memory page ' * 1000)
     write(root, 'etc/netplan/01-network-manager-all.yaml', STANDARD_NETPLAN, mode=0o644)
@@ -1532,6 +1537,101 @@ class DynamicComponentTests(unittest.TestCase):
         self.assertEqual((left['status'], left['outside_ci_scope']), ('pass', ['woowtechbot (internal-only image)']))
         # a full image names nothing outside a scope
         self.assertNotIn('build-components', self.checks())
+
+
+class UpgradeHoldTests(unittest.TestCase):
+    """Unattended upgrades on a delivered device: on, but held until first boot has finished; needrestart never
+    restarts the first-boot units (run 52235406336: an upgrade during boot 1 restarted woow-first-boot.service)."""
+
+    setUp = SealTests.setUp
+
+    def sealed(self):
+        seal.Sealer(self.root, 'woow', home=self.home, uid=os.getuid(), gid=os.getgid()).run()
+        return lambda: {c['name']: c for c in verify.static_checks(verify.Context(self.root, user='woow', home=self.home))['checks']}
+
+    def test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both(self):
+        checks = self.sealed()
+        for unit in lib.UPGRADE_HOLD_UNITS:
+            text = (self.root / 'etc/systemd/system' / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN).read_text()
+            self.assertIn('\nAfter=woow-first-boot-identity.service woow-first-boot.service\n', text)
+            self.assertNotIn('Condition', text)  # held, never skipped: the timers keep their schedule
+        self.assertIn('override_rc', (self.root / lib.NEEDRESTART_CONF).read_text())
+        for name in ('upgrade-hold', 'needrestart-first-boot', 'upgrade-timers-enabled'):
+            self.assertEqual(checks()[name]['status'], 'pass', name)
+        self.assertTrue(verify.static_checks(verify.Context(self.root, user='woow', home=self.home))['passed'])
+        def units():
+            return self.root / 'etc/systemd/system'
+
+        def hold():
+            return units() / 'apt-daily-upgrade.service.d' / lib.UPGRADE_HOLD_DROPIN
+        for name, change, check in (
+                ('hold missing', lambda: hold().unlink(), 'upgrade-hold'),
+                ('hold without the first-boot unit', lambda: hold().write_text(lib.UPGRADE_HOLD_TEXT.replace(' woow-first-boot.service', '')), 'upgrade-hold'),
+                ('hold as a link', lambda: (hold().unlink(), hold().symlink_to(self.root / 'etc/hostname')), 'upgrade-hold'),
+                ('needrestart override missing', lambda: (self.root / lib.NEEDRESTART_CONF).unlink(), 'needrestart-first-boot'),
+                ('needrestart override changed', lambda: (self.root / lib.NEEDRESTART_CONF).write_text(
+                    lib.NEEDRESTART_TEXT.replace('= 0;', '= 1;')), 'needrestart-first-boot'),
+                ('timer not enabled', lambda: (units() / 'timers.target.wants/apt-daily-upgrade.timer').unlink(), 'upgrade-timers-enabled'),
+                ('timer masked', lambda: (units() / 'apt-daily.timer').symlink_to('/dev/null'), 'upgrade-timers-enabled')):
+            with self.subTest(name):
+                self.setUp()
+                checks = self.sealed()
+                change()
+                found = checks()[check]
+                self.assertEqual(found['status'], 'fail', found)
+                self.assertFalse(verify.static_checks(verify.Context(self.root, user='woow', home=self.home))['passed'])
+
+    @unittest.skipUnless(shutil.which('perl'), 'needs perl, which needrestart is written in')
+    def test_needrestart_reads_the_override_as_never_restart_for_the_first_boot_units_only(self):
+        conf = Path(self.tmp.name) / 'woow-image.conf'
+        conf.write_text(lib.NEEDRESTART_TEXT)
+        names = [*lib.NEEDRESTART_KEPT_UNITS, 'woowtech-piweb-gateway.service', 'ssh.service', 'woow-first-bootx.service']
+        # needrestart's own lookup: the first override_rc pattern that matches the unit gives its default
+        program = ('our %nrconf = (override_rc => {qr(^bluetooth) => 0}); do $ARGV[0]; die $@ if $@; shift @ARGV; '
+                   'for my $u (@ARGV) { my $o = 1; for my $re (keys %{$nrconf{override_rc}}) '
+                   '{ if ($u =~ /$re/) { $o = $nrconf{override_rc}->{$re}; last } } print "$u $o\\n" }')
+        out = subprocess.run(['perl', '-we', program, str(conf), *names], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(dict(line.split() for line in out.splitlines()),
+                         {**{u: '0' for u in lib.NEEDRESTART_KEPT_UNITS}, 'woowtech-piweb-gateway.service': '1',
+                          'ssh.service': '1', 'woow-first-bootx.service': '1'})
+
+    def test_verify_dynamic_needs_the_timers_active_again_and_the_hold_loaded(self):
+        device = DynamicSshTests.setUp
+        device(self)
+        shown = {'apt-daily.timer': 'ActiveState=active\nUnitFileState=enabled\n',
+                 'apt-daily-upgrade.timer': 'ActiveState=active\nUnitFileState=enabled\n'}
+        for unit in lib.UPGRADE_HOLD_UNITS:
+            shown[unit] = ('After=network-online.target woow-first-boot-identity.service woow-first-boot.service\n'
+                           f'DropInPaths=/etc/systemd/system/{unit}.d/{lib.UPGRADE_HOLD_DROPIN}\n')
+
+        class Device:
+            def run(self, args, **kw):
+                if args[:2] == ['systemctl', 'show']:
+                    return subprocess.CompletedProcess(args, 0, shown.get(args[-1], ''), '')
+                return subprocess.CompletedProcess(args, 0, '', '')
+
+        def checks():
+            ctx = verify.Context(self.root, user='woow', home='home/woow', runner=Device())
+            return {c['name']: c for c in verify.dynamic_checks(ctx, http=lambda url: 200)['checks']}
+        found = checks()
+        self.assertEqual(found['upgrade-timers-active']['status'], 'pass')
+        self.assertEqual(found['upgrade-hold-loaded']['status'], 'pass')
+        good = dict(shown)
+        for name, unit, text, check in (
+                ('timer still held', 'apt-daily-upgrade.timer', 'ActiveState=inactive\nUnitFileState=enabled\n', 'upgrade-timers-active'),
+                ('timer disabled', 'apt-daily.timer', 'ActiveState=active\nUnitFileState=disabled\n', 'upgrade-timers-active'),
+                ('nothing shown', 'apt-daily.timer', '', 'upgrade-timers-active'),
+                ('not ordered after first boot', 'apt-daily-upgrade.service',
+                 f'After=network-online.target\nDropInPaths=/etc/systemd/system/apt-daily-upgrade.service.d/{lib.UPGRADE_HOLD_DROPIN}\n',
+                 'upgrade-hold-loaded'),
+                ('hold drop-in not loaded', 'apt-daily.service',
+                 'After=woow-first-boot-identity.service woow-first-boot.service\nDropInPaths=\n', 'upgrade-hold-loaded')):
+            with self.subTest(name):
+                shown.clear()
+                shown.update(good, **{unit: text})
+                found = checks()[check]
+                self.assertEqual(found['status'], 'fail', found)
+                self.assertIn(unit, found['detail'])
 
 
 class AcceptanceChecklistTests(unittest.TestCase):

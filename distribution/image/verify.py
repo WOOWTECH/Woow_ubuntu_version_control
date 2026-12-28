@@ -555,6 +555,32 @@ def component_checks_static(ctx, report):
               '(never values)' if salted else 'the seal record has no MCP path token salt: rebuild with this seal.py')
 
 
+def file_text(path):
+    """The text of a plain file (no link), else None."""
+    try:
+        return path.read_text() if path.is_file() and not path.is_symlink() else None
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def upgrade_checks_static(ctx, report):
+    """Unattended upgrades stay on, but wait for first boot; needrestart never restarts the first-boot units
+    (imagelib UPGRADE_HOLD_TEXT, NEEDRESTART_TEXT, written by seal.py)."""
+    system_units = lib.under(ctx.root, 'etc/systemd/system')
+    wrong = [unit for unit in lib.UPGRADE_HOLD_UNITS
+             if file_text(system_units / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN) != lib.UPGRADE_HOLD_TEXT]
+    report.ok('upgrade-hold', not wrong, ('missing or changed: ' + ', '.join(
+        f'/etc/systemd/system/{u}.d/{lib.UPGRADE_HOLD_DROPIN}' for u in wrong)) if wrong else
+        ', '.join(lib.UPGRADE_HOLD_UNITS) + ' wait for ' + ', '.join(lib.FIRST_BOOT_SERVICES))
+    same = file_text(lib.under(ctx.root, lib.NEEDRESTART_CONF)) == lib.NEEDRESTART_TEXT
+    report.ok('needrestart-first-boot', same, ('never restarts ' + ', '.join(lib.NEEDRESTART_KEPT_UNITS)) if same else
+              f'/{lib.NEEDRESTART_CONF} is missing or changed: an upgrade may restart first boot')
+    off = [timer for timer in lib.UPGRADE_TIMERS
+           if lib.ssh_masked(ctx.root, timer) or not lib.exists(system_units / 'timers.target.wants' / timer)]
+    report.ok('upgrade-timers-enabled', not off, ('not enabled: ' + ', '.join(off)) if off else
+              'Ubuntu\'s unattended security upgrades stay on for delivered devices')
+
+
 def static_checks(ctx):
     report = Report('static')
     seal = ctx.seal
@@ -681,6 +707,7 @@ def static_checks(ctx):
         if not (base / (gate['unit'] + '.d') / lib.ACCOUNT_DROPIN).is_file():
             account_missing.append(gate['unit'])
     report.ok('account-gates', not account_missing, ', '.join(account_missing))
+    upgrade_checks_static(ctx, report)
     component_checks_static(ctx, report)
 
     index = ctx.home / '.local/share/containers/storage/overlay-images/images.json'
@@ -1026,6 +1053,29 @@ def component_checks_dynamic(ctx, report, scope):
                   f'{"there" if unit else "missing"}')
 
 
+def system_unit_values(ctx, unit, *names):
+    shown = ctx.runner.run(['systemctl', 'show', *(f'--property={name}' for name in names), unit], check=False, capture=True)
+    return dict(line.partition('=')[::2] for line in (shown.stdout or '').splitlines() if '=' in line)
+
+
+def upgrade_checks_dynamic(ctx, report):
+    """After first boot: the upgrade timers are active again (they were never turned off; first boot only held the
+    upgrade services), and the loaded services carry the hold (ordered after the first-boot units)."""
+    timers = {timer: system_unit_values(ctx, timer, 'ActiveState', 'UnitFileState') for timer in lib.UPGRADE_TIMERS}
+    off = [f"{t} {v.get('ActiveState') or '?'}/{v.get('UnitFileState') or '?'}" for t, v in timers.items()
+           if v.get('ActiveState') != 'active' or v.get('UnitFileState') != 'enabled']
+    report.ok('upgrade-timers-active', not off, ('not active and enabled: ' + ', '.join(off)) if off else
+              'apt-daily.timer and apt-daily-upgrade.timer active and enabled after first boot')
+    unheld = []
+    for unit in lib.UPGRADE_HOLD_UNITS:
+        values = system_unit_values(ctx, unit, 'After', 'DropInPaths')
+        after, dropins = values.get('After', '').split(), values.get('DropInPaths', '').split()
+        if not set(lib.FIRST_BOOT_SERVICES) <= set(after) or not any(p.endswith('/' + lib.UPGRADE_HOLD_DROPIN) for p in dropins):
+            unheld.append(unit)
+    report.ok('upgrade-hold-loaded', not unheld, ('loaded without the first-boot hold: ' + ', '.join(unheld)) if unheld
+              else 'both upgrade services are loaded with the first-boot hold')
+
+
 def dynamic_checks(ctx, http=http_status, port_open=None):
     report = Report('dynamic')
     seal = ctx.seal
@@ -1038,6 +1088,7 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
     report.ok('first-boot-user-done', (ctx.home / lib.USER_DONE).is_file())
     report.ok('temporary-sudo-removed', not any(lib.exists(lib.under(ctx.root, 'etc/sudoers.d/' + name))
                                                 for name in ('woow-first-boot', '.woow-first-boot.partial')))
+    upgrade_checks_dynamic(ctx, report)
     current = lib.machine_id_sha256(ctx.root)
     report.ok('machine-id-new', bool(current) and current != build.get('machine_id_sha256'))
     etc_ssh = lib.under(ctx.root, 'etc/ssh')

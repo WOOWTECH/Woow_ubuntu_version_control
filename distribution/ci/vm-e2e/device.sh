@@ -6,7 +6,8 @@
 #   E2  capture.py flash (real tool, read-back) to a loop device over a new raw file
 #   CI copy of the flashed disk (btrfs reflink) + the CI-only check unit + two CI-only stand-ins
 #       for account-gated units (F12); the flashed disk and the captured image are never changed
-#   boot 1 (UEFI, new MAC, new disk serial, NVMe like an N100): first boot runs, the check unit
+#   boot 1 (UEFI, new MAC, new disk serial, NVMe like an N100): first boot runs while a CI-only unit starts an
+#       unattended-upgrades run (F17: the image holds it until first boot is over), the check unit
 #       writes its report to a small results disk and powers off; meanwhile the job's throwaway
 #       SSH key is tried against the device (must never get in)
 #   boot 2: first boot must not run again
@@ -88,6 +89,12 @@ sudo install -D -m 0755 "$HARNESS_DIR/guest/woow-ci-facts.py" "$ci_root/usr/loca
 sudo install -m 0644 "$HARNESS_DIR/guest/woow-ci-device-check.service" "$ci_root/etc/systemd/system/woow-ci-device-check.service"
 sudo mkdir -p "$ci_root/etc/systemd/system/multi-user.target.wants"
 sudo ln -sfn ../woow-ci-device-check.service "$ci_root/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service"
+# F17: boot 1 starts an unattended-upgrades run while first boot runs (the image must hold it until first boot is over)
+sudo install -m 0644 "$HARNESS_DIR/guest/woow-ci-force-upgrade.service" "$ci_root/etc/systemd/system/woow-ci-force-upgrade.service"
+sudo ln -sfn ../woow-ci-force-upgrade.service "$ci_root/etc/systemd/system/multi-user.target.wants/woow-ci-force-upgrade.service"
+for dropin in apt-daily.service.d apt-daily-upgrade.service.d; do
+  sudo ls -1 "$ci_root/etc/systemd/system/$dropin" || echo "::warning::no upgrade hold drop-in folder /etc/systemd/system/$dropin in the image"
+done
 # F12: two CI-only stand-ins carry the names of gated units whose packages no scope installs
 # (woow-pi-vpn-proxy: user unit, a device's VPN Pi entrance; cockpit-apporo-pi-public: system unit, a public
 # Apporo route). Stage 2 installs headscale-ngrok and apporo-cockpit-tunnel for real (account-gated build
@@ -115,7 +122,7 @@ for dropin in "home/$SERVICE_USER/.config/systemd/user/woow-pi-vpn-proxy.service
 done
 sudo umount "$ci_root"
 sudo losetup -d "$ci"
-record harness.json ci_hook '{"added_to": "CI copy of the flashed disk only", "files": ["/usr/local/lib/woow-ci/woow-ci-facts.py", "/etc/systemd/system/woow-ci-device-check.service", "/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service", "/usr/local/lib/systemd/user/woow-pi-vpn-proxy.service", "~/.config/systemd/user/default.target.wants/woow-pi-vpn-proxy.service (service account only)", "/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service", "/etc/systemd/system/multi-user.target.wants/cockpit-apporo-pi-public.service"], "gate_stand_ins": {"woow-pi-vpn-proxy.service": "user", "cockpit-apporo-pi-public.service": "system"}}'
+record harness.json ci_hook '{"added_to": "CI copy of the flashed disk only", "files": ["/usr/local/lib/woow-ci/woow-ci-facts.py", "/etc/systemd/system/woow-ci-device-check.service", "/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service", "/etc/systemd/system/woow-ci-force-upgrade.service", "/etc/systemd/system/multi-user.target.wants/woow-ci-force-upgrade.service", "/usr/local/lib/systemd/user/woow-pi-vpn-proxy.service", "~/.config/systemd/user/default.target.wants/woow-pi-vpn-proxy.service (service account only)", "/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service", "/etc/systemd/system/multi-user.target.wants/cockpit-apporo-pi-public.service"], "gate_stand_ins": {"woow-pi-vpn-proxy.service": "user", "cockpit-apporo-pi-public.service": "system"}}'
 truncate -s 512M "$results_disk"
 mkfs.ext4 -q -L WOOWCIRES "$results_disk"
 endgroup

@@ -269,6 +269,28 @@ Decided 2026-12-27: first boot may use the network for exactly these needs. An
 offline mode for the Cockpit brand is not required for the first image; it stays a
 later improvement.
 
+### Unattended upgrades and first boot
+
+Delivered devices keep Ubuntu's unattended security upgrades (`apt-daily.timer`,
+`apt-daily-upgrade.timer`), but never during first boot (decided 2026-12-28). Seal
+writes two files, and `verify.py static` compares both with the texts in `imagelib.py`:
+
+- `/etc/systemd/system/apt-daily.service.d/05-woow-first-boot-hold.conf` and the same
+  for `apt-daily-upgrade.service`: both services are ordered after the first-boot units.
+  An upgrade that starts during first boot (by its timer, or by hand) waits as a queued
+  job and runs as soon as first boot has finished. It is held, never skipped, and the
+  timers keep their schedule. On later boots the first-boot units are skipped at once,
+  so nothing waits.
+- `/etc/needrestart/conf.d/woow-image.conf`: needrestart, which every apt upgrade runs,
+  never restarts `woow-first-boot-identity.service`, `woow-first-boot.service` or
+  `woow-first-login-check.service`. First boot installs packages itself, and an upgrade
+  can still run while a stopped first boot is started again by hand.
+
+If first boot is restarted anyway, it resumes from its step records (see "When first
+boot stops"). After first boot `verify.py dynamic` checks that both timers are active
+and enabled and that the loaded services carry the hold (`upgrade-timers-active`,
+`upgrade-hold-loaded`; checklist item F17).
+
 ## SSH on delivered devices
 
 Decided 2026-12-27: delivered devices have no SSH. Maintenance goes through the
@@ -512,6 +534,9 @@ Decided 2026-12-27 (design decisions; they change no production machine):
   Cockpit brand, and downloads when a cache is incomplete (see "First boot and the
   network"). An offline Cockpit brand mode is not required for the first image; it
   is a later improvement.
+- **(7) Unattended upgrades** (decided 2026-12-28): delivered devices keep Ubuntu's
+  unattended security upgrades, but never during first boot (see "Unattended upgrades
+  and first boot").
 
 Still open:
 

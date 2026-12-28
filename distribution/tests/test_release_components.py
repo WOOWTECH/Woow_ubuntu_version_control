@@ -490,7 +490,13 @@ class Verify(Home):
             self.assertEqual(absent['status'], 'account-gated')
             self.assertIn('its locked image is private material, not in this CI-scoped image', absent['detail'])
             self.assertTrue(r.container_passes(absent))
-            self.assertTrue(r.components_status(record)['passed'])
+            status = r.components_status(record)
+            self.assertTrue(status['passed'])
+            # visible in verify's output: which component the CI scope installed without its image, and why
+            self.assertEqual(status['components']['apporo-ingress']['image'],
+                             'not-in-this-build: installed with --public-images-only (CI scope stage2); its locked '
+                             'image is private material, not in this image')
+            self.assertNotIn('image', status['components']['mcp-edge'])
         for text in ('not json', json.dumps(['ci_scope']), json.dumps({'ci_scope': ''}), json.dumps({'ci_scope': 7})):
             image.write_text(text)
             with self.subTest(text=text):
@@ -519,6 +525,55 @@ class Verify(Home):
         self.assertNotIn('mcp-edge', r.lock_components(older))
         with patch.object(r, 'LOCK', older), patch.object(r, 'unit_active', return_value=False):
             self.assertTrue(r.components_status({})['passed'])
+
+
+
+class McpInstall(Home):
+    """woow-release.py mcp: headscale-mcp-admin gets an origin of its own port on every install (its installer refuses
+    a local origin on another port, and an existing settings file keeps its origin unless --origin replaces it)."""
+
+    def install(self, env_text=None):
+        env = self.home / r.HEADSCALE_MCP_ENV
+        if env_text is not None:
+            env.parent.mkdir(parents=True)
+            env.write_text(env_text)
+        checkouts = {product: ('a' * 40, self.home / 'mcp') for product, _port in r.MCP_PRODUCTS}
+
+        def run(args, **kwargs):
+            self.commands.append([str(a) for a in args])
+            return subprocess.CompletedProcess(args, 0, '', '')
+        self.commands = []
+        with patch.object(r, 'mcp_checkouts', return_value=checkouts), patch.object(r.subprocess, 'run', side_effect=run), \
+                patch.object(r.Path, 'home', return_value=self.home):
+            r.mcp()
+        installs = {c[2]: c[3:] for c in self.commands if c[:2] == ['bash', str(self.home / 'mcp/products/deploy/manage.sh')]}
+        self.assertEqual(sorted(installs), sorted(p for p, _ in r.MCP_PRODUCTS))
+        return installs
+
+    def test_the_headscale_origin_follows_the_port_with_and_without_earlier_settings(self):
+        port = dict(r.MCP_PRODUCTS)['headscale']
+        local = f'http://127.0.0.1:{port}'
+        cases = {'no settings file yet': (None, local),
+                 'settings of an install on 18509': ('MCP_ADMIN_PORT=18509\nHEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509\n', local),
+                 'settings naming localhost': ('HEADSCALE_MCP_ALLOWED_ORIGINS=http://localhost:18509/\n', local),
+                 'settings without an origin': ('MCP_ADMIN_PORT=18509\n', local),
+                 'a reverse-proxy origin is kept': ('HEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509,https://mcp.example.com\n',
+                                                    local + ',https://mcp.example.com'),
+                 'only a reverse-proxy origin': ('HEADSCALE_MCP_ALLOWED_ORIGINS=https://mcp.example.com\n', 'https://mcp.example.com')}
+        for name, (env_text, expected) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                args = self.install(env_text)['headscale']
+                self.assertEqual(args[:4], ['install', '--skip-release-signature', '--port', str(port)])
+                self.assertEqual(args[4:], ['--origin', expected])
+                for origin in expected.split(','):
+                    if origin.startswith('http://'):
+                        self.assertEqual(origin, local, 'a local origin must name the port the admin listens on')
+        # no other product takes an origin
+        installs = self.install()
+        for product, port in r.MCP_PRODUCTS:
+            if product != 'headscale':
+                self.assertEqual(installs[product], ['install', '--skip-release-signature', '--port', str(port)])
 
 
 if __name__ == '__main__':

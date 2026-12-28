@@ -3,7 +3,10 @@
 # facts after first boot, writes them to the results disk and powers off.
 [Unit]
 Description=CI only: golden-image VM end-to-end device checks
+# After the upgrade units too: in boot 1 the CI forces an unattended-upgrades run during first boot
+# (woow-ci-force-upgrade.service); the checks start once it is over, so needrestart cannot restart them.
 After=woow-first-boot-identity.service woow-first-boot.service network-online.target
+After=woow-ci-force-upgrade.service apt-daily.service apt-daily-upgrade.service
 Wants=network-online.target
 
 [Service]

@@ -119,6 +119,7 @@ def dynamic_checks(stage=1):
               check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'), secrets,
               dict(check('http-entry-points', 'pass', f'not asked, outside CI scope stage{stage}: ' + ', '.join(OUTSIDE[stage])),
                    outside_ci_scope=list(OUTSIDE[stage]))]
+    checks += [check('upgrade-timers-active'), check('upgrade-hold-loaded')]
     left_out = (['mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress'] if stage == 1 else []) + \
         ['woowtechbot (internal-only image)']
     checks.append(dict(check('build-components', 'pass', f'not installed by CI scope stage{stage}: ' + ', '.join(left_out)),
@@ -170,6 +171,27 @@ CAPTURE_LAYOUT = [{'kind': 'raw', 'start': 0, 'length': 1024, 'what': 'protectiv
                   {'kind': 'raw', 'start': 193273527808, 'length': 512, 'what': 'backup GPT header'}]
 
 
+def upgrade_hold():
+    """F17 facts of boot 1 (woow-ci-facts.py force-upgrade and upgrade_hold_facts): the forced upgrade run waited as
+    a job while first boot ran, first boot ran once, and the upgrade began after first boot had finished."""
+    first = {'ActiveState': 'active', 'Result': 'success', 'InvocationID': 'inv1', 'NRestarts': '0',
+             'InactiveExitTimestampMonotonic': '30000000', 'ActiveEnterTimestampMonotonic': '140000000'}
+    return {'forced': {'first_boot_at_start': dict(first, ActiveState='activating', ActiveEnterTimestampMonotonic='0'),
+                       'monotonic_usec': 31000000, 'start_exit': 0, 'start_error': '',
+                       'jobs_after_start': ['181 apt-daily-upgrade.service start waiting', '182 apt-daily.service start waiting'],
+                       'upgrade_after_start': {'apt-daily.service': 'inactive', 'apt-daily-upgrade.service': 'inactive'},
+                       'first_boot_after_start': {'ActiveState': 'activating', 'InvocationID': 'inv1'}},
+            'jobs_left': [], 'first_boot': first, 'first_boot_jobs': {'starting': 1, 'stopping': 0},
+            'upgrade': {'apt-daily.service': {'Result': 'success', 'InactiveExitTimestampMonotonic': '140100000',
+                                              'ExecMainExitTimestampMonotonic': '150000000'},
+                        'apt-daily-upgrade.service': {'Result': 'success', 'InactiveExitTimestampMonotonic': '150100000',
+                                                      'ExecMainExitTimestampMonotonic': '260000000',
+                                                      'After': ['woow-first-boot-identity.service', 'woow-first-boot.service']}},
+            'timers': {'apt-daily.timer': {'ActiveState': 'active', 'UnitFileState': 'enabled'},
+                       'apt-daily-upgrade.timer': {'ActiveState': 'active', 'UnitFileState': 'enabled'}},
+            'unattended_upgrades_log': {'lines': 12, 'upgrade_lines': ['2026-12-28 Packages that will be upgraded: libc6']}}
+
+
 def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
     """A complete, passing stage-1 result set (as the harness writes it)."""
     folder = Path(folder)
@@ -217,7 +239,8 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
                      check('package-absent:popularity-contest'), check('no-password-hashes'), check('swap-cleared'),
                      check('removed:agent-logins'), check('service-account-manager-pam'),
                      check('ci-scoped-image', 'warn', 'built with build.py --ci-scope stage1 ...'),
-                     check('snapd-device-identity', 'warn', 'names only')]
+                     check('snapd-device-identity', 'warn', 'names only'), check('upgrade-hold'),
+                     check('needrestart-first-boot'), check('upgrade-timers-enabled')]
     if release == '2026.11.15-rc1':
         static_checks.append(check('piweb-preview-key-rotation', 'fail', 'no preparePreviewSecrets'))
     put('verify-static.json', wrapped({'passed': release != '2026.11.15-rc1', 'checks': static_checks},
@@ -270,7 +293,7 @@ def good_results(folder, release='2026.11.15-rc1', preview_shared=True):
              'http': {'cockpit': 200, 'pi-web': 200, 'cockpit-pwa': 200},
              'negative': {'A9_build_refuses': {'exit_code': 2, 'refused': True, 'no_marker': True, 'no_sudo_rule': True},
                           'C4_seal_refuses': {'exit_code': 2, 'refused': True, 'unchanged': True, 'message': 'REFUSED'}},
-             'gates': gate_rows(1),
+             'gates': gate_rows(1), 'upgrade_hold': upgrade_hold(),
              'canary': {'searched': True, 'files_searched': 1000, 'files_with_canary': []}}
     put('device/boot1/device.json', boot1)
     put('device/boot1/verify-dynamic.json', {'exit_code': 0, 'output': {'passed': True, 'checks': dynamic}})
@@ -1137,6 +1160,143 @@ class AcceptanceFindingsTest(unittest.TestCase):
                                                      'EDITOR_URL': dict(entry, url_credential=False)}}}
         copied, settings = evaluate.env_comparison(device, device)
         self.assertEqual((copied, settings), (['.config/n8n/n8n.env: DB_URL'], ['.config/n8n/n8n.env: EDITOR_URL']))
+
+
+class UpgradeHoldTest(unittest.TestCase):
+    """F17: an unattended-upgrades run started while first boot runs waits for it and runs afterwards; first boot is
+    neither restarted nor interrupted. The CI check unit survives a restart on the same boot."""
+
+    def f17(self, change=None, static_status='pass', dynamic_status='pass'):
+        boot1 = {'upgrade_hold': upgrade_hold()}
+        if change:
+            change(boot1['upgrade_hold'])
+        static = {'checks': [check(n, static_status) for n in evaluate.F17_STATIC]}
+        dyn1 = {'checks': [check(n, dynamic_status) for n in evaluate.F17_DYNAMIC]}
+        c = evaluate.Checklist('2026.12.27-rc1', 2)
+        evaluate.f17_row(c, boot1, static, dyn1)
+        return c.rows[0]
+
+    def test_a_held_upgrade_after_an_uninterrupted_first_boot_passes(self):
+        row = self.f17()
+        self.assertEqual((row['id'], row['result']), ('F17', 'pass'), row['detail'])
+        self.assertIn('held as 181 apt-daily-upgrade.service start waiting', row['detail'])
+        with tempfile.TemporaryDirectory() as folder:
+            rows = {r['id']: r for r in evaluate.evaluate(good_results(folder), commit='c0ffee', stage=1).rows}
+        self.assertEqual(rows['F17']['result'], 'pass', rows['F17']['detail'])
+
+    def test_each_way_the_hold_can_fail_fails_f17(self):
+        def forced(**values):
+            return lambda h: h['forced'].update(values)
+        cases = {
+            'first boot restarted (another invocation)': (lambda h: h['first_boot'].update(InvocationID='inv2'),
+                                                          'another invocation'),
+            'first boot started twice': (lambda h: h['first_boot_jobs'].update(starting=2), '2 starts'),
+            'first boot stopped': (lambda h: h['first_boot_jobs'].update(stopping=1), '1 stops'),
+            'first boot failed': (lambda h: h['first_boot'].update(Result='exit-code'), 'first boot active/exit-code'),
+            'upgrade ran during first boot': (lambda h: h['upgrade']['apt-daily-upgrade.service'].update(
+                InactiveExitTimestampMonotonic='100000000'), 'the upgrade run began at 100000000'),
+            'upgrade running right after the start': (lambda h: h['forced']['upgrade_after_start'].update(
+                {'apt-daily-upgrade.service': 'activating'}), 'was activating right after the start'),
+            'no waiting job': (forced(jobs_after_start=[]), 'not held as a waiting job'),
+            'first boot not running when forced': (lambda h: h['forced']['first_boot_at_start'].update(ActiveState='active'),
+                                                   'first boot was active when'),
+            'the start failed': (forced(start_exit=1), 'exit 1'),
+            'upgrade never finished': (lambda h: h.update(jobs_left=['181 apt-daily-upgrade.service start running']),
+                                       'did not finish before the checks'),
+            'no forced run': (lambda h: h.update(forced=None), 'did not start an upgrade run'),
+        }
+        for name, (change, words) in cases.items():
+            with self.subTest(name):
+                row = self.f17(change)
+                self.assertEqual(row['result'], 'fail', row['detail'])
+                self.assertIn(words, row['detail'])
+        for status in ('fail', None):
+            self.assertEqual(self.f17(static_status=status)['result'], 'fail')
+            self.assertEqual(self.f17(dynamic_status=status)['result'], 'fail')
+        c = evaluate.Checklist('2026.12.27-rc1', 2)
+        evaluate.f17_row(c, {'first_boot': {}}, None, None)
+        self.assertEqual(c.rows[0]['result'], 'not-run')
+
+    def test_force_upgrade_waits_for_first_boot_then_starts_the_upgrade_without_blocking(self):
+        calls, states = [], iter(['inactive', 'inactive', 'activating'])
+
+        def run(args, timeout=120, user=None, input=None):
+            args = [str(a) for a in args]
+            calls.append(args)
+            if args[:2] == ['systemctl', 'show'] and args[-1] == 'woow-first-boot.service':
+                if args[2:-1] == ['--property=ActiveState']:
+                    return 0, 'ActiveState=' + next(states, 'activating') + '\n', ''
+                return 0, 'ActiveState=activating\nInvocationID=inv1\n', ''
+            if args[:2] == ['systemctl', 'list-jobs']:
+                return 0, '181 apt-daily-upgrade.service start waiting\n182 apt-daily.service    start waiting\n9 x.service start running\n', ''
+            return 0, 'ActiveState=inactive\n', ''
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(facts, 'run', side_effect=run), \
+                mock.patch.object(facts.time, 'sleep'):
+            record = Path(tmp) / 'run/force.json'
+            self.assertEqual(facts.force_upgrade(record), 0)
+            out = json.loads(record.read_text())
+        self.assertIn(['systemctl', 'start', '--no-block', 'apt-daily-upgrade.service'], calls)
+        start = calls.index(['systemctl', 'start', '--no-block', 'apt-daily-upgrade.service'])
+        polls = [c for c in calls[:start] if c == ['systemctl', 'show', '--property=ActiveState', 'woow-first-boot.service']]
+        self.assertEqual(len(polls), 3)  # started only once first boot was running
+        self.assertEqual(out['jobs_after_start'], ['181 apt-daily-upgrade.service start waiting',
+                                                   '182 apt-daily.service start waiting'])
+        self.assertEqual(out['first_boot_at_start']['InvocationID'], 'inv1')
+
+    def test_job_messages_are_counted_by_their_catalog_ids(self):
+        lines = [json.dumps({'MESSAGE_ID': facts.JOB_STARTING}), json.dumps({'MESSAGE_ID': facts.JOB_STOPPING}),
+                 json.dumps({'MESSAGE_ID': facts.JOB_STARTING}), json.dumps({'MESSAGE': 'other'}), 'not json']
+        with mock.patch.object(facts, 'run', return_value=(0, '\n'.join(lines), '')) as run:
+            self.assertEqual(facts.job_message_counts('woow-first-boot.service'), {'starting': 2, 'stopping': 1})
+        self.assertIn('UNIT=woow-first-boot.service', run.call_args[0][0])
+        self.assertIn('_PID=1', run.call_args[0][0])
+
+    def test_the_ci_units_force_the_upgrade_in_boot_1_and_check_after_it(self):
+        force = (HARNESS / 'guest/woow-ci-force-upgrade.service').read_text()
+        self.assertIn('ConditionPathExists=!/var/lib/woow-image/first-boot.done\n', force)  # boot 1 only
+        self.assertIn('woow-ci-facts.py force-upgrade\n', force)
+        self.assertNotIn('Before=', force)
+        after = ' '.join(re.findall(r'(?m)^After=(.+)$', (HARNESS / 'guest/woow-ci-device-check.service').read_text())).split()
+        for unit in ('woow-first-boot.service', 'woow-ci-force-upgrade.service', 'apt-daily.service', 'apt-daily-upgrade.service'):
+            self.assertIn(unit, after)
+        device = (HARNESS / 'device.sh').read_text()
+        self.assertIn('"$ci_root/etc/systemd/system/multi-user.target.wants/woow-ci-force-upgrade.service"', device)
+        self.assertIn('"$HARNESS_DIR/guest/woow-ci-force-upgrade.service" "$ci_root/etc/systemd/system/woow-ci-force-upgrade.service"',
+                      device)
+
+    def test_a_check_started_again_on_the_same_boot_keeps_its_folder(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(facts, 'RESULTS_MOUNT', Path(tmp)):
+            self.assertEqual(facts.results_folder('boot-a')[::2], (1, False))
+            self.assertEqual(facts.results_folder('boot-a'), (1, Path(tmp) / 'boot1', True))  # needrestart, same boot
+            self.assertEqual(facts.results_folder('boot-b')[::2], (2, False))
+            self.assertEqual(facts.results_folder('boot-b'), (2, Path(tmp) / 'boot2', True))
+            self.assertEqual(facts.results_folder('boot-c')[0], 3)
+            self.assertEqual((Path(tmp) / 'boot1/boot_id').read_text(), 'boot-a\n')
+
+    def test_the_device_hook_does_not_mount_the_results_disk_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mount = Path(tmp) / 'mnt'
+            (mount / 'boot1').mkdir(parents=True)
+            (mount / 'boot1/boot_id').write_text('same-boot\n')
+            (mount / 'boot1/progress.txt').write_text('0s started\n400s done\n')
+            device = Path(tmp) / 'dev'
+            device.write_text('')
+            commands = []
+
+            def fake_run(args, **kwargs):
+                commands.append([str(a) for a in args])
+                return subprocess.CompletedProcess(args, 0, '', '')
+            with mock.patch.object(facts, 'RESULTS_MOUNT', mount), mock.patch.object(facts, 'RESULTS_DEVICE', device), \
+                    mock.patch.object(facts.os.path, 'ismount', return_value=True), \
+                    mock.patch.object(facts.subprocess, 'run', side_effect=fake_run), \
+                    mock.patch.object(facts, 'read', side_effect=lambda p, d='': 'same-boot\n' if str(p).endswith('boot_id')
+                                      else Path(p).read_text() if Path(p).exists() else d), \
+                    mock.patch.object(facts.os, 'sync'):
+                self.assertEqual(facts.device_hook(), 0)
+            self.assertNotIn('mount', [c[0] for c in commands])
+            self.assertEqual(commands, [['umount', str(mount)], ['systemctl', 'poweroff', '--no-block']])
+            self.assertIn('started again after the checks were done', (mount / 'boot1/progress.txt').read_text())
+            self.assertFalse((mount / 'boot2').exists())
 
 
 class GuestGateAndPamTest(unittest.TestCase):

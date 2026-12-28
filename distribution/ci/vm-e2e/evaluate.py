@@ -632,6 +632,7 @@ def evaluate(folder, commit=None, stage=1):
         c.ok('VM-CANARY-DEVICE', 'Canary absent on the device', canary.get('searched') and not canary.get('files_with_canary'),
              'device', f"{canary.get('files_searched')} files searched, found in {canary.get('files_with_canary')}")
     f12_row(c, stage, boot1, boot2, harness)
+    f17_row(c, boot1, static, dyn1)
     pam_rows(c, boot2)
     code, _, err = res.wrapped('negative-f14-dry.json')
     code2, _, err2 = res.wrapped('negative-f14-real.json')
@@ -705,6 +706,74 @@ def evaluate(folder, commit=None, stage=1):
 ACCOUNT_DROPIN = '10-woow-account-gate.conf'
 FIRST_BOOT_DROPIN = '05-woow-first-boot-gate.conf'
 F12_TITLE = 'An account service starts once its account is set up'
+
+
+F17_TITLE = 'Unattended upgrades wait for first boot'
+F17_STATIC = ('upgrade-hold', 'needrestart-first-boot', 'upgrade-timers-enabled')
+F17_DYNAMIC = ('upgrade-timers-active', 'upgrade-hold-loaded')
+
+
+def usec(values, name):
+    try:
+        return int((values or {}).get(name) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def f17_row(c, boot1, static, dyn1):
+    """F17: in boot 1 the CI started an unattended-upgrades run while first boot ran (woow-ci-force-upgrade.service).
+    Pass: systemd held that run (a waiting job) until first boot had finished, first boot ran once and was never
+    stopped or restarted (same invocation, one start, no stop), the upgrade ran after first boot, the timers are
+    active and enabled again (verify.py dynamic), and the image carries the hold and the needrestart override
+    (verify.py static)."""
+    hold = boot1.get('upgrade_hold') if isinstance(boot1.get('upgrade_hold'), dict) else None
+    if not boot1 or hold is None:
+        c.ok('F17', F17_TITLE, None, 'device', 'no boot 1 upgrade-hold facts')
+        return
+    forced = hold.get('forced') if isinstance(hold.get('forced'), dict) else {}
+    problems = []
+    if not forced:
+        problems.append('the CI-only unit did not start an upgrade run (no record)')
+    at_start = forced.get('first_boot_at_start') or {}
+    if forced and at_start.get('ActiveState') != 'activating':
+        problems.append(f"first boot was {at_start.get('ActiveState')} when the upgrade run was started, not running")
+    if forced and forced.get('start_exit') != 0:
+        problems.append(f"systemctl start --no-block apt-daily-upgrade.service exit {forced.get('start_exit')}")
+    waiting = [j for j in forced.get('jobs_after_start') or [] if 'apt-daily-upgrade.service start waiting' in j]
+    if forced and not waiting:
+        problems.append(f"the upgrade run was not held as a waiting job: {forced.get('jobs_after_start')}")
+    if forced and (forced.get('upgrade_after_start') or {}).get('apt-daily-upgrade.service') not in ('inactive', 'dead'):
+        problems.append(f"apt-daily-upgrade.service was {(forced.get('upgrade_after_start') or {}).get('apt-daily-upgrade.service')} "
+                        'right after the start, while first boot ran')
+    first = hold.get('first_boot') or {}
+    jobs = hold.get('first_boot_jobs') or {}
+    same = bool(at_start.get('InvocationID')) and at_start.get('InvocationID') == first.get('InvocationID')
+    if not same:
+        problems.append('first boot has another invocation than when the upgrade run was started (restarted)')
+    if jobs.get('starting') != 1 or jobs.get('stopping') != 0:
+        problems.append(f"first boot job messages on boot 1: {jobs.get('starting')} starts, {jobs.get('stopping')} stops "
+                        '(must be 1 and 0)')
+    if first.get('Result') != 'success' or first.get('ActiveState') != 'active':
+        problems.append(f"first boot {first.get('ActiveState')}/{first.get('Result')}")
+    finished = usec(first, 'ActiveEnterTimestampMonotonic')
+    upgrade = (hold.get('upgrade') or {}).get('apt-daily-upgrade.service') or {}
+    began, ended = usec(upgrade, 'InactiveExitTimestampMonotonic'), usec(upgrade, 'ExecMainExitTimestampMonotonic')
+    if not finished or not began or began < finished:
+        problems.append(f'the upgrade run began at {began} us, first boot finished at {finished} us (monotonic)')
+    if not ended or hold.get('jobs_left'):
+        problems.append(f"the upgrade run did not finish before the checks: jobs {hold.get('jobs_left')}")
+    for name in F17_STATIC:
+        if status_of(static, name) != 'pass':
+            problems.append(f'verify.py static {name} {status_of(static, name)}')
+    for name in F17_DYNAMIC:
+        if status_of(dyn1, name) != 'pass':
+            problems.append(f'verify.py dynamic {name} {status_of(dyn1, name)}')
+    log = (hold.get('unattended_upgrades_log') or {}).get('upgrade_lines') or []
+    detail = (f"upgrade run started {forced.get('monotonic_usec')} us while first boot was {at_start.get('ActiveState')}, "
+              f"held as {waiting[0] if waiting else 'no waiting job'}; first boot finished {finished} us "
+              f"(one start, no stop, same invocation {same}); upgrade began {began} us, ended {ended} us, result "
+              f"{upgrade.get('Result')}; timers {hold.get('timers')}; unattended-upgrades log: {log[-2:] or 'nothing'}")
+    c.ok('F17', F17_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '') + detail)
 
 
 def stand_in_problems(gate, boot2_gate):

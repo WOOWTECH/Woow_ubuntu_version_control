@@ -1,0 +1,17 @@
+# CI ONLY. Added by distribution/ci/vm-e2e/device.sh to the CI copy of a flashed
+# disk (never to the captured image, never to a real device). Boot 1 only: as soon
+# as first boot runs, it starts an unattended-upgrades run (apt-daily-upgrade.service)
+# without waiting, as Ubuntu's timer may on a delivered device. The image's hold must
+# make that run wait until first boot has finished (checklist item F17).
+[Unit]
+Description=CI only: start an unattended-upgrades run while first boot runs
+After=woow-first-boot-identity.service
+ConditionPathExists=!/var/lib/woow-image/first-boot.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/woow-ci/woow-ci-facts.py force-upgrade
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

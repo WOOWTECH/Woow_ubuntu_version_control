@@ -859,6 +859,34 @@ def install_native_clis(log, pins=None, native_root=None):
             raise SystemExit(f'{name} is not {pin["version"]} after npm ci; see private native-pi.log')
         print(f'{name} {pin["version"]} installed from the committed npm lockfile', file=log, flush=True)
 
+HEADSCALE_MCP_ENV = '.config/headscale-mcp-admin/headscale-mcp-admin.env'
+
+
+def headscale_mcp_origins(port, env_file=None):
+    """The --origin value for headscale-mcp-admin on this port, given on every install.
+
+    Its installer validates the settings (validate_env.py): a local HTTP origin must name the admin's own port, and
+    an existing settings file keeps its origin unless --origin replaces it. So the local origin always follows the
+    port (an earlier install on another port, such as 18509, would otherwise leave an origin the new port refuses).
+    HTTPS origins of an operator's reverse proxy in an existing settings file are kept as they are; nothing else of
+    the file is read."""
+    env_file = Path.home() / HEADSCALE_MCP_ENV if env_file is None else Path(env_file)
+    local = f'http://127.0.0.1:{port}'
+    try:
+        text = env_file.read_text() if env_file.is_file() else ''
+    except OSError:
+        text = ''
+    found = re.findall(r'^HEADSCALE_MCP_ALLOWED_ORIGINS=(.*)$', text, re.M)
+    origins = []
+    for raw in (found[-1].strip().strip('"\'').split(',') if found else []):
+        origin = raw.strip()
+        if re.match(r'(?i)https://', origin) and origin not in origins:
+            origins.append(origin)
+        elif re.match(r'(?i)http://(127\.0\.0\.1|localhost)(:\d+)?/?$', origin) and local not in origins:
+            origins.append(local)  # a local origin on any port becomes the one of this port
+    return ','.join(origins or [local])
+
+
 def mcp():
     checkouts = mcp_checkouts()
     # Each checkout stays at the commit its image was built from (not today's
@@ -868,9 +896,7 @@ def mcp():
             run(['git', '-C', repo, 'fetch', '--unshallow', 'origin', 'main'])
     for product, port in MCP_PRODUCTS:
         repo = checkouts[product][1]
-        extra = []
-        if product == 'headscale' and not (Path.home() / '.config/headscale-mcp-admin/headscale-mcp-admin.env').exists():
-            extra = ['--origin', 'http://127.0.0.1:' + str(port)]
+        extra = ['--origin', headscale_mcp_origins(port)] if product == 'headscale' else []
         with (STATE / (product + '-mcp.log')).open('a') as log:
             # Existing owner-approved unsigned release flow still validates the clean
             # merged commit, image labels and immutable content ID before installation.
@@ -1487,6 +1513,10 @@ def components_status(record=None):
         left_out = image_left_out(state)
         if left_out:
             entry['problem'] = left_out
+        elif (state or {}).get('image') == 'not-in-this-build':
+            # named in the output, never silent: the CI scope installed it without its private image on purpose
+            entry['image'] = ('not-in-this-build: installed with --public-images-only (CI scope '
+                              f'{device_ci_scope()}); its locked image is private material, not in this image')
         entry['passed'] = state is not None and all(entry.get('units', {}).values()) and not left_out
         status[name] = entry
     return {'components': status, 'passed': all(e['passed'] for e in status.values()),

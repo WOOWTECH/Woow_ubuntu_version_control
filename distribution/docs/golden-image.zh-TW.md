@@ -146,6 +146,24 @@ MCP 產品裝在 MCP 入口自己的對照表指定的連接埠（`headscale` �
 2026-12-27 已決定：第一次開機可以用網路做上面這幾件事。Cockpit 品牌的「離線模式」
 第一版母片不需要，之後再改進。
 
+### 自動更新和第一次開機
+
+交給客戶的機器照樣保留 Ubuntu 的自動安全性更新（`apt-daily.timer`、`apt-daily-upgrade.timer`），
+但第一次開機期間絕對不更新（2026-12-28 決定）。清場時會寫入兩個檔案，`verify.py static`
+會拿它們和 `imagelib.py` 裡的內容逐字比對：
+
+- `/etc/systemd/system/apt-daily.service.d/05-woow-first-boot-hold.conf`（`apt-daily-upgrade.service`
+  也有一份一樣的）：把兩個更新服務排在第一次開機之後。第一次開機期間如果有更新要開始（排程觸發
+  或手動），它會排隊等著，第一次開機一做完就馬上執行。更新只是延後，不會被略過，排程也照舊。
+  之後的開機，第一次開機服務會立刻被略過，所以不會有任何等待。
+- `/etc/needrestart/conf.d/woow-image.conf`：每次 apt 更新都會跑的 needrestart，絕對不會重新啟動
+  `woow-first-boot-identity.service`、`woow-first-boot.service` 和 `woow-first-login-check.service`。
+  因為第一次開機自己也會安裝套件，而且第一次開機中斷後用手動重新啟動時，更新還是可能同時在跑。
+
+萬一第一次開機還是被重新啟動，它會從每一步的紀錄接著做（見「第一次開機卡住怎麼辦」）。
+第一次開機做完後，`verify.py dynamic` 會檢查兩個排程都是啟用中，而且載入的更新服務都帶著這個
+等待設定（`upgrade-timers-active`、`upgrade-hold-loaded`；驗收清單 F17）。
+
 ## 交給客戶的機器不開 SSH
 
 2026-12-27 已決定：交給客戶的機器不開 SSH 遠端登入。可以想成把房子的後門鎖上並貼封條：
@@ -301,6 +319,7 @@ systemd 官方自己附的 `systemd-user` 設定本來就帶 `no_pass_expiry`，
 - **（3）需要帳號的服務**：客戶設定好帳號後，建立該服務的 `.ready` 標記檔，服務才會啟動（已做好）。
 - **（5）第一版母片的版本**：完全照參考機器現在用的版本（包括 Pi Agent 和 woowtechbot）；比較新的版本放進第二版母片。
 - **（6）第一次開機可以用網路**：區域網路位址；用正式版 Cockpit 品牌時連 GitHub；暫存不完整時下載（見上面的表）。Cockpit 品牌的離線模式第一版不需要，之後再改進。
+- **（7）自動更新**（2026-12-28 決定）：交給客戶的機器保留 Ubuntu 的自動安全性更新，但第一次開機期間絕對不更新（見上面「自動更新和第一次開機」）。
 
 還沒決定：
 

@@ -17,7 +17,14 @@ device-hook   on the flashed device VM (started by woow-ci-device-check.service,
               CI-only stand-ins) without and with their .ready marker; boot 2 ends with the
               PAM account checks of login option A and a password change of the service
               account (a throwaway password, never written), after which the first-login check
-              must restore the vendor systemd-user PAM file.
+              must restore the vendor systemd-user PAM file. Started again on the same boot (for
+              example by needrestart), it keeps writing into that boot's folder instead of failing on
+              the already-mounted results disk.
+force-upgrade on the device VM, boot 1 only (woow-ci-force-upgrade.service, CI only, added like the
+              device check): as soon as woow-first-boot.service is running, starts an unattended-upgrades
+              run (apt-daily-upgrade.service) without waiting, and records how systemd queued it; the
+              device hook later shows that first boot was neither restarted nor interrupted and that the
+              upgrade ran after first boot had finished (checklist item F17).
 """
 import argparse
 import base64
@@ -46,6 +53,16 @@ RESULTS_DEVICE = Path('/dev/disk/by-id/virtio-ciresults')
 RESULTS_MOUNT = Path('/run/woow-ci-results')
 PREVIEW_FILES = ('.next/server/preview-props.json', '.next/prerender-manifest.json')
 PREVIEW_KEYS = ('previewModeId', 'previewModeSigningKey', 'previewModeEncryptionKey')
+FORCE_RECORD = Path('/run/woow-ci/force-upgrade.json')
+FIRST_BOOT_UNIT = 'woow-first-boot.service'
+UPGRADE_UNITS = ('apt-daily.service', 'apt-daily-upgrade.service')
+UPGRADE_TIMERS = ('apt-daily.timer', 'apt-daily-upgrade.timer')
+# systemd's catalog IDs of the job messages of a unit: starting, stopping
+JOB_STARTING = '7d4958e842da4a758f6c1cdc7b36dcc5'
+JOB_STOPPING = 'de5b426a63be47a7b6ac3eaac82e2f6f'
+UNIT_PROPS = ('ActiveState', 'Result', 'InvocationID', 'NRestarts', 'InactiveExitTimestampMonotonic',
+              'ActiveEnterTimestampMonotonic', 'ExecMainStartTimestampMonotonic', 'ExecMainExitTimestampMonotonic',
+              'ExecMainStatus')
 HTTP = {'cockpit': 'http://127.0.0.1:9090/ping', 'pi-web': 'http://127.0.0.1:30141/',
         'cockpit-pwa': 'http://127.0.0.1:29091/'}
 
@@ -1011,6 +1028,94 @@ def app_smoke(user, apps, scrub):
     return out
 
 
+def unit_values(unit, props=UNIT_PROPS):
+    _, text, _ = run(['systemctl', 'show', *(f'--property={p}' for p in props), unit])
+    return dict(line.partition('=')[::2] for line in text.splitlines() if '=' in line)
+
+
+def job_lines(units):
+    """The queued jobs of these units (systemctl list-jobs: id, unit, type, state)."""
+    _, text, _ = run(['systemctl', 'list-jobs', '--no-legend', '--plain'])
+    return [' '.join(line.split()) for line in text.splitlines() if any(f' {u} ' in f' {line} ' for u in units)]
+
+
+def force_upgrade(record=FORCE_RECORD, wait_seconds=1200):
+    """Boot 1: start an unattended-upgrades run while first boot runs; record what systemd did with it."""
+    out = {'schema': 1}
+    begin = time.monotonic()
+    while time.monotonic() - begin < wait_seconds:
+        state = unit_values(FIRST_BOOT_UNIT, ('ActiveState',)).get('ActiveState')
+        if state in ('activating', 'active', 'failed'):
+            break
+        time.sleep(1)
+    out['first_boot_at_start'] = unit_values(FIRST_BOOT_UNIT)
+    out['monotonic_usec'] = int(time.monotonic() * 1_000_000)
+    code, _, err = run(['systemctl', 'start', '--no-block', 'apt-daily-upgrade.service'])
+    out['start_exit'] = code
+    out['start_error'] = err.strip()[-300:]
+    time.sleep(3)
+    out['jobs_after_start'] = job_lines(UPGRADE_UNITS)
+    out['upgrade_after_start'] = {u: unit_values(u, ('ActiveState',)).get('ActiveState') for u in UPGRADE_UNITS}
+    out['first_boot_after_start'] = unit_values(FIRST_BOOT_UNIT, ('ActiveState', 'InvocationID'))
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps(out, indent=2, sort_keys=True) + '\n')
+    return 0
+
+
+def job_message_counts(unit):
+    """How often systemd started and stopped the unit on this boot (its job messages in the journal)."""
+    _, text, _ = run(['journalctl', '-b', '0', '-o', 'json', '--no-pager', '_PID=1', f'UNIT={unit}'], timeout=120)
+    counts = {'starting': 0, 'stopping': 0}
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        message_id = entry.get('MESSAGE_ID')
+        counts['starting'] += message_id == JOB_STARTING
+        counts['stopping'] += message_id == JOB_STOPPING
+    return counts
+
+
+def upgrade_hold_facts(deadline, record=FORCE_RECORD):
+    """F17: the forced upgrade waited for first boot; first boot ran once, uninterrupted; the upgrade ran after."""
+    out = {'forced': None}
+    try:
+        out['forced'] = json.loads(record.read_text()) if record.is_file() else None
+    except ValueError:
+        out['forced'] = 'unreadable'
+    while time.monotonic() < deadline and job_lines(UPGRADE_UNITS):
+        time.sleep(10)
+    out['jobs_left'] = job_lines(UPGRADE_UNITS)
+    out['first_boot'] = unit_values(FIRST_BOOT_UNIT)
+    out['first_boot_jobs'] = job_message_counts(FIRST_BOOT_UNIT)
+    out['upgrade'] = {u: unit_values(u, (*UNIT_PROPS, 'After', 'DropInPaths')) for u in UPGRADE_UNITS}
+    for values in out['upgrade'].values():
+        values['After'] = [u for u in values.get('After', '').split() if u.startswith('woow-')]
+    out['timers'] = {t: unit_values(t, ('ActiveState', 'UnitFileState')) for t in UPGRADE_TIMERS}
+    log = read('/var/log/unattended-upgrades/unattended-upgrades.log')
+    out['unattended_upgrades_log'] = {'lines': len(log.splitlines()),
+                                      'upgrade_lines': [line[-200:] for line in log.splitlines()
+                                                        if 'Packages that will be upgraded' in line or
+                                                        'All upgrades installed' in line or 'No packages found' in line][-6:]}
+    return out
+
+
+def results_folder(boot_id):
+    """(number, folder, restarted) of this boot on the mounted results disk: a check started again on the same boot
+    (needrestart, by hand) finds the folder of its boot by the boot ID and continues there."""
+    folders = sorted((p for p in RESULTS_MOUNT.glob('boot*') if p.is_dir() and p.name[4:].isdigit()),
+                     key=lambda p: int(p.name[4:]))
+    for folder in folders:
+        if read(folder / 'boot_id').strip() == boot_id:
+            return int(folder.name[4:]), folder, True
+    number = 1 + len(folders)
+    folder = RESULTS_MOUNT / f'boot{number}'
+    folder.mkdir()
+    (folder / 'boot_id').write_text(boot_id + '\n')
+    return number, folder, False
+
+
 def device_hook(user=SERVICE_USER):
     started = time.monotonic()
     deadline = started + 20 * 60  # settling; the runner allows each boot well over this (device.sh run_boot)
@@ -1020,15 +1125,23 @@ def device_hook(user=SERVICE_USER):
             if RESULTS_DEVICE.exists():
                 break
             time.sleep(2)
-        subprocess.run(['mount', str(RESULTS_DEVICE), str(RESULTS_MOUNT)], check=True)
-        number = 1 + len([p for p in RESULTS_MOUNT.glob('boot*') if p.is_dir()])
-        out_dir = RESULTS_MOUNT / f'boot{number}'
-        out_dir.mkdir()
+        # started again on this boot: the results disk is still mounted from the first start
+        if not os.path.ismount(RESULTS_MOUNT):
+            subprocess.run(['mount', str(RESULTS_DEVICE), str(RESULTS_MOUNT)], check=True)
+        number, out_dir, restarted = results_folder(read('/proc/sys/kernel/random/boot_id').strip())
     except (OSError, subprocess.CalledProcessError):
         # no results disk: power off now instead of letting the runner wait for its time limit
         subprocess.run(['systemctl', 'poweroff', '--no-block'], check=False)
         return 1
     progress = out_dir / 'progress.txt'
+    if restarted and re.search(r'(?m)^\d+s done$', read(progress)):
+        # the checks of this boot are complete; only the power-off is left
+        with progress.open('a') as stream:
+            stream.write('started again after the checks were done; powering off\n')
+        os.sync()
+        subprocess.run(['umount', str(RESULTS_MOUNT)], check=False)
+        subprocess.run(['systemctl', 'poweroff', '--no-block'], check=False)
+        return 0
 
     def note(text):
         with progress.open('a') as stream:
@@ -1041,15 +1154,20 @@ def device_hook(user=SERVICE_USER):
         os.sync()
 
     try:
-        note('started; waiting for the boot to settle')
+        note('started again on the same boot; the checks run again in this folder' if restarted else
+             'started; waiting for the boot to settle')
         settled = wait_settled(user, deadline)
         note('settled: ' + json.dumps(settled))
         if settled.get('user_manager') != f'user@{pwd.getpwnam(user).pw_uid}.service failed':
             settled['http_ready_seconds'] = wait_http(time.monotonic() + 600)
             note('entry points: ' + json.dumps(settled['http_ready_seconds']))
         scrub = Scrubber(user)
-        report = {'boot': number, 'settled': settled, 'seconds_until_settled': int(time.monotonic() - started)}
+        report = {'boot': number, 'settled': settled, 'seconds_until_settled': int(time.monotonic() - started),
+                  'check_started_again': restarted}
         report['first_boot'] = first_boot_facts(scrub)
+        report['upgrade_hold'] = upgrade_hold_facts(time.monotonic() + 900)
+        note('upgrade hold facts: ' + json.dumps({'forced': bool(report['upgrade_hold'].get('forced')),
+                                                  'jobs_left': report['upgrade_hold']['jobs_left']}))
         write('device.json', report)
         note('first boot facts written')
         report['facts'] = facts(user)
@@ -1095,7 +1213,8 @@ def device_hook(user=SERVICE_USER):
         report['seconds_total'] = int(time.monotonic() - started)
         write('device.json', report)
         write('journal-first-boot.txt', journal_text(scrub, ['woow-first-boot-identity.service', 'woow-first-boot.service',
-                                                             'woow-ci-device-check.service', LOGIN_CHECK,
+                                                             'woow-ci-device-check.service', 'woow-ci-force-upgrade.service',
+                                                             *UPGRADE_UNITS, LOGIN_CHECK,
                                                              'cockpit-apporo-pi-public.service',
                                                              f'user@{pwd.getpwnam(user).pw_uid}.service']))
         write('first-boot-step-logs.txt', step_logs(user, scrub))
@@ -1208,7 +1327,8 @@ def offline_journal(root, user):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('command', choices=['facts', 'build-checks', 'device-hook', 'sealed-tree', 'offline-journal'])
+    parser.add_argument('command', choices=['facts', 'build-checks', 'device-hook', 'force-upgrade', 'sealed-tree',
+                                            'offline-journal'])
     parser.add_argument('--user', default=SERVICE_USER)
     parser.add_argument('--root', help='sealed-tree, offline-journal: the mounted tree')
     parser.add_argument('--throwaway-public-key', help='sealed-tree: the job\'s throwaway public key file')
@@ -1218,6 +1338,8 @@ def main(argv=None):
         return 2
     if args.command == 'device-hook':
         return device_hook(args.user)
+    if args.command == 'force-upgrade':
+        return force_upgrade()
     if args.command in ('sealed-tree', 'offline-journal') and not args.root:
         parser.error('--root is required')
     if args.command == 'offline-journal':

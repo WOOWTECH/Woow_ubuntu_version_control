@@ -74,6 +74,32 @@ def account_gate_text(scope, gate):
     return (f'[Unit]\n# Needs {gate["account"]}. Create the marker after configuring it, then start the unit.\n'
             f'ConditionPathExists={marker}\n')
 
+# Unattended upgrades on a delivered device (decided 2026-12-28): Ubuntu's apt-daily and apt-daily-upgrade stay on,
+# but never during first boot. In run 52235406336 an upgrade ran during boot 1 and needrestart restarted
+# woow-first-boot.service mid-run (it resumed from its step records). seal.py writes two things, which verify.py
+# static compares with these texts:
+# - the hold: a drop-in that orders both services after the first-boot units. A start of either (by its timer or by
+#   hand) during first boot waits for the first-boot jobs and runs as soon as they have finished: held, never
+#   skipped, and the timers keep their schedule. On later boots the first-boot units are skipped by their condition
+#   at once, so nothing waits.
+# - a needrestart override: an upgrade never restarts the first-boot units (first boot installs packages itself, and
+#   an upgrade may still run while a failed first boot is resumed by hand). Resuming from the step records stays the
+#   safety net.
+UPGRADE_HOLD_UNITS = ('apt-daily.service', 'apt-daily-upgrade.service')
+UPGRADE_TIMERS = ('apt-daily.timer', 'apt-daily-upgrade.timer')
+UPGRADE_HOLD_DROPIN = '05-woow-first-boot-hold.conf'
+FIRST_BOOT_SERVICES = ('woow-first-boot-identity.service', 'woow-first-boot.service')
+UPGRADE_HOLD_TEXT = ('[Unit]\n# Golden image: unattended upgrades wait until the first-boot jobs of this boot have '
+                     'finished, then run\n# (ordering only: a start is held, never skipped; later boots do not wait).\n'
+                     'After=' + ' '.join(FIRST_BOOT_SERVICES) + '\n')
+NEEDRESTART_CONF = 'etc/needrestart/conf.d/woow-image.conf'
+# The units needrestart must never restart: the first-boot units and the first-login check.
+NEEDRESTART_KEPT_UNITS = ('woow-first-boot-identity.service', 'woow-first-boot.service', 'woow-first-login-check.service')
+NEEDRESTART_TEXT = ('# Golden image: needrestart never restarts the first-boot units (a restart would interrupt\n'
+                    '# first boot). Normal Ubuntu security updates and daemon restarts stay as they are.\n'
+                    '$nrconf{override_rc}->{qr(^woow-first-(?:boot|boot-identity|login-check)\\.service)} = 0;\n')
+
+
 # Release setting "ssh" in first-boot-plan.json (decided 2026-12-27): delivered
 # devices have no SSH. seal.py masks both units in the sealed tree, first boot
 # creates no host keys. The openssh-server package stays installed.

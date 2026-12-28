@@ -3,7 +3,8 @@
 
 Stops the services, removes every per-device identity, login, service secret,
 log and history listed in seal-manifest.json, keeps the images and unit files,
-adds first-boot and account gates, enables the first-boot units, masks SSH for
+adds first-boot and account gates, holds unattended upgrades until first boot has
+finished (and keeps needrestart off the first-boot units), enables the first-boot units, masks SSH for
 delivered devices (release setting "ssh" in first-boot-plan.json, default off)
 and writes the seal record. It runs only on the machine that build.py marked as
 the build machine (--root /), or on a fake tree marked for tests. --dry-run
@@ -450,6 +451,15 @@ class Sealer:
             else:
                 self.write_file(system_dir / (gate['unit'] + '.d') / lib.ACCOUNT_DROPIN, account_gate_text('system', gate))
 
+    def upgrade_hold(self):
+        """Unattended upgrades wait for first boot, and needrestart never restarts the first-boot units
+        (imagelib UPGRADE_HOLD_TEXT, NEEDRESTART_TEXT; verify.py static and dynamic check both)."""
+        system_dir = lib.under(self.root, 'etc/systemd/system')
+        for unit in lib.UPGRADE_HOLD_UNITS:
+            self.write_file(system_dir / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN, lib.UPGRADE_HOLD_TEXT,
+                            entry_id='upgrade-hold')
+        self.write_file(lib.under(self.root, lib.NEEDRESTART_CONF), lib.NEEDRESTART_TEXT, entry_id='upgrade-hold')
+
     def enable_first_boot(self):
         if self.system:
             self.actions.setdefault('enable', []).extend(FIRST_BOOT_UNITS)
@@ -544,6 +554,7 @@ class Sealer:
         self.gdm_autologin_off()
         self.lock_accounts()
         self.gates()
+        self.upgrade_hold()
         self.enable_first_boot()
         self.ssh_off(ssh)
         record.update({'state': 'sealed', 'sealed_utc': lib.utc_now(), 'ssh': ssh,

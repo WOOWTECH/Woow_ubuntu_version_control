@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mutation check for the follow-up, polish, apply-vendor and overlay changes of the build-from-release-lock
-branch, and the build components (woow-release.py components) of the component-steps branch.
+branch, the build components (woow-release.py components) of the component-steps branch, and golden image round 4
+(first boot versus unattended upgrades, the headscale origin).
 
 Each mutation undoes one change in a scratch copy of the repository; its targeted tests
 must then fail ("killed"). The targeted tests must pass on the unchanged copy first. The
@@ -45,6 +46,9 @@ EVALUATE = 'distribution/ci/vm-e2e/evaluate.py'
 FETCH_PINNED = 'distribution/ci/build-lock/fetch-pinned-sources.py'
 NGROK_RENDER = 'distribution/installer/render-headscale-ngrok.sh'
 SEAL_MANIFEST = 'distribution/image/seal-manifest.json'
+IMAGELIB = 'distribution/image/imagelib.py'
+FACTS = 'distribution/ci/vm-e2e/guest/woow-ci-facts.py'
+DEVICE_CHECK_UNIT = 'distribution/ci/vm-e2e/guest/woow-ci-device-check.service'
 T_COMP = 'test_release_components.'
 T_SEAL_ALL = 'test_image_seal.'
 T_FIRST_BOOT = 'test_image_first_boot.FirstBootTests.'
@@ -472,6 +476,71 @@ MUTATIONS = [
     ('components-fix', 'H15 says healthy on both boots whatever the boots showed', EVALUATE,
      "\"woow-mcp-edge not up and healthy on {', '.join(down)}\" if down else", "\"\" if False else",
      [T_ROWS + 'test_h15_says_where_the_edge_was_down']),
+    # golden image round 4, 2026-12-28: first boot versus unattended upgrades, the headscale origin, small gaps
+    ('gi4', 'seal leaves unattended upgrades free to run during first boot', SEAL,
+     '        self.upgrade_hold()\n', '',
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'the upgrade hold no longer waits for woow-first-boot.service', IMAGELIB,
+     "FIRST_BOOT_SERVICES = ('woow-first-boot-identity.service', 'woow-first-boot.service')",
+     "FIRST_BOOT_SERVICES = ('woow-first-boot-identity.service',)",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'needrestart may restart the first-boot units', IMAGELIB,
+     "login-check)\\\\.service)} = 0;", "login-check)\\\\.service)} = 1;",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_needrestart_reads_the_override_as_never_restart_for_the_first_boot_units_only']),
+    ('gi4', 'verify static accepts any upgrade hold text', VERIFY,
+     "if file_text(system_units / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN) != lib.UPGRADE_HOLD_TEXT]",
+     "if file_text(system_units / (unit + '.d') / lib.UPGRADE_HOLD_DROPIN) is None]",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'verify static accepts a changed needrestart override', VERIFY,
+     '    same = file_text(lib.under(ctx.root, lib.NEEDRESTART_CONF)) == lib.NEEDRESTART_TEXT\n',
+     '    same = file_text(lib.under(ctx.root, lib.NEEDRESTART_CONF)) is not None\n',
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'verify static accepts upgrade timers that are not enabled', VERIFY,
+     "lib.ssh_masked(ctx.root, timer) or not lib.exists(system_units / 'timers.target.wants' / timer)]",
+     "lib.ssh_masked(ctx.root, timer)]",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_seal_writes_the_hold_and_the_needrestart_override_and_verify_static_checks_both']),
+    ('gi4', 'verify dynamic accepts disabled upgrade timers', VERIFY,
+     "if v.get('ActiveState') != 'active' or v.get('UnitFileState') != 'enabled']",
+     "if v.get('ActiveState') != 'active']",
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_verify_dynamic_needs_the_timers_active_again_and_the_hold_loaded']),
+    ('gi4', 'verify dynamic accepts an upgrade service loaded without the hold drop-in', VERIFY,
+     " or not any(p.endswith('/' + lib.UPGRADE_HOLD_DROPIN) for p in dropins):", ':',
+     [T_SEAL_ALL + 'UpgradeHoldTests.test_verify_dynamic_needs_the_timers_active_again_and_the_hold_loaded']),
+    ('gi4', 'F17 accepts a first boot restarted during the upgrade', EVALUATE,
+     "    if not same:\n        problems.append('first boot has another invocation", "    if False:\n        problems.append('first boot has another invocation",
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_each_way_the_hold_can_fail_fails_f17']),
+    ('gi4', 'F17 accepts an upgrade that ran during first boot', EVALUATE,
+     '    if not finished or not began or began < finished:\n', '    if not finished or not began:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_each_way_the_hold_can_fail_fails_f17']),
+    ('gi4', 'F17 accepts an upgrade run that was never held', EVALUATE,
+     '    if forced and not waiting:\n', '    if False:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_each_way_the_hold_can_fail_fails_f17']),
+    ('gi4', 'the CI check mounts the results disk again when it is started again', FACTS,
+     '        if not os.path.ismount(RESULTS_MOUNT):\n', '        if True:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_the_device_hook_does_not_mount_the_results_disk_twice']),
+    ('gi4', 'the CI check started again opens a new folder on the same boot', FACTS,
+     "        if read(folder / 'boot_id').strip() == boot_id:\n", '        if False:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_a_check_started_again_on_the_same_boot_keeps_its_folder']),
+    ('gi4', 'the forced upgrade starts before first boot runs', FACTS,
+     "        if state in ('activating', 'active', 'failed'):\n", '        if True:\n',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_force_upgrade_waits_for_first_boot_then_starts_the_upgrade_without_blocking']),
+    ('gi4', 'the CI checks start while the forced upgrade runs', DEVICE_CHECK_UNIT,
+     'After=woow-ci-force-upgrade.service apt-daily.service apt-daily-upgrade.service\n', '',
+     ['test_vm_e2e_harness.UpgradeHoldTest.test_the_ci_units_force_the_upgrade_in_boot_1_and_check_after_it']),
+    ('gi4', 'headscale-mcp-admin keeps the origin of an earlier install on another port', RELEASE,
+     "        extra = ['--origin', headscale_mcp_origins(port)] if product == 'headscale' else []\n",
+     "        extra = (['--origin', headscale_mcp_origins(port)] if product == 'headscale' and not "
+     "(Path.home() / HEADSCALE_MCP_ENV).exists() else [])\n",
+     [T_COMP + 'McpInstall.test_the_headscale_origin_follows_the_port_with_and_without_earlier_settings']),
+    ('gi4', 'a local headscale origin keeps its old port', RELEASE,
+     '            origins.append(local)  # a local origin on any port', '            origins.append(origin)  # a local origin on any port',
+     [T_COMP + 'McpInstall.test_the_headscale_origin_follows_the_port_with_and_without_earlier_settings']),
+    ('gi4', 'verify does not say that a component was installed without its image (--public-images-only)', RELEASE,
+     "        elif (state or {}).get('image') == 'not-in-this-build':\n", '        elif False:\n',
+     [T_COMP + 'Verify.test_a_component_installed_without_its_image_passes_only_on_a_ci_scoped_device']),
+    ('gi4', 'a woowtechbot receipt with a base image by tag', RELEASE,
+     "r'^WTB_BASE_IMAGE=(sha256:[0-9a-f]{64})$'", "r'^WTB_BASE_IMAGE=(\\S+)$'",
+     [T_COMP + 'Installers.test_the_woowtechbot_receipt_needs_one_base_image_a_plain_version_and_a_content_id']),
     # written in two parts, so that this entry does not contain the text it undoes
     ('components-fix', 'the targeted tests may reuse the bytecode of another mutation', 'distribution/ci/build-lock/mutation-check.py',
      "[sys.executable, '-B'" + ", '-m', 'unittest'", "[sys.executable" + ", '-m', 'unittest'",

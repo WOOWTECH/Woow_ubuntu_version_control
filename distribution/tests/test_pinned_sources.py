@@ -159,6 +159,13 @@ class PinnedSources(unittest.TestCase):
         ports = {product: int(port) for product, port in re.findall(r'(?m)^\s*([a-z0-9-]+)\s+(\d+);', block[1])}
         self.assertEqual(ports, dict(release.MCP_PRODUCTS),
                          'woow-release.py MCP_PRODUCTS must install each MCP product on the port the pinned edge maps it to')
+        # headscale-mcp-admin's local origin names the port the edge passes its token URLs to, also over the settings
+        # of an earlier install on another port (its installer keeps an existing origin unless --origin replaces it)
+        stale = Path(self.tmp.name) / 'headscale-mcp-admin.env'
+        for text in ('', 'MCP_ADMIN_PORT=18509\nHEADSCALE_MCP_ALLOWED_ORIGINS=http://127.0.0.1:18509\n'):
+            stale.write_text(text)
+            self.assertEqual(release.headscale_mcp_origins(dict(release.MCP_PRODUCTS)['headscale'], stale),
+                             f"http://127.0.0.1:{ports['headscale']}")
         package = sources / 'Woow_podman_vpn_headscale_package'
         out = Path(self.tmp.name) / 'ngrok'
         rendered = subprocess.run(['bash', str(release.HEADSCALE_NGROK_RENDER), str(package),

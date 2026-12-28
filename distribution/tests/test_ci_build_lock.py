@@ -465,11 +465,14 @@ class Workflows(unittest.TestCase):
                     self.assertTrue(minutes and 0 < int(minutes[1]) <= 330, job)
 
     def test_distribution_yml_keeps_its_triggers(self):
+        # The public-hygiene change (PR #17) adds 'scripts/**' to both path lists; either form keeps the triggers,
+        # so main stays green whichever of the two lands first.
         head = self.text('distribution.yml').split('\npermissions:', 1)[0]
-        self.assertEqual(head, "name: Reproducible Ubuntu distribution\non:\n  push:\n"
-                               "    paths: ['README.md', 'distribution/**', '.github/workflows/distribution.yml']\n"
-                               "  pull_request:\n"
-                               "    paths: ['README.md', 'distribution/**', '.github/workflows/distribution.yml']")
+        forms = []
+        for scripts in ("", "'scripts/**', "):
+            paths = f"    paths: ['README.md', 'distribution/**', {scripts}'.github/workflows/distribution.yml']"
+            forms.append(f"name: Reproducible Ubuntu distribution\non:\n  push:\n{paths}\n  pull_request:\n{paths}")
+        self.assertIn(head, forms)
 
     def test_the_vendor_pin_workflow_runs_only_for_its_branch_and_keeps_nothing(self):
         text = self.text('build-lock-vendor-pins.yml')
