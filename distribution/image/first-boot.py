@@ -463,6 +463,46 @@ class FirstBoot:
         if result.returncode:
             raise Failure(f'{entry["id"]} failed (exit {result.returncode}); private log {log_path}')
 
+    def mcp_config(self, container):
+        """The text of an MCP admin's config.json (podman exec), '' when it cannot be read; never printed."""
+        result = self.runner.run(['podman', 'exec', container, 'cat', lib.MCP_ADMIN_CONFIG], check=False, capture=True)
+        return (result.stdout or '') if result.returncode == 0 else ''
+
+    def mcp_edge_tokens(self):
+        """The MCP edge's path tokens are this device's own (build component mcp-edge; idempotent).
+
+        The edge passes /<product>/private_<token>/mcp to each MCP product; the token is the product's own MCP token,
+        which its admin issues at its first start, here on the fresh volume the mcp step created. Waits until every
+        installed MCP admin has one (or was revoked on purpose), then records each as a fingerprint salted with the
+        seal record's salt, never a value: devices of one image and the build machine stay comparable (checklist
+        H15). A token equal to a build-machine token stops first boot: the product kept the build machine's volume.
+        A token still missing after the wait is recorded, and verify.py dynamic fails it."""
+        qdir = self.user_path('.config/containers/systemd')
+        if not (qdir / lib.MCP_EDGE_UNIT).is_file():
+            return {'edge': 'not-installed', 'products': {}}
+        record = self.seal.get('mcp_path_tokens') if isinstance(self.seal.get('mcp_path_tokens'), dict) else {}
+        salt = record.get('salt')
+        build = set((record.get('build_fingerprints') or {}).values()) if salt else set()
+        deadline = self.monotonic() + self.plan.get('mcp_token_wait_seconds', 600)
+        products = {}
+        for container in lib.mcp_admin_containers(qdir):
+            while True:
+                state, token = lib.mcp_token_state(self.mcp_config(container))
+                if state != 'missing' or self.monotonic() > deadline:
+                    break
+                self.sleep(5)
+            entry = {'state': state}
+            if token is not None and salt:
+                entry['fingerprint'] = lib.token_fingerprint(salt, token)
+                entry['build_value'] = entry['fingerprint'] in build
+            products[container] = entry
+        cloned = sorted(name for name, entry in products.items() if entry.get('build_value'))
+        if cloned:
+            raise Failure('the MCP token of ' + ', '.join(cloned) + ' is the build machine\'s: its volume came with the '
+                          'image. Rotate the token in the product\'s Tokens page and restart woow-first-boot.service')
+        return {'edge': 'installed', 'salted': bool(salt), 'products': products,
+                'missing': sorted(name for name, entry in products.items() if entry['state'] == 'missing')}
+
     def account_gates(self):
         written = 0
         for gate in self.plan.get('account_gated', []):
@@ -509,6 +549,11 @@ class FirstBoot:
             for number, entry in enumerate(self.plan['user_steps'], 1):
                 if entry.get('builtin') == 'device-record':
                     continue
+                if entry.get('builtin') == 'mcp-edge-tokens':
+                    results[entry['id']] = self.step('user', entry['id'], self.mcp_edge_tokens)
+                    continue
+                if entry.get('builtin'):
+                    raise Failure(f'unknown builtin first-boot step {entry["builtin"]!r}')
                 results[entry['id']] = self.step('user', entry['id'], lambda e=entry, n=number: self.release_step(e, n, address))
             self.account_gates()
             # Checked before any service starts: a failure here leaves the services off

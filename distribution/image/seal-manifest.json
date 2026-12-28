@@ -324,6 +324,16 @@
       "reason": "Copies of configuration files (for example authorized_keys or password scripts) that package installers saved during the build."
     },
     {
+      "id": "component-build-state",
+      "category": "service-secret",
+      "paths": [
+        "~/.local/state/podman-hc-watchdog/incidents",
+        "~/.local/state/podman-hc-watchdog/backup"
+      ],
+      "action": "remove",
+      "reason": "Per-machine state the build components made during the build: the health-check watchdog's incident snapshots (who was running at a socket repair, with process command lines) and its copies of replaced files. The MCP edge's rendered nginx.conf and settings, the ngrok and Apporo tunnel folders and woowtechbot's settings are removed by app-env-files and tunnels; their account services never ran."
+    },
+    {
       "id": "backup-keys-and-archives",
       "category": "service-secret",
       "paths": [

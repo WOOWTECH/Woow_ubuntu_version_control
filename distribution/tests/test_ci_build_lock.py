@@ -375,12 +375,18 @@ class PinnedSourcesFetch(unittest.TestCase):
         self.assertEqual(set(pinned_sources.FIRST_BOOT_SOURCES), edited)
         self.assertLessEqual(set(pinned_sources.FIRST_BOOT_SOURCES), set(self.release.LOCK['sources']))
         self.assertEqual(pinned_sources.REFUSED, ('Woow_podman_woowtechbot',))  # internal only, never in public CI
+        # and the sources the component steps install from: every component repository but the Cockpit (the Apporo
+        # tunnel unit is an overlay here) and woowtechbot (refused)
+        components = {spec['repo'] for spec in self.release.COMPONENTS.values()}
+        self.assertEqual(set(pinned_sources.COMPONENT_SOURCES), components - {'Woow_cockpit', 'Woow_podman_woowtechbot'})
+        self.assertEqual(pinned_sources.DEFAULT_SOURCES, pinned_sources.FIRST_BOOT_SOURCES + pinned_sources.COMPONENT_SOURCES)
+        self.assertFalse(set(pinned_sources.DEFAULT_SOURCES) & set(pinned_sources.REFUSED))
 
     def test_each_repository_is_fetched_at_the_commit_the_selected_lock_pins(self):
         code, commands, out = self.main([str(self.dest)])
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(commands), 4 * len(pinned_sources.FIRST_BOOT_SOURCES))
-        for number, repo in enumerate(pinned_sources.FIRST_BOOT_SOURCES):
+        self.assertEqual(len(commands), 4 * len(pinned_sources.DEFAULT_SOURCES))
+        for number, repo in enumerate(pinned_sources.DEFAULT_SOURCES):
             folder, commit = str(self.dest / repo), self.release.LOCK['sources'][repo]
             self.assertEqual(commands[4 * number:4 * number + 4], [
                 ['git', 'init', '-q', folder],

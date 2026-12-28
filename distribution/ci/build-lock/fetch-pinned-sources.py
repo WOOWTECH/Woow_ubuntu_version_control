@@ -10,6 +10,9 @@ these checkouts; distribution.yml and the mutation check fetch them with this sc
 
     python3 -I distribution/ci/build-lock/fetch-pinned-sources.py DEST [REPOSITORY ...]
 
+Without REPOSITORY: the sources patch_first_boot edits and the ones woow-release.py components installs from
+(the MCP edge, the health-check watchdog and the Headscale package of the ngrok channel).
+
 The lock is the one woow-release.py installs (its RELEASE). Each repository is public and fetched at the commit the
 lock pins (git fetch --depth 1 of that commit from github.com/WOOWTECH, three tries) into DEST/<repository>; HEAD
 must then be that commit. DEST must be new or empty. Nothing else is read or written.
@@ -26,6 +29,11 @@ INSTALLER = REPO / 'distribution/installer/woow-release.py'
 # The repositories patch_first_boot edits (a test compares this list with the function itself).
 FIRST_BOOT_SOURCES = ('Woow_podman_nextcloud', 'Woow_podman_opendesign', 'Woow_podman_code_server_package',
                       'Woow_podman_omnigent_package', 'Woow_podman_odoo', 'Woow_podman_emqx', 'Woow_podman_hermes')
+# The repositories whose pinned installers and templates woow-release.py components runs (test_pinned_sources renders
+# and installs from them). Not Woow_cockpit (the Apporo tunnel unit is an overlay of this repository) and never
+# woowtechbot (REFUSED).
+COMPONENT_SOURCES = ('Woow_podman_mcp_edge', 'Woow_podman_hc_watchdog', 'Woow_podman_vpn_headscale_package')
+DEFAULT_SOURCES = FIRST_BOOT_SOURCES + COMPONENT_SOURCES
 # Internal only: never fetched or built in public CI.
 REFUSED = ('Woow_podman_woowtechbot',)
 URL = 'https://github.com/WOOWTECH/{}.git'
@@ -71,9 +79,10 @@ def fetch(dest, repo, commit):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('dest', type=Path, help='a new or empty folder; each repository goes to DEST/<repository>')
-    parser.add_argument('repositories', nargs='*', help='default: the repositories patch_first_boot edits')
+    parser.add_argument('repositories', nargs='*',
+                        help='default: the repositories patch_first_boot edits and the component steps install from')
     args = parser.parse_args(argv)
-    repositories = args.repositories or list(FIRST_BOOT_SOURCES)
+    repositories = args.repositories or list(DEFAULT_SOURCES)
     release, lock = selected_lock()
     refused = [r for r in repositories if r in REFUSED or r not in lock['sources']]
     if refused:

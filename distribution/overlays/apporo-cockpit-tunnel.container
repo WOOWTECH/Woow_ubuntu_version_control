@@ -1,0 +1,35 @@
+# apporo-cockpit-tunnel: the Cloudflare Tunnel connector of the Apporo ingress, account-gated.
+#
+# Reviewed unit of woow-release.py components (apporo-ingress): the reference machine's connector has no
+# upstream template, so this file is the unit, equal to the reference machine's apart from these comments,
+# the description and the image name (the same locked image, by its deployment reference). It runs cloudflared
+# from the locked woow-cf-tunnel image (Woow_cloudflare_tunnel_webgui) and reads the token of this device's
+# own Apporo tunnel identity from ~/.config/apporo-cockpit-tunnel/token (mode 0600), which no image carries.
+# Its account gate (10-woow-account-gate.conf) keeps it off until the token is there and the marker
+# ~/.config/woow-image/accounts/apporo-tunnel.ready exists. The Apporo PWA it serves is installed per device
+# with distribution/installer/parallel-ingress.py.
+[Unit]
+Description=Apporo ingress tunnel connector (cloudflared)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=@@IMAGE@@
+Pull=never
+ContainerName=apporo-cockpit-tunnel
+Network=host
+User=0
+PodmanArgs=--entrypoint=/usr/local/bin/cloudflared --health-cmd=none
+Exec=tunnel --no-autoupdate --metrics 127.0.0.1:20242 run --token-file /run/apporo-tunnel-token
+Volume=%h/.config/apporo-cockpit-tunnel/token:/run/apporo-tunnel-token:ro
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=all
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=90
+
+[Install]
+WantedBy=default.target

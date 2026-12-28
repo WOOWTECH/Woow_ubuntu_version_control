@@ -61,6 +61,22 @@ CHUNK = 16 * 1024 * 1024
 MIN_OUTPUT_FREE_GIB = 64
 INTERNAL_ONLY = ('Contains woowtechbot with Google Antigravity: internal use only until Google agrees '
                  'to wider distribution. Never publish or hand this image to customers.')
+# Every image is kept internal (internal_only stays true): without woowtechbot the open release blockers of
+# seal-manifest.json (snapd device identity) still stop an external release.
+INTERNAL_ONLY_WITHOUT_COMPONENTS = ('Internal image: it contains no internal-only component, but the open release '
+                                    'blockers (seal-manifest.json open_release_blockers) stop an external release '
+                                    'until they are closed and the owner approves one.')
+
+
+def internal_only_mark(record):
+    """The INTERNAL-ONLY line capture and flash print for a seal record or image manifest, or None.
+
+    build.py marks an image that contains an internal-only component (woowtechbot, Google Antigravity terms) in
+    image.json; seal.py copies the mark into the seal record and capture.py into the image manifest."""
+    components = [str(c) for c in (record or {}).get('internal_only_components') or []]
+    if not components:
+        return None
+    return ('INTERNAL-ONLY: this image contains ' + ', '.join(components) + '. ' + INTERNAL_ONLY)
 CAPTURE_METHOD = 'filesystem-aware: e2image -ra for ext4 (free blocks as zeros), zeros outside partitions, GPT copied'
 
 GPT_SIGNATURE = b'EFI PART'
@@ -732,7 +748,10 @@ def write_sidecars(output, raw_sha256, raw_bytes, seal_bytes=None, seal=None, le
                 'seal_state': (seal or {}).get('state'), 'started_since_seal_checked': bool(start_checked),
                 'canary_checked': bool(canary_checked), 'canary_found': False if canary_checked else None,
                 'canary': {'needle_reversed': canary['needle_reversed']} if canary else None,
-                'created_utc': lib.utc_now(), 'internal_only': True, 'internal_only_reason': INTERNAL_ONLY,
+                'created_utc': lib.utc_now(), 'internal_only': True,
+                'internal_only_components': list((seal or {}).get('internal_only_components') or []),
+                'internal_only_reason': INTERNAL_ONLY if (seal or {}).get('internal_only_components') else
+                INTERNAL_ONLY_WITHOUT_COMPONENTS,
                 'seal_record_sha256': lib.sha256_bytes(seal_bytes) if seal_bytes else None,
                 'release': (seal or {}).get('release'), 'repo_commit': (seal or {}).get('repo_commit'),
                 'lock_sha256': (seal or {}).get('lock_sha256'),
@@ -870,7 +889,8 @@ def verify_image(image, manifest=None, work_dir=None, runner=None, reserve=VERIF
     return {'image': image.name, 'passed': not problems, 'problems': problems, 'canary_absent': canary_absent,
             'disk_checked': disk['checked'], 'seal_state': disk['state'], 'started_since_seal': started,
             'boot_traces': disk['traces'], 'capture_method': manifest.get('capture_method'),
-            'internal_only': manifest.get('internal_only', True), 'release': manifest.get('release'),
+            'internal_only': manifest.get('internal_only', True),
+            'internal_only_components': manifest.get('internal_only_components') or [], 'release': manifest.get('release'),
             'ci_scope': manifest.get('ci_scope')}
 
 
@@ -964,6 +984,8 @@ def main(argv=None):
                 if needle is None and not args.allow_no_canary:
                     raise lib.Refusal('The seal record has no build canary, so the copy cannot be proven free of deleted '
                                       'build data. Rebuild with the plant-canary step (lab only: --allow-no-canary).')
+                if internal_only_mark(seal):
+                    print(internal_only_mark(seal), file=sys.stderr)
                 if args.dry_run:
                     print(json.dumps({'would_capture': facts['device'], 'size_bytes': plan['size'],
                                       'release': seal.get('release'), 'output': str(args.output),
@@ -978,11 +1000,15 @@ def main(argv=None):
                 os.close(claim)
             print(json.dumps(write_sidecars(args.output, raw_sha, raw_bytes, seal_bytes, seal, args.level, plan,
                                             canary_checked=needle is not None, start_checked=True), indent=2))
+            if internal_only_mark(seal):
+                print(internal_only_mark(seal), file=sys.stderr)
             return 0
         if args.confirm_erase != args.device:
             raise lib.Refusal('--confirm-erase must repeat the exact --device path.')
         manifest = lib.load_json(manifest_path(args.image))
         refuse_ci_scoped(manifest, args.ci_throwaway_vm)
+        if internal_only_mark(manifest):
+            print(internal_only_mark(manifest), file=sys.stderr)
         if facts['size_bytes'] is not None and facts['size_bytes'] < manifest['raw_bytes']:
             raise lib.Refusal('The target disk is smaller than the image.')
         if lib.sha256_file(args.image) != manifest['compressed_sha256']:

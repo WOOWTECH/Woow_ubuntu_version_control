@@ -2,10 +2,13 @@ name: Golden image VM end-to-end
 # Runs the golden-image pipeline for real, in virtual machines on a throwaway GitHub-hosted
 # runner: build machine (Ubuntu 24.04 cloud image turned into a desktop install), build.py,
 # seal.py, capture.py, verify.py, flash, first boot of a device VM, reboot. Public sources
-# only; credentials are generated in the job; no disk image is uploaded.
+# only; credentials are generated in the job; no disk image is uploaded. Stage 2 also installs
+# the build components that need no private image (mcp-edge, hc-watchdog, headscale-ngrok and the
+# Apporo tunnel, both account-gated); the internal-only component is never built or pulled here.
+# The mutation check undoes each change of the component steps in a scratch copy: its tests must fail.
 on:
   push:
-    branches: [feat/golden-image-vm-e2e-20261227]
+    branches: [feat/component-steps-20261228]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,6 +29,18 @@ jobs:
         run: shellcheck -S style -x distribution/ci/vm-e2e/*.sh distribution/ci/vm-e2e/guest/*.sh
       - name: Unit tests of the harness and the CI-only build scope
         run: python3 -m unittest -v distribution.tests.test_vm_e2e_harness distribution.tests.test_image_build_ci_scope
+  mutation-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: The sources the selected lock pins that the overlays and component steps edit (public, at the locked commits)
+        run: |
+          python3 -I distribution/ci/build-lock/fetch-pinned-sources.py "$RUNNER_TEMP/pinned-sources"
+          echo "WOOW_PINNED_SOURCES=$RUNNER_TEMP/pinned-sources" >> "$GITHUB_ENV"
+          echo "WOOW_REQUIRE_PINNED_SOURCES=1" >> "$GITHUB_ENV"
+      - name: Undo each change in a scratch copy; its tests must fail
+        run: python3 -I distribution/ci/build-lock/mutation-check.py
   vm-e2e:
     needs: harness-checks
     runs-on: ubuntu-24.04
@@ -33,9 +48,11 @@ jobs:
     name: vm-e2e (stage ${{ matrix.stage }})
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         # 1: platform, remote access, native Pi Agent, Cockpit. 2: plus the packages whose images
-        # are all public (EMQX, n8n, code-server), pulled by digest, with their smoke tests.
+        # are all public (EMQX, n8n, code-server), pulled by digest, with their smoke tests, and the
+        # build components mcp-edge, hc-watchdog, headscale-ngrok and the Apporo ingress (gated).
         stage: [1, 2]
     env:
       VME2E_STAGE: ${{ matrix.stage }}

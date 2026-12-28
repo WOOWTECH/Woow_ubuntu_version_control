@@ -75,6 +75,21 @@ HTTP_PACKAGES = {'ha': 'homeassistant', 'emqx': 'emqx', 'n8n': 'n8n', 'nextcloud
                  'litellm': 'litellm'}
 # outside_ci_scope of podman-secrets-created on a device whose CI scope installs no application
 NO_APPLICATION = 'every application'
+# Build components (build-plan steps component-<name>, woow-release.py components). Each is checked when the build
+# record says its step is done; a step outside the CI scope of a CI-scoped image is not checked; any other state
+# fails (a shippable image has every component; woowtechbot's step is done also when the materials left it out).
+COMPONENT_STEPS = ('component-mcp-edge', 'component-hc-watchdog', 'component-headscale-ngrok',
+                   'component-apporo-ingress', 'component-woowtechbot')
+WATCHDOG_UNITS = {'podman-hc-watchdog.timer': 'timers.target.wants', 'podman-hc-watchdog.path': 'default.target.wants'}
+WATCHDOG_PROGRAM = '.local/bin/podman-hc-watchdog'
+# account-gated units of the build components: (component step, Quadlet, gate id in first-boot-plan.json)
+GATED_COMPONENTS = (('component-headscale-ngrok', 'headscale-ngrok.container', 'headscale-ngrok'),
+                    ('component-apporo-ingress', 'apporo-cockpit-tunnel.container', 'apporo-tunnel'))
+WOOWTECHBOT_UNIT = 'woowtechbot.container'
+# outside_ci_scope of component-mcp-edge-tokens on a CI device: no CI scope installs an MCP product
+NO_MCP_PRODUCT = 'MCP products (private images)'
+# woow-release.py's record of the components step, below the service account's home
+COMPONENTS_RECORD = '.local/state/woow-release/{release}/components.json'
 
 
 class Report:
@@ -415,6 +430,102 @@ def podman_secret_count(ctx):
     return count
 
 
+def build_record(ctx):
+    """build.py's build record in the tree ({} when it is missing or not an object)."""
+    path = lib.under(ctx.root, lib.SYSTEM_STATE + '/build-record.json')
+    try:
+        data = lib.load_json(path) if path.is_file() and not path.is_symlink() else {}
+    except (ValueError, OSError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def component_steps(ctx):
+    """{step: what the build record says} for the build components ('done', 'outside-ci-scope', ...)."""
+    steps = build_record(ctx).get('steps')
+    steps = steps if isinstance(steps, dict) else {}
+    return {step: steps.get(step, 'not in the build record') for step in COMPONENT_STEPS}
+
+
+def component_record(ctx):
+    """woow-release.py's record of the components step in the tree ({} when there is none)."""
+    release = image_record(ctx).get('release') or ctx.seal.get('release')
+    if not (isinstance(release, str) and re.fullmatch(r'[0-9A-Za-z][-0-9A-Za-z._]*', release)):
+        return {}
+    path = ctx.home / COMPONENTS_RECORD.format(release=release)
+    try:
+        data = lib.load_json(path) if path.is_file() and not path.is_symlink() else {}
+    except (ValueError, OSError):
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def unit_text(path):
+    try:
+        return Path(path).read_text(errors='replace') if Path(path).is_file() and not Path(path).is_symlink() else None
+    except OSError:
+        return None
+
+
+def pinned(text):
+    """True for a Quadlet text with exactly one Image= and Pull=never."""
+    return bool(text) and len(re.findall(r'^Image=.+$', text, re.M)) == 1 and re.findall(r'^Pull=(.+)$', text, re.M) == ['never']
+
+
+def component_checks_static(ctx, report):
+    """The build components in a sealed tree: what each one installed is there, pinned, enabled or gated, and the
+    INTERNAL-ONLY mark agrees with woowtechbot being in the image. A component step that is not done fails, except
+    a step outside the CI scope of a CI-scoped image, which is not checked here."""
+    steps = component_steps(ctx)
+    scoped = bool(image_record(ctx).get('ci_scope') or ctx.seal.get('ci_scope'))
+    qdir = ctx.home / '.config/containers/systemd'
+    units = ctx.home / '.config/systemd/user'
+    for step, state in steps.items():
+        if state != 'done' and not (scoped and state == 'outside-ci-scope'):
+            report.add('build-step:' + step, 'fail', f'the build record says {state!r}: the image lacks this build component')
+    if steps['component-hc-watchdog'] == 'done':
+        missing = [ctx.rel(units / unit) for unit in (*WATCHDOG_UNITS, 'podman-hc-watchdog.service')
+                   if not (units / unit).is_file()]
+        missing += [ctx.rel(ctx.home / WATCHDOG_PROGRAM)] if not (ctx.home / WATCHDOG_PROGRAM).is_file() else []
+        disabled = [unit for unit, target in WATCHDOG_UNITS.items() if not lib.exists(units / target / unit)]
+        report.ok('component-hc-watchdog', not missing and not disabled,
+                  ('missing ' + ', '.join(missing) + '; ' if missing else '') +
+                  ('not enabled: ' + ', '.join(disabled) if disabled else 'timer and path unit enabled, never gated'))
+    if steps['component-mcp-edge'] == 'done':
+        text = unit_text(qdir / lib.MCP_EDGE_UNIT)
+        report.ok('component-mcp-edge', pinned(text),
+                  'the edge runs its locked image (Pull=never); seal removed its rendered nginx.conf and settings, first '
+                  'boot renders them again' if pinned(text) else f'{lib.MCP_EDGE_UNIT} missing or not pinned (Pull=never)')
+    gated = [(step, unit, gate) for step, unit, gate in GATED_COMPONENTS if steps[step] == 'done']
+    if gated:
+        problems = []
+        for step, unit, gate in gated:
+            service = unit.removesuffix('.container') + '.service'
+            dropin = units / (service + '.d') / lib.ACCOUNT_DROPIN
+            if not pinned(unit_text(qdir / unit)):
+                problems.append(f'{unit} missing or not pinned (Pull=never)')
+            if gate + '.ready' not in (unit_text(dropin) or ''):
+                problems.append(f'{service}: no account gate naming {gate}.ready')
+        report.ok('component-account-gated', not problems, '; '.join(problems) if problems else
+                  ', '.join(f"{unit.removesuffix('.container')}.service (gate {gate})" for _, unit, gate in gated) +
+                  ': installed, account-gated; they start only on a device with its own account and .ready marker')
+    if steps['component-woowtechbot'] == 'done':
+        marked = 'woowtechbot' in (image_record(ctx).get('internal_only_components') or [])
+        sealed = 'woowtechbot' in (ctx.seal.get('internal_only_components') or [])
+        unit = (qdir / WOOWTECHBOT_UNIT).is_file()
+        consistent = marked == sealed == unit and bool(ctx.seal.get('internal_only')) == marked
+        report.ok('component-woowtechbot', consistent,
+                  ('INTERNAL-ONLY: the image contains woowtechbot (Google Antigravity terms); never publish it or hand '
+                   'it to customers' if marked else 'not in this image: the materials did not include its image')
+                  if consistent else f'image.json says {marked}, the seal record {sealed}, the Quadlet is '
+                  f'{"there" if unit else "missing"}: the INTERNAL-ONLY mark must agree with the image')
+    tokens = ctx.seal.get('mcp_path_tokens') if isinstance(ctx.seal.get('mcp_path_tokens'), dict) else {}
+    salted = bool(re.fullmatch('[0-9a-f]{32}', str(tokens.get('salt', ''))))
+    report.ok('mcp-path-token-record', salted,
+              f"salt and {len(tokens.get('build_fingerprints') or {})} build-machine MCP token fingerprints recorded "
+              '(never values)' if salted else 'the seal record has no MCP path token salt: rebuild with this seal.py')
+
+
 def static_checks(ctx):
     report = Report('static')
     seal = ctx.seal
@@ -541,6 +652,7 @@ def static_checks(ctx):
         if not (base / (gate['unit'] + '.d') / lib.ACCOUNT_DROPIN).is_file():
             account_missing.append(gate['unit'])
     report.ok('account-gates', not account_missing, ', '.join(account_missing))
+    component_checks_static(ctx, report)
 
     index = ctx.home / '.local/share/containers/storage/overlay-images/images.json'
     present = {i['id'] for i in json.loads(index.read_text())} if index.is_file() else set()
@@ -745,6 +857,107 @@ def ci_scope_check(ctx, report, scope):
                    'and the first-boot plan do not name the same one: every check applies')
 
 
+def user_unit_state(ctx, unit):
+    """(ActiveState, ConditionResult) of a user unit of the service account."""
+    shown = ctx.as_user(['systemctl', '--user', 'show', '--property=ActiveState', '--property=ConditionResult', unit])
+    values = dict(line.partition('=')[::2] for line in (shown.stdout or '').splitlines() if '=' in line)
+    return values.get('ActiveState', ''), values.get('ConditionResult', '')
+
+
+def mcp_tokens_now(ctx):
+    """{container: (state, token)} of the MCP admins installed on the device (tokens stay in memory only)."""
+    found = {}
+    for container in lib.mcp_admin_containers(ctx.home / '.config/containers/systemd'):
+        read = ctx.as_user(['podman', 'exec', container, 'cat', lib.MCP_ADMIN_CONFIG])
+        found[container] = lib.mcp_token_state(read.stdout if read.returncode == 0 else '')
+    return found
+
+
+def component_checks_dynamic(ctx, report, scope):
+    """The build components on a device after its first boot: the watchdog's timer and path unit active, the MCP
+    edge's path tokens are this device's own (present, never a build-machine value), the account-gated units off
+    with the reason named, woowtechbot there exactly when the image says it is (INTERNAL-ONLY)."""
+    steps = component_steps(ctx)
+    qdir = ctx.home / '.config/containers/systemd'
+    for step, state in steps.items():
+        if state != 'done' and not (scope is not None and state == 'outside-ci-scope'):
+            report.add('build-step:' + step, 'fail', f'the build record says {state!r}: the image lacks this build component')
+    if steps['component-hc-watchdog'] == 'done':
+        states = {unit: user_unit_state(ctx, unit)[0] for unit in WATCHDOG_UNITS}
+        report.ok('component-hc-watchdog', all(s == 'active' for s in states.values()),
+                  ', '.join(f'{unit} {state or "unknown"}' for unit, state in states.items()))
+    if steps['component-mcp-edge'] == 'done':
+        tokens = ctx.seal.get('mcp_path_tokens') if isinstance(ctx.seal.get('mcp_path_tokens'), dict) else {}
+        salt = tokens.get('salt')
+        build = set((tokens.get('build_fingerprints') or {}).values())
+        marker = ctx.home / lib.USER_STEPS / 'mcp-edge-tokens.json'
+        try:
+            recorded = lib.load_json(marker).get('products', {}) if marker.is_file() else None
+        except (ValueError, OSError, AttributeError):
+            recorded = None
+        now = mcp_tokens_now(ctx)
+        problems = [] if salt else ['the seal record has no MCP path token salt']
+        if recorded is None:
+            problems.append('first boot did not record the step mcp-edge-tokens')
+        rotated = []
+        for container, (state, token) in sorted(now.items()):
+            if state == 'missing':
+                problems.append(f'{container} has no MCP token')
+            elif token is not None and salt:
+                fingerprint = lib.token_fingerprint(salt, token)
+                if fingerprint in build:
+                    problems.append(f'{container}: the MCP token is the build machine\'s')
+                elif (recorded or {}).get(container, {}).get('fingerprint') not in (None, fingerprint):
+                    rotated.append(container)  # rotated on the device since first boot: still its own
+        if not now and scope is not None:
+            # every CI scope leaves the MCP products out (private images); a shippable image has all nine
+            report.ok('component-mcp-edge-tokens', not problems, '; '.join(problems) or
+                      'the edge is installed; this CI scope has no MCP product, so there is no path token to pass',
+                      outside_ci_scope=[NO_MCP_PRODUCT])
+        elif not now:
+            report.add('component-mcp-edge-tokens', 'fail', '; '.join(['no MCP product is installed: the edge has '
+                                                                     'nothing to pass', *problems]))
+        else:
+            report.ok('component-mcp-edge-tokens', not problems, '; '.join(problems) or
+                      f'{len(now)} MCP products, each with its own token issued on this device (salted fingerprints, '
+                      'none from the build machine)' + ('; rotated since first boot: ' + ', '.join(rotated)
+                                                         if rotated else ''))
+    gated = [(step, unit, gate) for step, unit, gate in GATED_COMPONENTS if steps[step] == 'done']
+    if gated:
+        record = component_record(ctx)
+        problems, details, outside = [], [], []
+        for step, unit, gate in gated:
+            service = unit.removesuffix('.container') + '.service'
+            entry = next((g for g in ctx.plan.get('account_gated', []) if g.get('id') == gate), {})
+            ready = (ctx.home / lib.ACCOUNT_MARKERS / (gate + '.ready')).is_file()
+            active, condition = user_unit_state(ctx, service)
+            if not (qdir / unit).is_file():
+                problems.append(f'{unit} is not installed')
+            elif ready and active != 'active':
+                problems.append(f'{service}: its account is set up ({gate}.ready) but it is {active or "unknown"}')
+            elif not ready and active in ('active', 'activating'):
+                problems.append(f'{service} runs without its account ({gate}.ready is missing)')
+            else:
+                details.append(f'{service} {active or "unknown"}' + ('' if ready else
+                               f" (condition {condition or 'not checked'}): waits for {entry.get('account', 'its account')}; "
+                               f'create ~/{lib.ACCOUNT_MARKERS}/{gate}.ready after configuring it, then start it'))
+            component = step.removeprefix('component-')
+            if (record.get(component) or {}).get('image') == 'not-in-this-build':
+                outside.append(f'{unit.removesuffix(".container")} image (private material)')
+        extra = {'outside_ci_scope': outside} if outside and scope is not None else {}
+        if outside and scope is None:
+            problems.append('images not in this build: ' + ', '.join(outside))
+        report.ok('component-account-gated', not problems, '; '.join(problems + details), **extra)
+    if steps['component-woowtechbot'] == 'done':
+        marked = 'woowtechbot' in (image_record(ctx).get('internal_only_components') or [])
+        unit = (qdir / WOOWTECHBOT_UNIT).is_file()
+        report.ok('component-woowtechbot', marked == unit,
+                  ('INTERNAL-ONLY device: woowtechbot runs here (Google Antigravity terms)' if marked else
+                   'not on this device: the image does not contain woowtechbot') if marked == unit else
+                  f'image.json says woowtechbot {"is" if marked else "is not"} in the image, the Quadlet is '
+                  f'{"there" if unit else "missing"}')
+
+
 def dynamic_checks(ctx, http=http_status, port_open=None):
     report = Report('dynamic')
     seal = ctx.seal
@@ -853,6 +1066,7 @@ def dynamic_checks(ctx, http=http_status, port_open=None):
     report.ok('containers-running', not not_running, ', '.join(not_running))
     report.ok('containers-healthy', not unhealthy, ', '.join(unhealthy))
     report.ok('account-services-off', not gated_running, ', '.join(gated_running))
+    component_checks_dynamic(ctx, report, scope)
     failed = ctx.as_user(['systemctl', '--user', '--failed', '--plain', '--no-legend'])
     names = [line.split()[0] for line in (failed.stdout or '').splitlines() if line.strip()]
     report.ok('no-failed-user-units', failed.returncode == 0 and not names, ', '.join(names))

@@ -20,7 +20,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / 'distribution/ci/vm-e2e'
 WORKFLOW = ROOT / '.github/workflows/golden-image-vm-e2e.yml'
-BRANCH = 'feat/golden-image-vm-e2e-20261227'
+BRANCH = 'feat/component-steps-20261228'
 
 
 def load(name, path):
@@ -57,19 +57,29 @@ def env_facts(machine, **extra):
     return files
 
 
-STAND_INS = {'headscale-ngrok.service': 'user', 'cockpit-apporo-pi-public.service': 'system'}
+# device.sh: the CI-only stand-ins carry the names of gated units no scope installs (stage 2 installs headscale-ngrok
+# and apporo-cockpit-tunnel for real)
+STAND_INS = {'woow-pi-vpn-proxy.service': 'user', 'cockpit-apporo-pi-public.service': 'system'}
+# the gated units stage 2 installs for real: loaded from the Quadlet generator, gated, never started in CI
+STAGE2_GATED = ('headscale-ngrok.service', 'apporo-cockpit-tunnel.service')
 PLAN_GATES = (('headscale-ngrok', 'user', 'headscale-ngrok.service'), ('apporo-tunnel', 'user', 'apporo-cockpit-tunnel.service'),
               ('piweb-public', 'system', 'woowtech-piweb-gateway-public.service'),
               ('piweb-vpn', 'user', 'woow-pi-vpn-proxy.service'), ('apporo-pi-public', 'system', 'cockpit-apporo-pi-public.service'))
 
 
-def gate_rows(boot):
-    """gate_tests output: the two CI stand-ins loaded (functional on boot 1), the other gated units not installed."""
+def gate_rows(boot, stage=1):
+    """gate_tests output: the two CI stand-ins loaded (functional on boot 1), the other gated units not installed,
+    except the ones stage 2 installs for real (loaded, gated, not started)."""
     rows = []
     for ident, scope, unit in PLAN_GATES:
         row = {'id': ident, 'scope': scope, 'unit': unit, 'dropins': ['10-woow-account-gate.conf'],
                'gate_condition_names_marker': True, 'load_state': 'not-found', 'active_state': 'inactive',
                'stand_in': False, 'fragment_path': None, 'drop_in_paths': [], 'marker_present': False}
+        if stage == 2 and unit in STAGE2_GATED:
+            row.update(load_state='loaded', fragment_path=f'/run/user/1000/systemd/generator/{unit}',
+                       drop_in_paths=[f'/home/woow/.config/systemd/user/{unit}.d/10-woow-account-gate.conf'],
+                       at_boot={'condition': 'no', 'active': 'inactive', 'condition_checked': False,
+                                'unit_file_state': 'generated'})
         if unit in STAND_INS:
             folder = ('/home/woow/.config/systemd/user/' if scope == 'user' else '/etc/systemd/system/') + unit + '.d/'
             row.update(load_state='loaded', stand_in=True,
@@ -101,11 +111,19 @@ def dynamic_checks(stage=1):
                                                             'first boot creates no service secret'),
                     outside_ci_scope=['every application']) if stage == 1 else
                check('podman-secrets-created', 'pass', '2 secrets'))
-    return [check('ci-scoped-image', 'warn', f'flashed from an image built with build.py --ci-scope stage{stage} ...'),
-            check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
-            check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'), secrets,
-            dict(check('http-entry-points', 'pass', f'not asked, outside CI scope stage{stage}: ' + ', '.join(OUTSIDE[stage])),
-                 outside_ci_scope=list(OUTSIDE[stage]))]
+    checks = [check('ci-scoped-image', 'warn', f'flashed from an image built with build.py --ci-scope stage{stage} ...'),
+              check('root-fills-disk'), check('no-image-pulled'), check('seal-state-booted'), check('ssh-masked'),
+              check('no-ssh-listener'), check('machine-id-new'), check('no-build-address'), secrets,
+              dict(check('http-entry-points', 'pass', f'not asked, outside CI scope stage{stage}: ' + ', '.join(OUTSIDE[stage])),
+                   outside_ci_scope=list(OUTSIDE[stage]))]
+    if stage == 2:  # the build components of stage 2 (verify.py component checks)
+        checks += [check('component-hc-watchdog', 'pass', 'podman-hc-watchdog.timer active, podman-hc-watchdog.path active'),
+                   dict(check('component-mcp-edge-tokens', 'pass', 'the edge is installed; this CI scope has no MCP product'),
+                        outside_ci_scope=['MCP products (private images)']),
+                   dict(check('component-account-gated', 'pass', 'headscale-ngrok.service inactive (condition no): waits '
+                              'for ...; apporo-cockpit-tunnel.service inactive (condition no): waits for ...'),
+                        outside_ci_scope=['apporo-cockpit-tunnel image (private material)'])]
+    return checks
 
 
 def nodejs_facts(version='20.20.2-1nodesource1', node='v20.20.2'):
@@ -283,9 +301,15 @@ def stage2_results(folder):
     def running(names, status='Up 5 minutes (healthy)'):
         return [{'name': n, 'state': 'running', 'status': status} for n in ('woow-cockpit-pwa', *names)]
 
-    edit('build-record.json', lambda d: d.update(ci_scope='stage2'))
+    components = ('mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress')
+    edit('build-record.json', lambda d: d.update(ci_scope='stage2', steps=dict(
+        d['steps'], **{'component-' + c: 'done' for c in components}, **{'component-woowtechbot': 'outside-ci-scope'})))
     edit('image-manifest.json', lambda d: d.update(ci_scope='stage2'))
-    edit('build-checks-vm.json', lambda d: d.update(B5_containers=[[n, 'Up 4 minutes (healthy)'] for n in STAGE2_CONTAINERS]))
+    edit('build-checks-vm.json', lambda d: d.update(B5_containers=[[n, 'Up 4 minutes (healthy)'] for n in
+                                                                   (*STAGE2_CONTAINERS, 'woow-mcp-edge')]))
+    edit('verify-static.json', lambda d: d['output']['checks'].extend(
+        [check('component-mcp-edge'), check('component-hc-watchdog'), check('component-account-gated'),
+         check('component-woowtechbot', 'pass', 'not in this image'), check('mcp-path-token-record')]))
     n8n_env = {'.config/n8n/n8n.env': {'HOST_BIND': ('bind',), 'EXECUTIONS_MODE': ('queue',)}}
     edit('build-facts.json', lambda d: d.update(podman_secret_sha256={'n8n-encryption-key': 'build-1', 'woow-emqx-dashboard-password': 'build-2'},
                                                 env_values=env_facts('build', **n8n_env),
@@ -297,14 +321,16 @@ def stage2_results(folder):
                           secret_files_sha256={'.config/woow-release/piweb.env': 's-device', '.config/n8n/n8n.env': 'n8n-env'},
                           podman_secret_names=['n8n-encryption-key', 'woow-emqx-dashboard-password'],
                           podman_secret_sha256={'n8n-encryption-key': 'dev-1', 'woow-emqx-dashboard-password': 'dev-2'},
-                          containers=running(STAGE2_CONTAINERS))
+                          containers=running((*STAGE2_CONTAINERS, 'woow-mcp-edge')))
+        d['gates'] = gate_rows(1, stage=2)
         d['smoke'] = {'apps': ['emqx', 'n8n', 'woow-code-server'], 'exit_code': 0,
                       'results': {'emqx': {'exit_code': 0}, 'n8n': {'exit_code': 0}, 'woow-code-server': {'exit_code': 0}},
                       'checks': {'emqx': 'PASS A1 emqx.service is active\nPASS A4 dashboard login',
                                  'n8n': 'ok n8n.service is active', 'woow-code-server': 'PASS  GET /healthz -> 200'}}
     edit('device/boot1/device.json', device1)
     def device2(d):
-        d['facts'].update(containers=running(STAGE2_CONTAINERS))
+        d['facts'].update(containers=running((*STAGE2_CONTAINERS, 'woow-mcp-edge')))
+        d['gates'] = gate_rows(2, stage=2)
         d['pam_scope'], d['password_change'] = pam_results(2)
     edit('device/boot2/device.json', device2)
     for boot in ('boot1', 'boot2'):
@@ -360,13 +386,16 @@ class Stage2Test(unittest.TestCase):
             self.assertEqual(rows['H3']['result'], 'partial')
 
     def test_an_entry_point_of_a_stage2_package_is_not_excused(self):
+        def entry_points(data):
+            return next(c for c in data['output']['checks'] if c['name'] == 'http-entry-points')
+
         def n8n_down(data):
             data['exit_code'], data['output']['passed'] = 1, False
-            data['output']['checks'][-1].update(status='fail', detail='n8n=URLError; not asked, outside CI scope '
-                                                                      'stage2: ha, nextcloud, odoo, litellm')
+            entry_points(data).update(status='fail', detail='n8n=URLError; not asked, outside CI scope '
+                                                            'stage2: ha, nextcloud, odoo, litellm')
 
         def emqx_left_out(data):  # verify.py leaving out an application of the stage is no excuse either
-            data['output']['checks'][-1]['outside_ci_scope'] = ['ha', 'emqx', 'nextcloud', 'odoo', 'litellm']
+            entry_points(data)['outside_ci_scope'] = ['ha', 'emqx', 'nextcloud', 'odoo', 'litellm']
 
         for change in (n8n_down, emqx_left_out):
             with self.subTest(change.__name__), tempfile.TemporaryDirectory() as folder:
@@ -780,6 +809,82 @@ class EvaluateTest(unittest.TestCase):
                 self.assertEqual(evaluate.main([folder, '--commit', 'c0ffee']), 1)
 
 
+class ComponentRowsTest(unittest.TestCase):
+    """B11-B15, H15 and H20: the build components stage 2 installs, checked by verify.py on both boots."""
+
+    def rows(self, folder, stage=2):
+        checklist = evaluate.evaluate(folder, commit='c0ffee', stage=stage)
+        return checklist, {r['id']: r for r in checklist.rows}
+
+    def test_stage2_rows_of_the_components(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            checklist, rows = self.rows(folder)
+            self.assertEqual(checklist.failing(), [])
+            expected = {'B11': 'partial', 'B12': 'pass', 'B13': 'partial', 'B14': 'partial', 'B15': 'not-covered',
+                        'H15': 'partial', 'H20': 'pass'}
+            self.assertEqual({k: rows[k]['result'] for k in expected}, expected)
+            self.assertIn('the token URLs pass to the MCP products', rows['B11']['detail'])
+            self.assertIn('the tunnel image is private material', rows['B14']['detail'])
+            self.assertIn('internal-only image', rows['B15']['detail'])
+            self.assertIn('apporo-cockpit-tunnel is installed account-gated (B14)', rows['H16']['detail'])
+            self.assertIn('account-gated units installed in stage 2: apporo-cockpit-tunnel.service, '
+                          'headscale-ngrok.service', rows['F12']['detail'])
+            self.assertEqual(rows['F7']['result'], 'partial')
+
+    def test_a_component_problem_fails_its_row(self):
+        def failed(name, boot):
+            def change(data):
+                data['exit_code'], data['output']['passed'] = 1, False
+                next(c for c in data['output']['checks'] if c['name'] == name).update(status='fail')
+            return f'device/boot{boot}/verify-dynamic.json', change
+        cases = {
+            'B12': failed('component-hc-watchdog', 2),
+            'B13': failed('component-account-gated', 1),
+            'B11': ('device/boot2/device.json', lambda d: d['facts'].update(containers=[
+                c for c in d['facts']['containers'] if c['name'] != 'woow-mcp-edge'])),
+        }
+        for ident, (name, change) in cases.items():
+            with self.subTest(ident), tempfile.TemporaryDirectory() as folder:
+                stage2_results(folder)
+                path = Path(folder) / name
+                data = json.loads(path.read_text())
+                change(data)
+                path.write_text(json.dumps(data))
+                checklist, rows = self.rows(folder)
+                self.assertEqual(rows[ident]['result'], 'fail', rows[ident]['detail'])
+                self.assertIn(ident, [r['id'] for r in checklist.failing()])
+        with tempfile.TemporaryDirectory() as folder:  # a component step the build did not finish
+            stage2_results(folder)
+            path = Path(folder) / 'build-record.json'
+            data = json.loads(path.read_text())
+            data['steps']['component-mcp-edge'] = 'not-run'
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['B11']['result'], 'fail')
+            self.assertEqual(rows['B2']['result'], 'fail')
+        with tempfile.TemporaryDirectory() as folder:  # verify.py leaving out what the stage installs: no excuse
+            stage2_results(folder)
+            path = Path(folder) / 'device/boot1/verify-dynamic.json'
+            data = json.loads(path.read_text())
+            next(c for c in data['output']['checks'] if c['name'] == 'component-account-gated')['outside_ci_scope'] = [
+                'apporo-cockpit-tunnel image (private material)', 'headscale-ngrok image']
+            path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['F7']['result'], 'fail', rows['F7']['detail'])
+
+    def test_stage1_installs_no_component(self):
+        with tempfile.TemporaryDirectory() as folder:
+            good_results(folder, release='2026.12.27-rc1', preview_shared=False)
+            checklist, rows = self.rows(folder, stage=1)
+            self.assertEqual(checklist.failing(), [])
+            for ident in ('B11', 'B12', 'B13', 'B14', 'B15', 'H15', 'H20'):
+                self.assertEqual(rows[ident]['result'], 'not-covered', ident)
+            self.assertIn('stage 2 installs mcp-edge, hc-watchdog, headscale-ngrok, apporo-ingress', rows['B11']['detail'])
+            self.assertIn('account-gated units installed in stage 1: none', rows['F12']['detail'])
+            self.assertEqual(evaluate.STAGE_COMPONENTS[2], ('mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress'))
+
+
 class AcceptanceFindingsTest(unittest.TestCase):
     """The checks the non-author acceptance of 2026-12-27 asked for: functional account gates (F12), the
     systemd-user PAM exception and its removal, the CI-scope marking, and evaluator rows that can fail."""
@@ -798,7 +903,7 @@ class AcceptanceFindingsTest(unittest.TestCase):
         return next(g for g in data['gates']['gates'] if g['unit'] == unit)
 
     def test_f12_fails_when_a_stand_in_is_not_gated_as_the_checklist_says(self):
-        user, system = 'headscale-ngrok.service', 'cockpit-apporo-pi-public.service'
+        user, system = 'woow-pi-vpn-proxy.service', 'cockpit-apporo-pi-public.service'
         mutations = {
             'started with the marker but not active': (1, user, lambda g: g['with_marker'].update(active='inactive')),
             'active without the marker': (1, system, lambda g: g['without_marker'].update(active='active', condition='yes')),
@@ -806,7 +911,7 @@ class AcceptanceFindingsTest(unittest.TestCase):
             'started at boot': (1, system, lambda g: g['at_boot'].update(condition='yes', active='active')),
             'not enabled': (1, user, lambda g: g['at_boot'].update(unit_file_state='disabled', condition_checked=False)),
             'another drop-in of its own': (1, user, lambda g: g['drop_in_paths'].append(
-                '/home/woow/.config/systemd/user/headscale-ngrok.service.d/99-override.conf')),
+                '/home/woow/.config/systemd/user/woow-pi-vpn-proxy.service.d/99-override.conf')),
             'first-boot gate left': (1, system, lambda g: g['drop_in_paths'].append(
                 '/etc/systemd/system/cockpit-apporo-pi-public.service.d/05-woow-first-boot-gate.conf')),
             'status does not name the marker': (1, user, lambda g: g['without_marker'].update(unmet=['Condition: x'])),

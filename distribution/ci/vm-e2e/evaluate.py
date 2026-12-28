@@ -29,7 +29,23 @@ APPS_OUT_OF_SCOPE = {1: ('ha', 'emqx', 'n8n', 'nextcloud', 'odoo', 'litellm'),
 # outside_ci_scope), no more and no less: the entry points of the applications outside the stage, and in
 # stage 1, which installs no application, the service secrets.
 OUTSIDE_CI_SCOPE = {1: {'http-entry-points': list(APPS_OUT_OF_SCOPE[1]), 'podman-secrets-created': ['every application']},
-                    2: {'http-entry-points': list(APPS_OUT_OF_SCOPE[2])}}
+                    2: {'http-entry-points': list(APPS_OUT_OF_SCOPE[2]),
+                        # stage 2 installs the MCP edge without an MCP product (private images) and the Apporo
+                        # tunnel without its image (private material): verify.py names both instead of asking
+                        'component-mcp-edge-tokens': ['MCP products (private images)'],
+                        'component-account-gated': ['apporo-cockpit-tunnel image (private material)']}}
+# Build components each stage installs (build.py CI_SCOPES components; woowtechbot never: internal only)
+STAGE_COMPONENTS = {2: ('mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress')}
+# Checklist rows of the build components, and what a CI run cannot check about each
+COMPONENT_ROWS = {
+    'mcp-edge': ('B11', 'MCP edge component', 'the token URLs pass to the MCP products, which run private images'),
+    'hc-watchdog': ('B12', 'Health-check watchdog component', None),
+    'headscale-ngrok': ('B13', 'Headscale ngrok channel component (account-gated)',
+                        'starting it needs an ngrok account and Headscale (private images)'),
+    'apporo-ingress': ('B14', 'Apporo ingress component (tunnel account-gated, PWA per device)',
+                       'the tunnel image is private material; the PWA needs a public origin and a Pi entrance'),
+    'woowtechbot': ('B15', 'woowtechbot component (internal only)', None),
+}
 # stage 2 (build.py --ci-scope stage2): packages whose images are all public, with their checklist row
 STAGE_PACKAGES = {
     2: {'emqx': ('H3', 'EMQX', ('woow-emqx', 'woow-emqx-entrance'),
@@ -52,10 +68,10 @@ H_NOT_COVERED = {
     'H11': 'Headscale runs private images (headscale, headplane), never pulled in public CI',
     'H12': 'the Cloudflare tunnel web GUI runs a private image (woow-cf-tunnel), never pulled in public CI',
     'H14': 'the MCP management containers run private images (*-mcp-admin), never pulled in public CI',
-    'H15': 'MCP edge is a build component (component-mcp-edge) outside the CI scopes',
+    'H15': 'the MCP edge (build component component-mcp-edge) is installed by stage 2 only',
     'H17': 'internal-only image; never built or pulled in public CI',
     'H19': 'the backup catalog (release-backup-catalog) lists every application; outside the CI scopes',
-    'H20': 'the health-check watchdog is a build component (component-hc-watchdog) outside the CI scopes',
+    'H20': 'the health-check watchdog (build component component-hc-watchdog) is installed by stage 2 only',
 }
 # containers named by H_NOT_COVERED as private (checked against the lock by the unit tests)
 H_PRIVATE_CONTAINERS = {'H2': ('homeassistant',), 'H5': ('litellm',), 'H6': ('hermes-agent',), 'H7': ('open-design',),
@@ -576,9 +592,11 @@ def evaluate(folder, commit=None, stage=1):
         http1 = boot1.get('http') or {}
         c.add('H1', 'Cockpit (platform)', 'partial' if http1.get('cockpit') == 200 else 'fail', 'device',
               f"http://127.0.0.1:9090/ping -> {http1.get('cockpit')}; logging in and the application list need a browser")
+        apporo = ('apporo-cockpit-tunnel is installed account-gated (B14); the Apporo PWA is installed per device '
+                  '(parallel-ingress.py)' if 'apporo-ingress' in STAGE_COMPONENTS.get(stage, ()) else
+                  'the Apporo ingress (component-apporo-ingress) is outside this stage')
         c.add('H16', 'Cockpit PWA', 'partial' if http1.get('cockpit-pwa') == 200 else 'fail', 'device',
-              f"woow-cockpit-pwa -> {http1.get('cockpit-pwa')}; the apporo PWA and apporo-cockpit-tunnel are outside the CI "
-              "scopes (component-apporo-ingress)")
+              f"woow-cockpit-pwa -> {http1.get('cockpit-pwa')}; {apporo}")
         lock_pi = None
         try:
             lock_pi = json.loads((Path(__file__).resolve().parents[2] / 'releases' / str(release) / 'lock.json')
@@ -618,12 +636,16 @@ def evaluate(folder, commit=None, stage=1):
     c.not_covered('F9', 'Offline first boot (optional)', 'not run')
     c.not_covered('F16', 'SSH can be turned on for one device (optional)', 'not run')
     remote_access(c, boot1, res.load('build-facts.json') or {}, dyn1, release)
+    component_rows(c, stage, record, static, dyn1, (res.load('device/boot2/verify-dynamic.json') or {}).get('output'),
+                   boot1, boot2)
     for ident, title in (('H2', 'Home Assistant'), ('H3', 'EMQX'), ('H4', 'n8n'), ('H5', 'LiteLLM'), ('H6', 'Hermes'),
                          ('H7', 'Open Design'), ('H8', 'Omnigent'), ('H9', 'Nextcloud'), ('H10', 'Odoo'), ('H11', 'Headscale'),
                          ('H12', 'Cloudflare tunnel web GUI'), ('H13', 'code-server'), ('H14', 'MCP management'),
                          ('H15', 'MCP edge'), ('H17', 'woowtechbot (internal only)'), ('H19', 'Backup'),
                          ('H20', 'Health-check watchdog')):
         package = next(((app, spec) for app, spec in STAGE_PACKAGES.get(stage, {}).items() if spec[0] == ident), None)
+        if ident in ('H15', 'H20') and stage in STAGE_COMPONENTS:
+            continue  # component_rows
         if package:
             package_row(c, ident, title, package[0], package[1], boot1, boot2)
         elif ident in H_NOT_COVERED:
@@ -718,9 +740,12 @@ def stand_in_problems(gate, boot2_gate):
 
 
 def f12_row(c, stage, boot1, boot2, harness):
-    """F12: no CI scope installs an account-gated package, so device.sh adds two CI-only stand-ins under the names
-    of gated units whose packages no scope installs (one user, one system unit); the account gate drop-ins that
-    seal.py wrote into the image decide whether they start. Without the stand-ins F12 is untested: a failure."""
+    """F12: device.sh adds two CI-only stand-ins under the names of gated units whose packages no scope installs
+    (one user, one system unit: woow-pi-vpn-proxy needs a Pi entrance, cockpit-apporo-pi-public a public Apporo
+    route); the account gate drop-ins that seal.py wrote into the image decide whether they start. The gated units a
+    stage installs for real (stage 2: headscale-ngrok, apporo-cockpit-tunnel) cannot start in CI (no account, private
+    images): they must carry the account gate here, and verify.py checks them off (component-account-gated, B13,
+    B14). Without the stand-ins F12 is untested: a failure."""
     gates = (boot1.get('gates') or {}).get('gates') or []
     later = {g['unit']: g for g in (boot2.get('gates') or {}).get('gates') or []}
     stand_ins = (harness.get('ci_hook') or {}).get('gate_stand_ins') or {}
@@ -746,10 +771,12 @@ def f12_row(c, stage, boot1, boot2, harness):
         return
     if scopes != {'user', 'system'}:
         problems.append(f'stand-ins tested for {sorted(map(str, scopes))}, not for a user and a system unit')
+    real = sorted(g['unit'] for g in gates if g.get('load_state') == 'loaded' and g['unit'] not in stand_ins)
     detail = (f"CI-only stand-ins {', '.join(tested)} with the image's account gate: skipped at boot without the "
               "marker (enabled), refused by a start without it (systemctl status names the marker), active with it, "
               "refused again once it is gone, skipped again at boot 2; the other account-gated units: drop-in present "
-              f"and naming the marker; no account-gated package is in stage {stage}")
+              f"and naming the marker; account-gated units installed in stage {stage}: " +
+              (', '.join(real) + ' (left off: verify.py component-account-gated)' if real else 'none'))
     c.ok('F12', F12_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '') + detail)
 
 
@@ -949,6 +976,47 @@ def nodejs_row(c, release, record, build, boot1):
     c.ok('B10', NODEJS_TITLE, not problems, 'device', ('FAIL: ' + '; '.join(problems) + '; ' if problems else '')
          + f"pin {pin['version']}, node {pin.get('node_version')} (provenance.json vendor_packages); build step "
          f"vendor-nodejs {step}; " + '; '.join(seen))
+
+
+def component_rows(c, stage, record, static, dyn1, dyn2, boot1, boot2):
+    """B11-B15 (and H15, H20 in a stage that installs those components): each build component the stage installs
+    is done in the build record and passes verify.py static and dynamic (both boots); the rest is named."""
+    steps = (record or {}).get('steps') or {}
+    installed = STAGE_COMPONENTS.get(stage, ())
+    for component, (ident, title, beyond) in COMPONENT_ROWS.items():
+        if component == 'woowtechbot':
+            c.not_covered(ident, title, 'internal-only image; never built or pulled in public CI (outside_ci_scope)')
+            continue
+        if component not in installed:
+            c.not_covered(ident, title, f'not in stage {stage} (stage 2 installs ' + ', '.join(STAGE_COMPONENTS[2]) + ')')
+            continue
+        step = steps.get('component-' + component)
+        checks = {'mcp-edge': (('component-mcp-edge',), ('component-mcp-edge-tokens',)),
+                  'hc-watchdog': (('component-hc-watchdog',), ('component-hc-watchdog',)),
+                  'headscale-ngrok': (('component-account-gated',), ('component-account-gated',)),
+                  'apporo-ingress': (('component-account-gated',), ('component-account-gated',))}[component]
+        seen = {f'static {n}': status_of(static, n) for n in checks[0]}
+        seen.update({f'boot {b} {n}': status_of(d, n) for b, d in ((1, dyn1), (2, dyn2)) for n in checks[1]})
+        bad = {k: v for k, v in seen.items() if v != 'pass'}
+        down = []
+        if component == 'mcp-edge':
+            for boot, report in (('boot 1', boot1), ('boot 2', boot2)):
+                containers = {x['name']: x for x in ((report or {}).get('facts') or {}).get('containers') or []}
+                if 'woow-mcp-edge' not in containers or not container_healthy(containers['woow-mcp-edge']):
+                    down.append(boot)
+        good = step == 'done' and not bad and not down
+        result = 'fail' if not good else ('partial' if beyond else 'pass')
+        detail = (f"build step {step}; " + ', '.join(f'{k} {v}' for k, v in seen.items()) +
+                  (f"; woow-mcp-edge not up and healthy on {', '.join(down)}" if down else '') +
+                  (f'; not checked here: {beyond}' if beyond else ''))
+        c.add(ident, title, result, 'device', detail)
+        if component == 'mcp-edge':
+            c.add('H15', 'MCP edge', result, 'device', 'healthy on both boots, path tokens checked by verify.py '
+                  f"(component-mcp-edge-tokens: boot 1 {status_of(dyn1, 'component-mcp-edge-tokens')}); {beyond}")
+        if component == 'hc-watchdog':
+            c.add('H20', 'Health-check watchdog', result, 'device',
+                  f"podman-hc-watchdog.timer and .path active: boot 1 {status_of(dyn1, 'component-hc-watchdog')}, "
+                  f"boot 2 {status_of(dyn2, 'component-hc-watchdog')}")
 
 
 def container_healthy(container):

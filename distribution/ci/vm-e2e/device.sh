@@ -88,14 +88,16 @@ sudo install -D -m 0755 "$HARNESS_DIR/guest/woow-ci-facts.py" "$ci_root/usr/loca
 sudo install -m 0644 "$HARNESS_DIR/guest/woow-ci-device-check.service" "$ci_root/etc/systemd/system/woow-ci-device-check.service"
 sudo mkdir -p "$ci_root/etc/systemd/system/multi-user.target.wants"
 sudo ln -sfn ../woow-ci-device-check.service "$ci_root/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service"
-# F12: no account-gated package is in a CI scope, so two CI-only stand-ins carry the names of gated units
-# whose packages no scope installs (headscale-ngrok: user unit; cockpit-apporo-pi-public: system unit).
+# F12: two CI-only stand-ins carry the names of gated units whose packages no scope installs
+# (woow-pi-vpn-proxy: user unit, a device's VPN Pi entrance; cockpit-apporo-pi-public: system unit, a public
+# Apporo route). Stage 2 installs headscale-ngrok and apporo-cockpit-tunnel for real (account-gated build
+# components), so neither name may carry a stand-in: a Quadlet unit would hide it anyway.
 # They live in the local vendor unit folders; the system unit is enabled like a package would enable it,
 # the user unit for the service account only (its own default.target.wants, as systemctl --user enable
 # makes it, owned by the account), so no other user manager starts it. The gate drop-ins that seal.py
 # wrote into the image apply to them unchanged.
 sudo install -D -m 0644 "$HARNESS_DIR/guest/woow-ci-gate-stand-in.user.service" \
-  "$ci_root/usr/local/lib/systemd/user/headscale-ngrok.service"
+  "$ci_root/usr/local/lib/systemd/user/woow-pi-vpn-proxy.service"
 sudo install -D -m 0644 "$HARNESS_DIR/guest/woow-ci-gate-stand-in.system.service" \
   "$ci_root/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service"
 user_units="$ci_root/home/$SERVICE_USER/.config/systemd/user"
@@ -103,17 +105,17 @@ owner=$(sudo stat -c '%u:%g' "$ci_root/home/$SERVICE_USER")
 # the service account's home is private to it: every test inside it runs with sudo
 sudo test -d "$user_units" || die "no user unit folder ~/.config/systemd/user of $SERVICE_USER in the image"
 sudo test -d "$user_units/default.target.wants" || sudo install -d -o "${owner%:*}" -g "${owner#*:}" -m 0755 "$user_units/default.target.wants"
-sudo ln -sfn /usr/local/lib/systemd/user/headscale-ngrok.service "$user_units/default.target.wants/headscale-ngrok.service"
-sudo chown -h "$owner" "$user_units/default.target.wants/headscale-ngrok.service"
+sudo ln -sfn /usr/local/lib/systemd/user/woow-pi-vpn-proxy.service "$user_units/default.target.wants/woow-pi-vpn-proxy.service"
+sudo chown -h "$owner" "$user_units/default.target.wants/woow-pi-vpn-proxy.service"
 sudo ln -sfn /usr/local/lib/systemd/system/cockpit-apporo-pi-public.service \
   "$ci_root/etc/systemd/system/multi-user.target.wants/cockpit-apporo-pi-public.service"
-for dropin in "home/$SERVICE_USER/.config/systemd/user/headscale-ngrok.service.d" \
+for dropin in "home/$SERVICE_USER/.config/systemd/user/woow-pi-vpn-proxy.service.d" \
               etc/systemd/system/cockpit-apporo-pi-public.service.d; do
   sudo ls -1 "$ci_root/$dropin" || echo "::warning::no gate drop-in folder /$dropin in the image"
 done
 sudo umount "$ci_root"
 sudo losetup -d "$ci"
-record harness.json ci_hook '{"added_to": "CI copy of the flashed disk only", "files": ["/usr/local/lib/woow-ci/woow-ci-facts.py", "/etc/systemd/system/woow-ci-device-check.service", "/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service", "/usr/local/lib/systemd/user/headscale-ngrok.service", "~/.config/systemd/user/default.target.wants/headscale-ngrok.service (service account only)", "/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service", "/etc/systemd/system/multi-user.target.wants/cockpit-apporo-pi-public.service"], "gate_stand_ins": {"headscale-ngrok.service": "user", "cockpit-apporo-pi-public.service": "system"}}'
+record harness.json ci_hook '{"added_to": "CI copy of the flashed disk only", "files": ["/usr/local/lib/woow-ci/woow-ci-facts.py", "/etc/systemd/system/woow-ci-device-check.service", "/etc/systemd/system/multi-user.target.wants/woow-ci-device-check.service", "/usr/local/lib/systemd/user/woow-pi-vpn-proxy.service", "~/.config/systemd/user/default.target.wants/woow-pi-vpn-proxy.service (service account only)", "/usr/local/lib/systemd/system/cockpit-apporo-pi-public.service", "/etc/systemd/system/multi-user.target.wants/cockpit-apporo-pi-public.service"], "gate_stand_ins": {"woow-pi-vpn-proxy.service": "user", "cockpit-apporo-pi-public.service": "system"}}'
 truncate -s 512M "$results_disk"
 mkfs.ext4 -q -L WOOWCIRES "$results_disk"
 endgroup

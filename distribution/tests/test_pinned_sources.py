@@ -136,6 +136,49 @@ class PinnedSources(unittest.TestCase):
         self.assertIn('woow-provision --wait 900', provision)
         self.assertIn('TimeoutStartSec=1020', provision)
 
+    def test_the_component_steps_fit_the_sources_the_selected_lock_pins(self):
+        """woow-release.py components on the pinned MCP edge, watchdog and Headscale package: patch_images pins the
+        units it installs, the package's own renderer renders the optional ngrok unit from its example settings
+        (CI has no Headscale), and the installers take the options the steps pass."""
+        release = load('woow_release_pinned_components', DIST / 'installer/woow-release.py')
+        sources = Path(self.tmp.name) / 'sources'
+        for repo in ('Woow_podman_mcp_edge', 'Woow_podman_hc_watchdog', 'Woow_podman_vpn_headscale_package'):
+            self.pinned_copy(repo, sources / repo)
+        with mock.patch.object(release, 'SOURCES', sources), mock.patch.object(release, 'STATE', Path(self.tmp.name) / 'state'):
+            release.patch_images()
+            first = self.snapshot(sources)
+            release.patch_images()
+        self.assertEqual(self.snapshot(sources), first)
+        edge = (sources / 'Woow_podman_mcp_edge/quadlet/woow-mcp-edge.container').read_text()
+        self.assertIsNone(release.pinned_unit_problem(edge, 'woow-mcp-edge'))
+        package = sources / 'Woow_podman_vpn_headscale_package'
+        out = Path(self.tmp.name) / 'ngrok'
+        rendered = subprocess.run(['bash', str(release.HEADSCALE_NGROK_RENDER), str(package),
+                                   str(package / 'config/headscale.env.example'), str(out)], capture_output=True, text=True)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        text = (out / 'out/headscale-ngrok.container').read_text()
+        self.assertIsNone(release.pinned_unit_problem(text, 'headscale-ngrok'))
+        self.assertIn('Exec=http headscale-entrance:8081 --log stdout --inspect=false\n', text)
+        self.assertIn('Secret=headscale-ngrok-authtoken,type=env,target=NGROK_AUTHTOKEN\n', text)  # the device's own token
+        self.assertIn('Network=headscale.network\n', text)
+        self.assertNotIn('@@', text)
+        self.assertEqual(sorted(p.name for p in (out / 'out').iterdir()), ['headscale-ngrok.container'])
+        # a settings file the package refuses (an unknown ngrok mode) stops the render
+        bad = Path(self.tmp.name) / 'bad.env'
+        bad.write_text((package / 'config/headscale.env.example').read_text().replace('HEADSCALE_NGROK_MODE=http',
+                                                                                      'HEADSCALE_NGROK_MODE=udp'))
+        refused = subprocess.run(['bash', str(release.HEADSCALE_NGROK_RENDER), str(package), str(bad),
+                                  str(Path(self.tmp.name) / 'ngrok-bad')], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        for repo in ('Woow_podman_mcp_edge', 'Woow_podman_hc_watchdog'):
+            script = (sources / repo / 'scripts/install.sh').read_text()
+            self.assertRegex(script, r'(?m)^\s+--yes(\s|\)| \|)', repo + ' install.sh no longer takes --yes')
+            syntax = subprocess.run(['bash', '-n', str(sources / repo / 'scripts/install.sh')], capture_output=True, text=True)
+            self.assertEqual(syntax.returncode, 0, repo + ': ' + syntax.stderr)
+        watchdog = sources / 'Woow_podman_hc_watchdog/systemd'
+        self.assertEqual(sorted(p.name for p in watchdog.iterdir()),
+                         ['podman-hc-watchdog.path', 'podman-hc-watchdog.service', 'podman-hc-watchdog.timer'])
+
 
 if __name__ == '__main__':
     unittest.main()

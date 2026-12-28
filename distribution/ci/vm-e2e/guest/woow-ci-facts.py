@@ -681,7 +681,9 @@ def gate_tests(user, functional):
         gate_file = dropins / '10-woow-account-gate.conf'
         row['gate_condition_names_marker'] = gate_file.is_file() and 'ConditionPathExists=' in read(gate_file) and \
             (gate['id'] + '.ready') in read(gate_file)
-        if functional and loaded and not marker.exists():
+        # only the CI stand-ins are started: a real gated unit (stage 2: headscale-ngrok, apporo-cockpit-tunnel) has
+        # no account here and cannot start; verify.py checks that it stays off (component-account-gated)
+        if functional and row['stand_in'] and not marker.exists():
             row.update(gate_functional(gate, scope_user, marker))
         rows.append(row)
     return {'gates': rows}

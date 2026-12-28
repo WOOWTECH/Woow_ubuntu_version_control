@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mutation check for the follow-up, polish, apply-vendor and overlay changes of the build-from-release-lock
-branch.
+branch, and the build components (woow-release.py components) of the component-steps branch.
 
 Each mutation undoes one change in a scratch copy of the repository; its targeted tests
 must then fail ("killed"). The targeted tests must pass on the unchanged copy first. The
@@ -37,6 +37,17 @@ T_PINNED = 'test_pinned_sources.PinnedSources.'
 OVERLAY_PATCH = 'distribution/overlays/nextcloud-rootless-backup.patch'
 VENDOR_PINS_YML = '.github/workflows/build-lock-vendor-pins.yml'
 DISTRIBUTION_YML = '.github/workflows/distribution.yml'
+SEAL = 'distribution/image/seal.py'
+FIRST_BOOT = 'distribution/image/first-boot.py'
+CAPTURE = 'distribution/image/capture.py'
+EVALUATE = 'distribution/ci/vm-e2e/evaluate.py'
+FETCH_PINNED = 'distribution/ci/build-lock/fetch-pinned-sources.py'
+NGROK_RENDER = 'distribution/installer/render-headscale-ngrok.sh'
+T_COMP = 'test_release_components.'
+T_SEAL_ALL = 'test_image_seal.'
+T_FIRST_BOOT = 'test_image_first_boot.FirstBootTests.'
+T_CI_SCOPE = 'test_image_build_ci_scope.CiScopeTests.'
+T_ROWS = 'test_vm_e2e_harness.ComponentRowsTest.'
 
 # (finding, what the mutation undoes, file, old text, new text, targeted tests)
 MUTATIONS = [
@@ -298,6 +309,114 @@ MUTATIONS = [
     ('F12', 'distribution.yml without its concurrency group', '.github/workflows/distribution.yml',
      'concurrency:\n  group: ${{ github.workflow }}-${{ github.ref }}\n  cancel-in-progress: true\n', '',
      ['test_ci_build_lock.Workflows.test_every_workflow_job_has_a_timeout_and_runs_cancel_older_runs']),
+    # the build components (woow-release.py components, build-plan steps component-*), 2026-12-28
+    ('components', 'a gated unit installed without its account gate', RELEASE,
+     '    dropin.write_text(gate_text)\n', '',
+     [T_COMP + 'Installers.test_a_gated_unit_gets_the_seal_gate_first_and_is_never_started']),
+    ('components', 'a component image accepted without its content ID', RELEASE,
+     "if found.returncode or found.stdout.strip().removeprefix('sha256:') != ident:", 'if found.returncode:',
+     [T_COMP + 'Installers.test_component_image_checks_the_content_id_and_only_ci_may_leave_private_material_out']),
+    ('components', 'a missing public image excused in a CI scope', RELEASE,
+     "    if public_only and LOCK['images'][ident]['private_material']:\n        return 'not-in-this-build'\n",
+     "    if public_only:\n        return 'not-in-this-build'\n",
+     [T_COMP + 'Installers.test_component_image_checks_the_content_id_and_only_ci_may_leave_private_material_out']),
+    ('components', 'a unit that may pull accepted', RELEASE,
+     " or pulls != ['never']:", ':',
+     [T_COMP + 'Installers.test_mcp_edge_runs_its_installer_only_on_the_pinned_unit']),
+    ('components', 'the internal-only image required from the materials', RELEASE,
+     "            if ident in optional and ident not in manifest['images']:\n", '            if False:\n',
+     [T_COMP + 'Images.test_without_materials_the_internal_only_image_is_left_out_and_nothing_else_changes']),
+    ('components', 'private material loaded by --public-images-only', RELEASE,
+     '        wanted -= set(left_out)\n', '        pass\n',
+     [T_COMP + 'Images.test_public_images_only_pulls_the_public_component_images_by_digest_and_never_private_material']),
+    ('components', 'woowtechbot installed without its image', RELEASE,
+     "    if not image_exists(ident):\n        return {'state': 'not-in-materials', 'internal_only': False}\n", '',
+     [T_COMP + 'Installers.test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt']),
+    ('components', 'the woowtechbot installer overlay not applied', RELEASE,
+     '    script.write_text(text.replace(WTB_PULL_BASE, WTB_PULL_BASE_OVERLAY, 1))\n', '    pass\n',
+     [T_COMP + 'Installers.test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt',
+      T_COMP + 'Installers.test_the_woowtechbot_overlay_refuses_a_source_it_does_not_fit_and_applies_once']),
+    ('components', 'the image receipt left readable', RELEASE,
+     '    receipt.chmod(0o600)\n', '',
+     [T_COMP + 'Installers.test_woowtechbot_only_with_its_image_with_the_overlay_and_the_installers_receipt']),
+    ('components', 'the device\'s Headscale settings ignored', RELEASE,
+     "    if not settings.is_file():\n        settings = repo / 'config/headscale.env.example'\n",
+     "    settings = repo / 'config/headscale.env.example'\n",
+     [T_COMP + 'Installers.test_headscale_ngrok_is_rendered_by_the_package_and_installed_gated']),
+    ('components', 'the Apporo token folder left open', RELEASE,
+     '    APPORO_TUNNEL_DIR.chmod(0o700)\n', '',
+     [T_COMP + 'Installers.test_the_apporo_tunnel_is_the_reviewed_overlay_on_the_locked_image_and_gated_without_a_token']),
+    ('components', 'a gated container excused although its account is set up', RELEASE,
+     '            if not gate_marker(unit).exists():\n', '            if True:\n',
+     [T_COMP + 'Verify.test_gated_per_device_and_left_out_components_are_reported_plainly']),
+    ('components', 'an accepted absence not accepted', RELEASE,
+     "    if c.get('status') in ACCEPTED_ABSENCE:\n        return True\n", '',
+     [T_COMP + 'Verify.test_gated_per_device_and_left_out_components_are_reported_plainly']),
+    ('components', 'the watchdog units not checked by verify', RELEASE,
+     "        entry['passed'] = state is not None and all(entry.get('units', {}).values())\n",
+     "        entry['passed'] = state is not None\n",
+     [T_COMP + 'Verify.test_every_component_must_be_recorded_and_the_watchdog_units_active']),
+    ('components', 'apply without the components step', RELEASE,
+     "'backup-catalog', 'components', 'verify']", "'backup-catalog', 'verify']",
+     [T_COMP + 'Registry.test_every_component_is_pinned_by_the_lock_and_named_once_by_the_build_plan',
+      T_LOCK + 'ApplyVendorStep.test_apply_runs_the_vendor_step_before_the_platform_step']),
+    ('components', 'build.py runs no component step', BUILD,
+     '            return self.component_command(step) if not self.blocked(step) else []\n', '            return []\n',
+     [T_BUILD + 'test_plan_reuses_release_actions_and_runs_the_component_steps']),
+    ('components', 'a CI scope may load private component images', BUILD,
+     "            command.append('--public-images-only')\n", '            pass\n',
+     [T_CI_SCOPE + 'test_stage2_adds_only_the_public_image_packages_and_components_and_names_them']),
+    ('components', 'any component marked internal-only', BUILD,
+     "state.get('internal_only') and self.components.get(name, {}).get('internal_only')", "state.get('internal_only')",
+     [T_BUILD + 'test_the_internal_only_mark_follows_the_components_record']),
+    ('components', 'a step of an unknown component runs', BUILD,
+     "        if step['kind'] == 'component' and step.get('component') not in self.components:\n", '        if False:\n',
+     [T_BUILD + 'test_a_component_step_is_blocked_unless_the_lock_and_the_installer_pin_it']),
+    ('components', 'a build-machine MCP token accepted at first boot', FIRST_BOOT,
+     '        if cloned:\n', '        if False:\n',
+     [T_FIRST_BOOT + 'test_mcp_edge_tokens_are_the_devices_own_and_recorded_without_values']),
+    ('components', 'first boot does not wait for the products\' tokens', FIRST_BOOT,
+     "                if state != 'missing' or self.monotonic() > deadline:\n", '                if True:\n',
+     [T_FIRST_BOOT + 'test_mcp_edge_tokens_wait_for_the_first_start_and_record_one_still_missing']),
+    ('components', 'seal records no build-machine token fingerprint', SEAL,
+     '                    fingerprints[container] = lib.token_fingerprint(salt, token)\n', '                    pass\n',
+     [T_SEAL_ALL + 'SealTests.test_seal_fingerprints_the_build_machines_mcp_tokens_never_their_values']),
+    ('components', 'the INTERNAL-ONLY mark not copied into the seal record', SEAL,
+     "                      'internal_only': bool(image.get('internal_only')),\n", "                      'internal_only': False,\n",
+     [T_SEAL_ALL + 'SealTests.test_the_internal_only_mark_travels_from_image_json_to_the_seal_record_and_must_agree']),
+    ('components', 'verify static ignores the watchdog enable links', VERIFY,
+     '        disabled = [unit for unit, target in WATCHDOG_UNITS.items() if not lib.exists(units / target / unit)]\n',
+     '        disabled = []\n',
+     [T_SEAL_ALL + 'SealTests.test_verify_static_fails_each_missing_component_piece']),
+    ('components', 'verify static accepts a wrong INTERNAL-ONLY mark', VERIFY,
+     "        consistent = marked == sealed == unit and bool(ctx.seal.get('internal_only')) == marked\n",
+     '        consistent = True\n',
+     [T_SEAL_ALL + 'SealTests.test_the_internal_only_mark_travels_from_image_json_to_the_seal_record_and_must_agree']),
+    ('components', 'verify static accepts an unfinished component step', VERIFY,
+     "        if state != 'done' and not (scoped and state == 'outside-ci-scope'):\n", '        if False:\n',
+     [T_SEAL_ALL + 'SealTests.test_verify_static_fails_each_missing_component_piece']),
+    ('components', 'verify dynamic accepts a build-machine MCP token', VERIFY,
+     '                if fingerprint in build:\n', '                if False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_each_component_problem_fails']),
+    ('components', 'verify dynamic accepts a gated unit running without its account', VERIFY,
+     "            elif not ready and active in ('active', 'activating'):\n", '            elif False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_each_component_problem_fails']),
+    ('components', 'verify dynamic excuses a left-out image outside a CI scope', VERIFY,
+     '        if outside and scope is None:\n', '        if False:\n',
+     [T_SEAL_ALL + 'DynamicComponentTests.test_a_ci_device_names_the_mcp_products_and_the_private_tunnel_image_it_leaves_out']),
+    ('components', 'the image manifest loses the internal-only components', CAPTURE,
+     "                'internal_only_components': list((seal or {}).get('internal_only_components') or []),\n",
+     "                'internal_only_components': [],\n",
+     ['test_image_capture.CaptureRefusalTests.test_the_internal_only_mark_follows_the_seal_record_and_is_printed_by_capture_and_flash']),
+    ('components', 'a component row passes whatever verify says', EVALUATE,
+     "        good = step == 'done' and not bad and not down\n", '        good = True\n',
+     [T_ROWS + 'test_a_component_problem_fails_its_row']),
+    ('components', 'the pinned-source tests do not fetch the component sources', FETCH_PINNED,
+     'DEFAULT_SOURCES = FIRST_BOOT_SOURCES + COMPONENT_SOURCES\n', 'DEFAULT_SOURCES = FIRST_BOOT_SOURCES\n',
+     ['test_ci_build_lock.PinnedSourcesFetch.test_the_default_repositories_are_the_ones_patch_first_boot_edits']),
+    ('components', 'the ngrok unit rendered without the package\'s computed values', NGROK_RENDER,
+     'render_args "$settings"\n', '',
+     [T_PINNED + 'test_the_component_steps_fit_the_sources_the_selected_lock_pins']),
 ]
 
 

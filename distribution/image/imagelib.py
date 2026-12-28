@@ -63,6 +63,16 @@ FORBIDDEN_TEST_ROOTS = {'/', '/home', '/etc', '/var', '/usr', '/root', '/boot', 
 
 GATE_DROPIN = '05-woow-first-boot-gate.conf'
 ACCOUNT_DROPIN = '10-woow-account-gate.conf'
+SYSTEM_ACCOUNT_MARKERS = '/etc/woow-image/accounts'
+
+
+def account_gate_text(scope, gate):
+    """The account gate drop-in of an account-gated unit (first-boot-plan.json account_gated): the unit starts only
+    once the gate's .ready marker exists. seal.py writes it for every gated unit; woow-release.py components writes
+    the same text before it installs a gated unit."""
+    marker = ('%h/' + ACCOUNT_MARKERS if scope == 'user' else SYSTEM_ACCOUNT_MARKERS) + '/' + gate['id'] + '.ready'
+    return (f'[Unit]\n# Needs {gate["account"]}. Create the marker after configuring it, then start the unit.\n'
+            f'ConditionPathExists={marker}\n')
 
 # Release setting "ssh" in first-boot-plan.json (decided 2026-12-27): delivered
 # devices have no SSH. seal.py masks both units in the sealed tree, first boot
@@ -531,6 +541,39 @@ def quadlet_services(qdir):
         name = re.search(r'^ContainerName=(.+)$', text, re.M)
         services[path.stem + '.service'] = name[1].strip() if name else path.stem
     return services
+
+
+# The MCP edge (build component mcp-edge) passes /<product>/private_<token>/mcp to each MCP product's admin; the
+# token is the product's own MCP token, which its admin issues at its first start (mcp-admin-core initial_token)
+# into /data/config.json of its volume. seal.py records salted fingerprints of the build machine's tokens,
+# first-boot.py (mcp-edge-tokens) and verify.py dynamic compare the device's: never a value.
+MCP_ADMIN_SUFFIX = '-mcp-admin'
+MCP_ADMIN_CONFIG = '/data/config.json'
+MCP_EDGE_UNIT = 'woow-mcp-edge.container'
+
+
+def mcp_admin_containers(qdir):
+    """Container names of the MCP admins installed as Quadlets in qdir (<product>-mcp-admin)."""
+    return sorted(name for name in quadlet_services(qdir).values() if name.endswith(MCP_ADMIN_SUFFIX))
+
+
+def mcp_token_state(config_text):
+    """('present', token), ('revoked', None) or ('missing', None) from the text of an MCP admin's config.json."""
+    try:
+        data = json.loads(config_text or '')
+    except ValueError:
+        return 'missing', None
+    if not isinstance(data, dict):
+        return 'missing', None
+    token = data.get('mcp_auth_token')
+    if data.get('mcp_auth_revoked') is True and not token:
+        return 'revoked', None
+    return ('present', token) if isinstance(token, str) and token else ('missing', None)
+
+
+def token_fingerprint(salt, token):
+    """A salted SHA-256 of a token: comparable between the build machine and devices of one image, never the value."""
+    return sha256_bytes((str(salt) + ':' + str(token)).encode())
 
 
 def quadlet_bind_dirs(qdir, home_marker='%h'):

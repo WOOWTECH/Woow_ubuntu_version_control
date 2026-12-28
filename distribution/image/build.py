@@ -68,16 +68,25 @@ CI_SCOPES = {
     },
     'stage2': {
         'summary': 'stage1 plus the application packages whose images are all public (EMQX, n8n, code-server), '
-                   'pulled by the digest the lock records; no private image, no MCP, office, local links or components',
+                   'pulled by the digest the lock records, and the build components that need no private image '
+                   '(mcp-edge, hc-watchdog, headscale-ngrok and the Apporo ingress, both account-gated; the Apporo '
+                   'tunnel image is private and left out); no private image, no MCP, office, local links or woowtechbot',
         'kinds': ('builtin', 'apt', 'vendor', 'remote'),
         'release_actions': ('platform', 'sources', 'images', 'apps', 'native', 'cockpit'),
-        'first_boot_release_actions': ('apps', 'native', 'cockpit'),
+        'first_boot_release_actions': ('apps', 'native', 'cockpit', 'components'),
         # woow-release.py --apps: images and apps of these packages only (their images import as public pulls)
         'apps': ('emqx', 'n8n', 'woow-code-server'),
+        # woow-release.py --components (images and components) with --public-images-only: build-plan steps
+        # component-<name> of these components run; private image material is never loaded
+        'components': ('mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress'),
     },
 }
 # woow-release.py actions that take --apps
 CI_SCOPE_APP_ACTIONS = ('images', 'apps')
+# woow-release.py actions that take --components and --public-images-only in a CI scope with components
+CI_SCOPE_COMPONENT_ACTIONS = ('images', 'components')
+# The woow-release.py record of the components step (internal-only components installed), under the account home.
+COMPONENTS_RECORD = '.local/state/woow-release/{release}/components.json'
 # The service account's user manager has to start while the initial password of login option A must
 # still be changed: build.py writes a local /etc/pam.d/systemd-user (the reasons, the rules and when
 # first-boot.py removes the file again are explained in imagelib.py, PAM_SYSTEMD_USER; the VM end-to-end
@@ -133,17 +142,34 @@ def ci_scope_problem(scope, throwaway_vm):
     return None
 
 
+def ci_scope_args(scope, action):
+    """Extra woow-release.py options of a CI scope for one action: --apps and --components (with
+    --public-images-only) of the packages and components the scope installs."""
+    spec = CI_SCOPES[scope]
+    args = []
+    if spec.get('apps') and action in CI_SCOPE_APP_ACTIONS:
+        args += ['--apps', *spec['apps']]
+    if spec.get('components') and action in CI_SCOPE_COMPONENT_ACTIONS:
+        args += ['--components', *spec['components'], '--public-images-only']
+    return args
+
+
 def scoped_first_boot_plan(plan, scope):
     """The first-boot plan of a CI-scoped image: only the user steps whose release action it contains."""
     keep = CI_SCOPES[scope]['first_boot_release_actions']
-    apps = CI_SCOPES[scope].get('apps')
     steps = []
     for step in plan['user_steps']:
         if step.get('builtin') or step.get('release_action') in keep:
-            if apps and step.get('release_action') in CI_SCOPE_APP_ACTIONS:
-                step = dict(step, args=['--apps', *apps])
+            args = ci_scope_args(scope, step.get('release_action'))
+            if args:
+                step = dict(step, args=args)
             steps.append(step)
     return dict(plan, user_steps=steps, ci_scope=scope)
+
+
+def release_components():
+    """woow-release.py's build components (COMPONENTS); importing it has no side effects."""
+    return _load('woow_release_components', '../installer/woow-release.py').COMPONENTS
 
 
 # the renderer is shared with verify.py (drift check) and first-boot.py (removal after the password change)
@@ -175,7 +201,7 @@ def marker_matches(root='/'):
 
 class Build:
     def __init__(self, args, runner=None, home=None, plan=None, release=None, identity=None, gather=None, marked=None,
-                 provenance=None):
+                 provenance=None, components=None):
         self.args = args
         self.home = Path(home or Path.home())
         self.state = self.home / lib.USER_STATE / 'build'
@@ -190,6 +216,7 @@ class Build:
         self.marked = marked or marker_matches
         self.ci_scope = getattr(args, 'ci_scope', None)
         self.ci_throwaway_vm = bool(getattr(args, 'ci_throwaway_vm', False))
+        self.components = release_components() if components is None else components
 
     def preflight_report(self):
         return preflight.evaluate(self.gather(), self.args.min_free_gib)
@@ -210,9 +237,15 @@ class Build:
             command += ['--address', self.args.address]
         if step['action'] == 'cockpit' and self.args.brand:
             command += ['--brand', self.args.brand]
-        apps = CI_SCOPES[self.ci_scope].get('apps') if self.ci_scope is not None else None
-        if apps and step['action'] in CI_SCOPE_APP_ACTIONS:
-            command += ['--apps', *apps]
+        if self.ci_scope is not None:
+            command += ci_scope_args(self.ci_scope, step['action'])
+        return [command]
+
+    def component_command(self, step):
+        """woow-release.py components for this one component (CI scopes: public images only)."""
+        command = ['python3', RELEASE_INSTALLER, 'components', '--components', step['component']]
+        if self.ci_scope is not None and CI_SCOPES[self.ci_scope].get('components'):
+            command.append('--public-images-only')
         return [command]
 
     def remote_package(self, step):
@@ -272,6 +305,8 @@ class Build:
             return self.remote_commands(step) if not self.blocked(step) else []
         if step['kind'] == 'release':
             return self.release_command(step)
+        if step['kind'] == 'component':
+            return self.component_command(step) if not self.blocked(step) else []
         if step['kind'] == 'apt':
             commands = []
             if step.get('packages'):
@@ -290,6 +325,8 @@ class Build:
         scope = CI_SCOPES[self.ci_scope]
         if step['kind'] in scope['kinds']:
             return True
+        if step['kind'] == 'component':
+            return step.get('component') in scope.get('components', ())
         return step['kind'] == 'release' and step.get('action') in scope['release_actions']
 
     def blocked(self, step):
@@ -301,6 +338,15 @@ class Build:
                 return 'not pinned: ' + problem
         if step['kind'] == 'component' and step.get('repo') not in self.lock.get('sources', {}):
             return 'repository not pinned in the release lock: ' + step.get('repo', '?')
+        if step['kind'] == 'component' and step.get('component') not in self.components:
+            return 'not a component of woow-release.py components: ' + str(step.get('component'))
+        if step['kind'] == 'component':
+            spec = self.components[step['component']]
+            unpinned = [name for name in (*spec['containers'], *spec.get('per_device', ()))
+                        if name not in self.lock.get('containers', {})]
+            if spec['repo'] != step.get('repo') or unpinned:
+                return (f"component {step['component']}: the plan names {step.get('repo')}, woow-release.py "
+                        f"{spec['repo']}; containers not in the release lock: {unpinned or 'none'}")
         return None
 
     def digest(self, step):
@@ -373,6 +419,7 @@ class Build:
                                           ('outside-ci-scope' if not self.in_scope(s) else (self.blocked(s) or 'not-run')))
                                 for s in self.plan['steps'] if s['id'] != 'build-record'},
                       'release_eligible': self.view()['release_eligible']}
+            record.update(self.internal_only())
             if self.ci_scope is not None:
                 record['ci_scope'] = self.ci_scope
             lib.write_json(self.state / 'record.json', record, mode=0o644)
@@ -466,10 +513,32 @@ class Build:
                  'first_boot_plan_sha256': (lib.sha256_file(plan_path) if plan_text is None
                                             else lib.sha256_bytes(plan_text.encode())),
                  # verify.py dynamic checks the installed Claude Code and Codex against these.
-                 'native_clis': self.native_clis()}
+                 'native_clis': self.native_clis(),
+                 # internal_only, internal_only_components: seal.py copies them into the seal record; capture.py
+                 # capture and flash print the mark
+                 **self.internal_only()}
         if self.ci_scope is not None:
             image['ci_scope'] = self.ci_scope
         self.sudo_write('/etc/woow-image/image.json', json.dumps(image, indent=2) + '\n')
+
+    def components_installed(self):
+        """woow-release.py's record of the components step ({} before it ran; nothing in a dry run)."""
+        path = self.home / COMPONENTS_RECORD.format(release=self.release)
+        try:
+            data = lib.load_json(path) if path.is_file() and not path.is_symlink() else {}
+        except (ValueError, OSError):
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    def internal_only(self):
+        """The INTERNAL-ONLY mark: the components installed whose image is internal-only (woowtechbot, Google
+        Antigravity terms; provenance.json internal_only), and why."""
+        installed = self.components_installed()
+        names = sorted(name for name, state in installed.items() if isinstance(state, dict) and
+                       state.get('internal_only') and self.components.get(name, {}).get('internal_only'))
+        reason = (self.provenance.get('internal_only', {}).get('detail') or
+                  'contains an internal-only component') if names else None
+        return {'internal_only': bool(names), 'internal_only_components': names, 'internal_only_reason': reason}
 
     def native_clis(self):
         packages = self.provenance.get('native', {}).get('cli_pins', {}).get('packages', {})
@@ -530,6 +599,10 @@ class Build:
                 raise lib.Refusal(f'Step {step["id"]} failed (exit {error.returncode}); see its private log under {self.state / "logs"}. Fix the cause and rerun.')
             except subprocess.TimeoutExpired:
                 raise lib.Refusal(f'Step {step["id"]} timed out; see its private log and rerun.')
+        mark = self.internal_only()
+        if mark['internal_only']:
+            print('INTERNAL-ONLY image: contains ' + ', '.join(mark['internal_only_components']) + '. ' +
+                  mark['internal_only_reason'], flush=True)
         print('Build steps finished. Next: run seal.py on this machine, power off, capture from a live USB.', flush=True)
 
 

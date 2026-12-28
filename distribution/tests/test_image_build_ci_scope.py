@@ -155,7 +155,8 @@ class CiScopeTests(unittest.TestCase):
             builder.install_first_boot()
         plan_target = build.TOOLS_DIR + '/first-boot-plan.json'
         plan = json.loads(runner.inputs['sudo tee ' + plan_target])
-        self.assertEqual([s['id'] for s in plan['user_steps']], ['device-record', 'native', 'cockpit'])
+        # builtin steps stay: mcp-edge-tokens records that stage 1 has no MCP edge
+        self.assertEqual([s['id'] for s in plan['user_steps']], ['device-record', 'native', 'cockpit', 'mcp-edge-tokens'])
         self.assertEqual(plan['ci_scope'], 'stage1')
         full = json.loads((IMAGE / 'first-boot-plan.json').read_text())
         self.assertEqual(plan['account_gated'], full['account_gated'])
@@ -176,15 +177,18 @@ class CiScopeTests(unittest.TestCase):
         self.assertNotIn('ci_scope', image)
         self.assertEqual(image['first_boot_plan_sha256'], build.lib.sha256_file(IMAGE / 'first-boot-plan.json'))
 
-    def test_stage2_adds_only_the_public_image_packages_and_names_them(self):
+    def test_stage2_adds_only_the_public_image_packages_and_components_and_names_them(self):
         builder = self.make(ci_scope='stage2', ci_throwaway_vm=True, temporary_sudo=True)
         view = builder.view()
         self.assertFalse(view['release_eligible'])
         scoped = {row['id'] for row in view['steps'] if row['in_ci_scope']}
+        components = list(build.CI_SCOPES['stage2']['components'])
+        self.assertEqual(components, ['mcp-edge', 'hc-watchdog', 'headscale-ngrok', 'apporo-ingress'])
         self.assertEqual(scoped, {'preflight', 'mark-build-machine', 'desktop-extras', 'purge-unneeded-packages',
                                   'vendor-nodejs', 'release-platform', 'release-sources', 'release-images',
                                   'release-apps', 'release-native', 'release-cockpit', 'remote-tailscale',
-                                  'remote-rustdesk', 'plant-canary', 'install-first-boot', 'build-record'})
+                                  'remote-rustdesk', 'plant-canary', 'install-first-boot', 'build-record',
+                                  *('component-' + name for name in components)})
         apps = list(build.CI_SCOPES['stage2']['apps'])
         # every container of these packages runs a public image the lock pins by digest
         installer = build._load('woow_release_stage2_test', '../installer/woow-release.py')
@@ -202,20 +206,34 @@ class CiScopeTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out:
             builder.run()
         calls = [c for c in builder.runner.calls if len(c) > 2 and c[1].endswith('woow-release.py')]
-        self.assertEqual([c[2] for c in calls], ['platform', 'sources', 'images', 'apps', 'native', 'cockpit'])
+        self.assertEqual([c[2] for c in calls], ['platform', 'sources', 'images', 'apps', 'native', 'cockpit',
+                                                 'components', 'components', 'components', 'components'])
         for call in calls:
             if call[2] in ('images', 'apps'):
                 self.assertEqual(call[call.index('--apps') + 1:call.index('--apps') + 1 + len(apps)], apps)
             else:
                 self.assertNotIn('--apps', call)
+        # images loads the component images too, public ones only; each component step installs one component
+        images = next(c for c in calls if c[2] == 'images')
+        self.assertEqual(images[images.index('--components') + 1:], [*components, '--public-images-only'])
+        self.assertEqual([c[3:] for c in calls if c[2] == 'components'],
+                         [['--components', name, '--public-images-only'] for name in components])
+        # no private image material: every container of these components runs a public image, except the Apporo
+        # tunnel, whose private image the scope leaves out (verify.py names it outside the CI scope)
+        private = {name for spec in installer.COMPONENTS.values() if spec['repo'] for name in spec['containers']
+                   if lock['images'][lock['containers'][name]['image_id']]['private_material']}
+        in_scope = {name for c in components for name in installer.COMPONENTS[c]['containers']}
+        self.assertEqual(private & in_scope, {'apporo-cockpit-tunnel'})
         for skipped in ('release-office', 'release-mcp', 'release-local-links', 'release-backup-catalog',
                         'release-verify', 'component-woowtechbot'):
             self.assertIn(f'[ci-scope] {skipped}: outside the CI scope stage2', out.getvalue())
         # the stage 2 first-boot plan re-runs the installers of the same packages only
         plan = build.scoped_first_boot_plan(json.loads((IMAGE / 'first-boot-plan.json').read_text()), 'stage2')
-        self.assertEqual([s['id'] for s in plan['user_steps']], ['device-record', 'apps', 'native', 'cockpit'])
+        self.assertEqual([s['id'] for s in plan['user_steps']], ['device-record', 'apps', 'native', 'cockpit',
+                                                                 'components', 'mcp-edge-tokens'])
         self.assertEqual(plan['user_steps'][1]['args'], ['--apps', *apps])
         self.assertNotIn('args', plan['user_steps'][2])
+        self.assertEqual(plan['user_steps'][4]['args'], ['--components', *components, '--public-images-only'])
         stage1 = build.scoped_first_boot_plan(json.loads((IMAGE / 'first-boot-plan.json').read_text()), 'stage1')
         self.assertTrue(all('args' not in s for s in stage1['user_steps']))
 
