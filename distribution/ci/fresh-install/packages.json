@@ -362,6 +362,19 @@
       "timeout": 90,
       "upgrade_from": {"source": "lock"},
       "wave": "b"
+    },
+    "odoo-upgrade-pr20": {
+      "repo": "Woow_podman_odoo",
+      "commit": {"source": "fixed", "sha": "d12e70a43bcfff1e9462407a8f039b163a8f8d30", "ref": "Woow_podman_odoo PR #20 head (main 133df3c + smoke probe database dropped with --force)"},
+      "recipe": "upgrade-odoo",
+      "seed": ["odoo18-gateway"],
+      "http": [{"url": "http://127.0.0.1:18069/web/health", "expect": [200]}, {"url": "http://127.0.0.1:18080/nginx-health", "expect": [200]}],
+      "images": "gateway from the lock by digest; Odoo and PostgreSQL = the package's own default public images (official Odoo 18.0-20260817 and pgvector PG16, digest-pinned in scripts/common.sh)",
+      "not_covered": ["The locked Odoo images: the PaaS tenant image (built from an authorized private PaaS base) and the PaaS PostgreSQL 17 image from a private registry", "Tenant-cloud profile (needs the curated tenant image)", "Tenant-cloud mode (the reference machine runs it with the private PaaS images): only generic mode is updated here"],
+      "disk": "normal",
+      "timeout": 100,
+      "upgrade_from": {"source": "lock"},
+      "wave": "b"
     }
   },
   "not_in_matrix": {
