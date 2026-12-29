@@ -1,0 +1,168 @@
+{
+  "schema": 1,
+  "release": "2026.12.29-rc1",
+  "lock": "distribution/releases/2026.12.29-rc1/lock.json",
+  "runner_packages": {
+    "netavark": "1.4.0-4",
+    "aardvark-dns": "1.4.0-5",
+    "note": "Installed at exactly these versions by prepare-runner.sh (the job stops on any other). They are the versions the reference machine runs (read-only dpkg-query on 2026-12-27) and the platform finding of the acceptance record depends on them. The lock records only podman under platform_packages; once it records these two, prepare-runner.sh uses the lock's values."
+  },
+  "note": "Wave 1 rehearsal (2026-12-30): Headscale, n8n and LiteLLM, each installed at the lock commit and upgraded to its default-branch head with the package's own scripts/upgrade.sh. The 'wave1' block adds: outage windows of the listed URLs during the upgrade (data), and wave1/render-check.py before and after the upgrade (the offline host render must reproduce the install manifest; the files whose render changes must be exactly expect_changed).",
+  "packages": {
+    "headscale-upgrade": {
+      "repo": "Woow_podman_vpn_headscale_package",
+      "commit": {
+        "source": "fixed",
+        "sha": "de57cc5981714872ed82b4d3c2119d6b32bb9f74",
+        "ref": "main de57cc598171 (PR #19 merge)"
+      },
+      "recipe": "headscale",
+      "seed": [
+        "headscale-entrance"
+      ],
+      "http": [
+        {
+          "url": "http://127.0.0.1:28080/health",
+          "expect": [
+            200
+          ]
+        }
+      ],
+      "images": "entrance (nginx) from the lock by digest; localhost/woow-headscale and localhost/woow-headplane built in the job by install.sh from digest-pinned public sources",
+      "not_covered": [
+        "headscale-ngrok (needs an ngrok account: external authorization)",
+        "Real VPN peers (enrollment is an external authorization)",
+        "Image ID equality with the reference machine for the locally built images",
+        "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+      ],
+      "disk": "normal",
+      "timeout": 120,
+      "upgrade_from": {
+        "source": "lock"
+      },
+      "upgrade": [
+        "scripts/upgrade.sh"
+      ],
+      "wave1": {
+        "render": "headscale",
+        "expect_changed": [],
+        "probes": [
+          {
+            "name": "headscale",
+            "url": "http://127.0.0.1:28080/health"
+          },
+          {
+            "name": "headplane-entrance",
+            "url": "http://127.0.0.1:23000/healthz-upstream"
+          }
+        ]
+      }
+    },
+    "n8n-upgrade": {
+      "repo": "Woow_podman_n8n",
+      "commit": {
+        "source": "fixed",
+        "sha": "5ebe1f07fdd72701e9c39d7e02d94695a013a77a",
+        "ref": "main 5ebe1f07fdd7 (PR #16 merge)"
+      },
+      "recipe": "n8n",
+      "seed": [
+        "n8n",
+        "n8n-postgres",
+        "n8n-runners",
+        "n8n-valkey"
+      ],
+      "http": [
+        {
+          "url": "http://127.0.0.1:15678/healthz",
+          "expect": [
+            200
+          ]
+        }
+      ],
+      "images": "public images from the lock, by digest",
+      "not_covered": [
+        "Public URL / tunnel (needs an external hostname)",
+        "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+      ],
+      "disk": "normal",
+      "timeout": 120,
+      "upgrade_from": {
+        "source": "lock"
+      },
+      "upgrade": [
+        "scripts/upgrade.sh",
+        "--yes"
+      ],
+      "wave1": {
+        "render": "n8n",
+        "expect_changed": [
+          "config/start-valkey.sh",
+          "n8n-postgres.container",
+          "n8n-runners.container",
+          "n8n-valkey.container",
+          "n8n-webhook.container",
+          "n8n-worker-runners.container",
+          "n8n-worker.container",
+          "n8n.container"
+        ],
+        "probes": [
+          {
+            "name": "n8n-editor",
+            "url": "http://127.0.0.1:15678/healthz"
+          },
+          {
+            "name": "n8n-webhook",
+            "url": "http://127.0.0.1:15679/healthz"
+          }
+        ]
+      }
+    },
+    "litellm-upgrade": {
+      "repo": "Woow_podman_litellm",
+      "commit": {
+        "source": "fixed",
+        "sha": "111dc60f6c5fc38e39710bc0bddec36935867c74",
+        "ref": "main 111dc60f6c5f (PR #20 merge, 1.104.0-0.3.22-r1)"
+      },
+      "recipe": "litellm",
+      "seed": [
+        "litellm-postgres"
+      ],
+      "http": [
+        {
+          "url": "http://127.0.0.1:4000/health/liveliness",
+          "expect": [
+            200
+          ]
+        }
+      ],
+      "images": "litellm-postgres from the lock by digest; localhost/woow-litellm built in the job by install.sh from image/Dockerfile of this commit (public digest-pinned base)",
+      "not_covered": [
+        "Model provider keys and completions (external authorization; the smoke requests no completion)",
+        "Image ID equality with the reference machine for the locally built image (builds are not byte-reproducible)",
+        "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+      ],
+      "disk": "normal",
+      "timeout": 90,
+      "upgrade_from": {
+        "source": "lock"
+      },
+      "upgrade": [
+        "scripts/upgrade.sh"
+      ],
+      "wave1": {
+        "render": "litellm",
+        "expect_changed": [
+          "litellm.container"
+        ],
+        "probes": [
+          {
+            "name": "litellm",
+            "url": "http://127.0.0.1:4000/health/liveliness"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -292,12 +292,39 @@ recipe_mcp-admins() {
   done <<<"$pairs"
 }
 
+# wave1 entries: outage windows of the entry's URLs while the upgrade runs (data, never a check)
+W1_STOP=$RUNNER_TEMP/wave1-probe.stop
+W1_PIDS=()
+wave1_probes_start() {
+  local name url
+  rm -f "$W1_STOP"
+  while read -r name url; do
+    python3 -I "$HERE/wave1/uptime-probe.py" "$url" "$OUT/downtime-$name.json" "$W1_STOP" >"$LOGS/probe-$name.log" 2>&1 &
+    W1_PIDS+=($!)
+  done < <(spec wave1.probes | python3 -I -c 'import json, sys; [print(p["name"], p["url"]) for p in json.load(sys.stdin)]')
+  sleep 3 # a few up samples before the upgrade starts
+}
+wave1_probes_stop() {
+  sleep 5
+  touch "$W1_STOP"
+  local pid
+  for pid in "${W1_PIDS[@]}"; do wait "$pid" || true; done
+  cat "$LOGS"/probe-*.log
+}
+
 recipe=$(spec recipe)
 declare -F "recipe_$recipe" >/dev/null || { echo "packages.json names recipe '$recipe', which run-package.sh does not define" >&2; exit 2; }
 if [[ -n $FROM_SHA ]]; then
   # 1. the earlier commit through the same recipe (informational steps), judged by from-healthy
   STEP_PREFIX=from- STEP_FORCE_INFO=1 "recipe_$recipe"
   step from-healthy yes python3 -I "$HERE/upgrade-data.py" healthy --timeout 420 || exit 1
+  # wave1 entries (opt-in): the offline host render must reproduce the lock's install manifest
+  W1_APP=$(spec wave1.render)
+  if [[ -n $W1_APP ]]; then
+    W1_LOCK_TREE=$RUNNER_TEMP/wave1-lock-tree
+    mkdir -p "$W1_LOCK_TREE" && git -C "$SRC" archive HEAD | tar -x -C "$W1_LOCK_TREE"
+    step wave1-render-lock yes python3 -I "$HERE/wave1/render-check.py" "$W1_APP" "$SRC" "$SRC" "$OUT/wave1-render-lock.json" || exit 1
+  fi
   # 2. data written before the upgrade: a marker in every volume, a row in every PostgreSQL
   #    container, a Headscale user
   step data-seed yes python3 -I "$HERE/upgrade-data.py" seed --state "$OUT/upgrade-data.json" || exit 1
@@ -306,10 +333,17 @@ if [[ -n $FROM_SHA ]]; then
   upgrade_cmd=()
   while IFS= read -r word; do upgrade_cmd+=("$word"); done < <(spec upgrade | python3 -I -c 'import json, sys; [print(w) for w in json.load(sys.stdin)]')
   ((${#upgrade_cmd[@]})) || { echo "an upgrade_from entry needs an upgrade command list" >&2; exit 2; }
+  [[ -z $W1_APP ]] || wave1_probes_start
   step install-upgrade yes bash "$SRC/${upgrade_cmd[0]}" "${upgrade_cmd[@]:1}"
+  [[ -z $W1_APP ]] || wave1_probes_stop
   # 4. the candidate's own smoke after the upgrade, and the data written in step 2
   step smoke-after-upgrade yes bash "$SRC/tests/smoke.sh"
   step data-verify yes python3 -I "$HERE/upgrade-data.py" verify --state "$OUT/upgrade-data.json" --checkout "$SRC"
+  if [[ -n $W1_APP ]]; then
+    step wave1-render-candidate yes python3 -I "$HERE/wave1/render-check.py" "$W1_APP" "$SRC" "$SRC" \
+      "$OUT/wave1-render-candidate.json" --lock-tree "$W1_LOCK_TREE" \
+      --expect-changed "$(spec wave1.expect_changed | python3 -I -c 'import json, sys; print(",".join(json.load(sys.stdin)))')"
+  fi
 else
   "recipe_$recipe"
 fi

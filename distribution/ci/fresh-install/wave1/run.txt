@@ -1,0 +1,4 @@
+# Entries of wave1/packages.json to run (one per line).
+headscale-upgrade
+n8n-upgrade
+litellm-upgrade
