@@ -68,7 +68,7 @@ Hermes was read as: the package pointer names a clean checkout whose HEAD is `4f
    machine does not run that commit. It runs a build installed by hand on 2026-11-16, before the repository
    existed (the user units and the program carry that date). Checked read-only on 2026-12-30: the timer and
    path units are byte-identical to `f232c9fe6d15`; the service unit and the program differ (comments, test
-   hooks, and a configurable extra-store list where the hand-installed copy hard-codes one store), as
+   hooks, and a configurable extra-store list where the hand-installed copy hard-codes one extra store), as
    `provenance.json` already says. Open until the next lock, which resolves it either way: install the
    locked commit on the reference machine with the package's own installer, or record in the lock what
    actually runs there.
