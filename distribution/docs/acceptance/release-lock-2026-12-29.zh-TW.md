@@ -9,8 +9,10 @@
 ## 記錄了什麼、怎麼記錄
 
 - 工具：倉庫自己的 `distribution/image/lock-from-host.py`，版本 `42deff96ddab1fa8b630c432077f15848bc8c9f1`
-  （開工時的 main），在參考機器上用 `--release 2026.12.29-rc1 --online --previous-lock distribution/releases/2026.12.27-rc1/lock.json`
-  執行，輸出到倉庫外的暫存資料夾。它可寫出的 facts 檔含主機細節，只留在機器上。
+  （開工時的 main），在參考機器上執行，指令如 `provenance.json` 的 `generator.tool` 所記：
+  `distribution/image/lock-from-host.py --online --previous-lock distribution/releases/2026.12.27-rc1/lock.json`。
+  那個欄位只記影響結果的參數；執行時另外給了必填的版本名稱（`--release 2026.12.29-rc1`），以及指向倉庫外暫存資料夾的
+  `--output`、`--report`、`--facts-out`。facts 檔含主機細節，只留在機器上。
 - 唯讀：執行前先讀過程式碼。它只執行 `podman ps -a`、`podman image inspect`，在套件目錄執行 `git rev-parse`、
   `git status`（不加鎖）、`git remote get-url`、`git tag --points-at`，以及 `dpkg-query`、`ip -j addr show`
   （用來拒絕把主機位址寫進輸出）、一般的讀檔；加 `--online` 時再對公開倉庫執行 `git ls-remote` 和一次 GitHub API 查詢。
@@ -59,6 +61,9 @@ Hermes 實際讀到的是：套件指標指向一個乾淨的目錄，HEAD 是 `
 - 2026.12.27-rc1 的 EMQX 補丁退役（`backports` 是空的）；安裝器那一步保留，遇到已經有那一行的單元檔就不動。
 - `pending_changes` 是空的；Cockpit 和 EMQX 的本機修改都由上游解決。
 - Nextcloud 備份補丁改成對齊 `6fb1ed6f3edd`（只有行號）；它的變異測試改成指向新的基準。
+- 重建舊版：這個補丁檔所有版本共用，它的 `Base:` 行現在寫 `6fb1ed6f3edd`。所以要建置或安裝 2026.12.27-rc1
+  （Nextcloud `19a76095e00f`），須使用本倉庫 `42deff96ddab` 或更早、且仍含 2026.12.27-rc1 的 checkout；較新的
+  checkout 只帶 2026.12.29-rc1 用的補丁。
 - 新的品牌材料鎖 `2026.12.29-rc1-dual-brand.json`；兩個品牌設定和安裝器（`RELEASE`）都改用 2026.12.29-rc1。
 - 新機安裝 CI 改用新清單；`nextcloud-lock` 現在要求 Office 管理頁被拒絕，因為清單的 commit 已含 PR #13。
 - 刻意留在 2026.12.27-rc1 的：建置用的廠商版本工作流程（廠商、平台、原生版本都一樣）和更新路徑（它的「更新前」狀態）。
@@ -75,6 +80,18 @@ Hermes 實際讀到的是：套件指標指向一個乾淨的目錄，HEAD 是 `
 | 同一次執行的 mutation-check | 變更步驟的變異測試 | 失敗：一個過期的變異（M69，補丁基準那一行還寫舊的 Nextcloud commit）；下一個 commit 已修正 |
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532109914> | 母片 VM 端到端再跑一次，head `d72267c`（M69 修正後）：測試工具檢查、變異測試、第 1 和第 2 階段 | 通過：變異測試 146 個變異全部被抓到（M69 也被抓到）；第 1、第 2 階段都通過 |
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532096981> | Reproducible Ubuntu distribution，head `d72267c` | 通過 |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52540243732> | Reproducible Ubuntu distribution，head `7b03480`（第 3 輪，只改這份紀錄；push） | 通過（validate、woowtech 和 apporo 品牌計畫） |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52540254426> | Reproducible Ubuntu distribution，head `7b03480`（第 3 輪，只改這份紀錄；pull request） | 通過（validate、woowtech 和 apporo 品牌計畫） |
+
+合併進 main 之後（PR #21 合併為 `7eb2c59`，接著 PR #20 合併為 `2b2300e`）：
+
+| 執行 | 內容 | 結果 |
+| --- | --- | --- |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542479968> | 母片 VM 端到端，`7eb2c59`：測試工具檢查、變異測試、第 1 和第 2 階段 | 通過：變異測試 146 個變異全部被抓到；第 1、第 2 階段都通過 |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542480116> | Reproducible Ubuntu distribution，`7eb2c59` | 通過 |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542479971> | 建置用廠商版本，`7eb2c59`：平台套件、CLI 鎖定檔、Node.js 20、廠商更新、變異測試 | 通過（變異測試 146 個全部被抓到） |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542480065> | 新機安裝，`7eb2c59` | 通過；這次 push 它的計畫沒有選到任何套件（矩陣是空的），所以沒有實際安裝 |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52544940266> | Reproducible Ubuntu distribution，`2b2300e` | 通過 |
 
 同樣版本之前已通過、沒有重跑的：建置用廠商版本
 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52392670296>（Node.js 20、netavark 和 aardvark-dns、CLI 鎖定檔）；

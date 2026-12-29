@@ -6,11 +6,18 @@ name: Golden image VM end-to-end
 # the build components that need no private image (mcp-edge, hc-watchdog, headscale-ngrok and the
 # Apporo tunnel, both account-gated); the internal-only component is never built or pulled here.
 # The mutation check undoes each change of the component steps in a scratch copy: its tests must fail.
+# A manual run can choose scope 'checks' to run only the harness checks and the mutation check.
 on:
   push:
     branches: [main]
     paths: ['distribution/image/**', 'distribution/installer/**', 'distribution/releases/**', 'distribution/ci/vm-e2e/**', '.github/workflows/golden-image-vm-e2e.yml']
   workflow_dispatch:
+    inputs:
+      scope:
+        description: 'all: everything (default). checks: only the harness checks and the mutation check, no VM.'
+        type: choice
+        options: [all, checks]
+        default: all
 permissions:
   contents: read
 concurrency:
@@ -45,6 +52,8 @@ jobs:
   vm-e2e:
     needs: harness-checks
     runs-on: ubuntu-24.04
+    # A push has no inputs, so it always runs the VM stages; only a manual run with scope checks skips them.
+    if: inputs.scope != 'checks'
     timeout-minutes: 330
     name: vm-e2e (stage ${{ matrix.stage }})
     strategy:
