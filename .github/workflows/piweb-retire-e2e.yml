@@ -1,0 +1,39 @@
+name: Retire legacy Pi Web gateways (owner block, real run)
+# The owner block distribution/ci/piweb-retire/owner-retire-legacy-piweb.sh, really run on throwaway GitHub-hosted
+# Ubuntu 24.04 runners: stand-in units with the legacy names on documentation addresses, the upstream PWA front and
+# stand-in backends, the read-only check, refusal paths that must change nothing, the real run pasted by a second
+# sudo account, its backups and RESULT block, and a second run (ALREADY DONE). One job per option.
+# Public sources only (Woow_cockpit at pinned commits); a generated session cookie is masked; artifacts hold logs
+# and JSON results only. See distribution/ci/piweb-retire/README.md.
+on:
+  push:
+    branches: [feat/retire-legacy-piweb-gateways-20261229]
+    paths:
+      - '.github/workflows/piweb-retire-e2e.yml'
+      - 'distribution/ci/piweb-retire/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: piweb-retire-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  owner-block:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        option: [switch, retire-only, switch-putback]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run the owner block on stand-ins (option ${{ matrix.option }})
+        run: bash distribution/ci/piweb-retire/run.sh '${{ matrix.option }}' "$RUNNER_TEMP/results-${{ matrix.option }}"
+      - name: Upload logs and JSON results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: piweb-retire-${{ matrix.option }}
+          path: ${{ runner.temp }}/results-${{ matrix.option }}
+          retention-days: 3
