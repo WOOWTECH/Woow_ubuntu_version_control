@@ -375,7 +375,8 @@ make_backup() {
       if [[ -d $p ]]; then diff -r -q -- "$p" "$BK/files$p" >/dev/null || return 1; else cmp -s -- "$p" "$BK/files$p" || return 1; fi
     fi
   done <"$BK/MANIFEST"
-  chmod -R go-rwx "$BK"
+  # the copies keep their own modes (a put-back restores them with cp -a); only the backup directories are closed
+  chmod go-rwx "$BK" "$BK/files" "$BK/systemctl"
   printf 'backup %s: %s files, sums checked, copies equal the originals\n' "$BK" "$(wc -l <"$BK/SHA256SUMS")"
 }
 

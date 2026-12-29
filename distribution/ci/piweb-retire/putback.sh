@@ -10,19 +10,22 @@ SWITCHED=("$GW" /etc/woowtech-cockpit/pi-web-mode.json /usr/local/share/cockpit/
 FRONT_URL=http://127.0.0.1:29091/pi-web/
 FRONT_HDR=(-H 'Host: console.example.com' -H 'X-Forwarded-Proto: https')
 
-file_sums() { # file_sums: sha256 of every file the switch may replace, or "absent PATH"
+file_sums() { # file_sums: sha256, mode and owner of every file the switch may replace (and of the package
+  # directory), or "absent PATH"
   local f
   for f in "${SWITCHED[@]}"; do
-    if sudo test -e "$f"; then printf '%s  %s\n' "$(sudo sha256sum "$f" | cut -d' ' -f1)" "$f"; else echo "absent $f"; fi
+    if sudo test -e "$f"; then printf '%s  %s %s\n' "$(sudo sha256sum "$f" | cut -d' ' -f1)" "$(sudo stat -c '%a:%U:%G' "$f")" "$f"; else echo "absent $f"; fi
   done
+  printf 'dir %s %s\n' "$(sudo stat -c '%a:%U:%G' /usr/local/share/cockpit/woowpiweb)" /usr/local/share/cockpit/woowpiweb
 }
 backup_sums() { # backup_sums DIR: the same list, read from a backup (its copies and its MANIFEST)
   local f
   for f in "${SWITCHED[@]}"; do
-    if sudo test -e "$1/files$f"; then printf '%s  %s\n' "$(sudo sha256sum "$1/files$f" | cut -d' ' -f1)" "$f"
+    if sudo test -e "$1/files$f"; then printf '%s  %s %s\n' "$(sudo sha256sum "$1/files$f" | cut -d' ' -f1)" "$(sudo stat -c '%a:%U:%G' "$1/files$f")" "$f"
     elif sudo grep -qx "absent $f" "$1/MANIFEST"; then echo "absent $f"
     else echo "not in backup $f"; fi
   done
+  printf 'dir %s %s\n' "$(sudo stat -c '%a:%U:%G' "$1/files/usr/local/share/cockpit/woowpiweb")" /usr/local/share/cockpit/woowpiweb
 }
 legacy_ids() { # legacy_ids: states, main PIDs, start times and restarts of the LAN and VPN units, and their listeners
   local u
@@ -75,7 +78,7 @@ file_sums >"$RES/sums-pre-run.txt"
 legacy_ids >"$RES/legacy-pre-run.txt"
 snap_nobk "$RES/snap-pb-pre-run.txt"
 cat "$RES/sums-pre-run.txt" "$RES/legacy-pre-run.txt"
-check pre-run-old-gateway 'before the run the gateway program is the legacy one' grep -q "^$LEGACY_GATEWAY_SHA  $GW\$" "$RES/sums-pre-run.txt"
+check pre-run-old-gateway 'before the run the gateway program is the legacy one' grep -q "^$LEGACY_GATEWAY_SHA  [0-7]*:root:root $GW\$" "$RES/sums-pre-run.txt"
 
 verify_put_back() { # verify_put_back TAG OUT BACKUPS: the files, units and backup after a put-back (exit 4 or 5)
   local tag=$1 out=$2 nbk=$3 bk
@@ -84,11 +87,11 @@ verify_put_back() { # verify_put_back TAG OUT BACKUPS: the files, units and back
   backup_sums "$bk" >"$RES/sums-$tag-backup.txt"
   legacy_ids >"$RES/legacy-$tag-after.txt"
   snap_nobk "$RES/snap-pb-$tag-after.txt"
-  check "$tag-files-equal-pre-run" 'every replaced file is back byte for byte (sha256 equal to the pre-run snapshot; mode record absent again)' \
+  check "$tag-files-equal-pre-run" 'every replaced file is back byte for byte with its mode and owner (equal to the pre-run snapshot; mode record absent again)' \
     cmp -s "$RES/sums-pre-run.txt" "$RES/sums-$tag-after.txt"
-  check "$tag-files-equal-backup" 'the files now equal their copies in the backup (sha256)' \
+  check "$tag-files-equal-backup" 'the files now equal their copies in the backup (sha256, mode, owner)' \
     cmp -s "$RES/sums-$tag-backup.txt" "$RES/sums-$tag-after.txt"
-  check "$tag-gateway-old" 'the gateway program on disk is the legacy one' grep -q "^$LEGACY_GATEWAY_SHA  $GW\$" "$RES/sums-$tag-after.txt"
+  check "$tag-gateway-old" 'the gateway program on disk is the legacy one' grep -q "^$LEGACY_GATEWAY_SHA  [0-7]*:root:root $GW\$" "$RES/sums-$tag-after.txt"
   check "$tag-snapshot" 'unit files, unit states and listeners equal the pre-run snapshot (backup listing aside)' \
     cmp -s "$RES/snap-pb-pre-run.txt" "$RES/snap-pb-$tag-after.txt"
   check "$tag-legacy-untouched" 'LAN and VPN units never touched: active/enabled, same main PID, start time and restarts, listening' \
@@ -101,7 +104,7 @@ verify_put_back() { # verify_put_back TAG OUT BACKUPS: the files, units and back
   check "$tag-backup-mode" 'newest backup root:root 0700' test "$(sudo stat -c '%a %U %G' "$bk")" = '700 root root'
   check "$tag-backup-sums" 'newest backup SHA256SUMS verifies' sudo bash -c "cd '$bk' && sha256sum --quiet -c SHA256SUMS"
   check "$tag-backup-old-gateway" 'newest backup holds the legacy gateway program' \
-    grep -q "^$LEGACY_GATEWAY_SHA  $GW\$" "$RES/sums-$tag-backup.txt"
+    grep -q "^$LEGACY_GATEWAY_SHA  [0-7]*:root:root $GW\$" "$RES/sums-$tag-backup.txt"
   check "$tag-backup-dropin" 'newest backup holds the public unit drop-in' \
     sudo test -f "$bk/files/etc/systemd/system/woowtech-piweb-gateway-public.service.d/90-ci-fault.conf"
   check "$tag-new-program-ran" 'the new program was installed and the public unit restarted with it (fixture rejected it)' \
