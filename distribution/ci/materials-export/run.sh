@@ -29,7 +29,8 @@ IMAGES=(
 step() { echo; echo "=== $* ($(date -u +%H:%M:%S))"; }
 used() { python3 -c 'import os,sys; s=os.statvfs(sys.argv[1]); print((s.f_blocks-s.f_bfree)*s.f_frsize)' "$1"; }
 avail() { python3 -c 'import os,sys; s=os.statvfs(sys.argv[1]); print(s.f_bavail*s.f_frsize)' "$1"; }
-listing() { find "$1" -printf '%P %s %T@\n' 2>/dev/null | sort; }
+# Entries the runner cannot read (lost+found) are skipped; find's exit status is not the point here.
+listing() { { find "$1" -printf '%P %s %T@\n' 2>/dev/null || true; } | sort; }
 loopfs() { # name size-MiB mountpoint owner
   truncate -s "${2}M" "$WORK/$1.img"
   mkfs.ext4 -q -m 0 -F "$WORK/$1.img"
@@ -124,8 +125,6 @@ for ref in refs:
 json.dump({'schema_version': 1, 'release': '2099.01.01-ci', 'images': images}, open(path, 'w'), indent=2)
 print(len(images), 'images, uncompressed', sum(i['size'] for i in images.values()), 'bytes')
 PY
-OCI_SMALLEST=$(python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["images"]; o=sorted((v["size"],k) for k,v in i.items() if v["archive_format"]=="oci-archive"); print(o[0][1] if o else "")' "$WORK/lock.json")
-echo "smallest oci-archive image: ${OCI_SMALLEST:-none}"
 SET_RAW=$(python3 -c 'import json,sys; print(sum(i["size"] for i in json.load(open(sys.argv[1]))["images"].values()))' "$WORK/lock.json")
 
 step "Fill the source filesystem until it cannot stage the set"
@@ -136,6 +135,9 @@ SRC_FREE=$(avail /mnt/src)
 SRC_USED0=$(used /mnt/src)
 echo "set uncompressed $SET_RAW bytes; source free now $SRC_FREE bytes"
 mkdir -p /mnt/src/tmp /mnt/src/same-fs-target
+# Control image: the largest oci-archive stand-in that fits half the source free space.
+OCI_CONTROL=$(python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["images"]; o=sorted((v["size"],k) for k,v in i.items() if v["archive_format"]=="oci-archive" and v["size"]<int(sys.argv[2])//2); print(o[-1][1] if o else "")' "$WORK/lock.json" "$SRC_FREE")
+echo "control oci-archive image: ${OCI_CONTROL:-none}"
 
 step "Refusals before any export (nothing may change)"
 expect_refusal refuse_same_filesystem /mnt/src/same-fs-target \
@@ -163,13 +165,13 @@ expect_refusal refuse_no_room_ssh /mnt/remote/materials \
   python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" --margin 2000000000
 
 MARGIN=(--margin 52428800)
-if [ -n "$OCI_SMALLEST" ]; then
+if [ -n "$OCI_CONTROL" ]; then
   expect_refusal refuse_ssh_spool_missing /mnt/remote/materials \
     python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" "${MARGIN[@]}"
   expect_refusal refuse_ssh_spool_same_filesystem /mnt/remote/materials \
     python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" "${MARGIN[@]}" --tmpdir /mnt/src/tmp
   step "Control: the peak sampler sees podman's oci-archive spool when TMPDIR is on the source filesystem"
-  peak_run control_spill env TMPDIR=/mnt/src/tmp sh -c "podman save --format oci-archive --uncompressed $OCI_SMALLEST | wc -c"
+  peak_run control_spill env TMPDIR=/mnt/src/tmp sh -c "podman save --format oci-archive --uncompressed $OCI_CONTROL | wc -c"
   if [ "${M[control_spill_source_peak_growth]}" -gt 1048576 ]; then R[control_sampler_detects_spill]=pass; else R[control_sampler_detects_spill]=fail; fi
   SRC_USED0=$(used /mnt/src)
 fi
