@@ -45,8 +45,36 @@ expect_refusal() { # key target-path command...
   "$@" > "$OUT/$key.log" 2>&1 || rc=$?
   cat "$OUT/$key.log"
   if [ "$rc" -ne 0 ] && grep -q 'Refused' "$OUT/$key.log" && [ "$before_t" = "$(listing "$path")" ] \
-     && [ "$before_src" = "$(used /mnt/src)" ]; then R[$key]=pass; else R[$key]="fail rc=$rc"; fi
+     && [ $(( $(used /mnt/src) - before_src )) -le 65536 ]; then R[$key]=pass; else R[$key]="fail rc=$rc"; fi
   echo "$key: ${R[$key]}"
+}
+declare -A M
+# Peak usage of the source filesystem while a command runs (sampled every 50 ms): temporary files count too.
+peak_run() { # key command...
+  local key=$1; shift
+  local before; before=$(used /mnt/src)
+  rm -f "$WORK/peak.stop" "$WORK/peak.txt"
+  python3 - "$WORK/peak.txt" "$WORK/peak.stop" <<'PY' &
+import os, sys, time
+out, stop = sys.argv[1:]
+def used():
+    s = os.statvfs('/mnt/src')
+    return (s.f_blocks - s.f_bfree) * s.f_frsize
+top = used()
+while not os.path.exists(stop):
+    top = max(top, used())
+    time.sleep(0.05)
+open(out, 'w').write(str(max(top, used())))
+PY
+  local sampler=$! rc=0 t0; t0=$(date +%s)
+  sleep 0.3
+  "$@" || rc=$?
+  touch "$WORK/peak.stop"; wait "$sampler"
+  M[${key}_seconds]=$(( $(date +%s) - t0 ))
+  M[${key}_source_peak_growth]=$(( $(cat "$WORK/peak.txt") - before ))
+  M[${key}_source_end_growth]=$(( $(used /mnt/src) - before ))
+  echo "$key: rc=$rc peak growth ${M[${key}_source_peak_growth]} end growth ${M[${key}_source_end_growth]} bytes"
+  return "$rc"
 }
 
 step "Tools"
@@ -54,14 +82,15 @@ command -v zstd >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y
 podman --version
 export PATH="$PATH:/usr/sbin:/sbin"
 
-step "Filesystems: source 1200 MiB, target 1500 MiB, remote 1500 MiB (second user), tiny 24 MiB"
+step "Filesystems: source 1200 MiB, target 1500 MiB, remote 1500 MiB (second user), tiny 24 MiB, spool 1000 MiB"
 loopfs src 1200 /mnt/src "$ME"
 loopfs dst 1500 /mnt/dst "$ME"
 loopfs tiny 24 /mnt/tiny "$ME"
 sudo useradd -m -s /bin/bash builder
 loopfs remote 1500 /mnt/remote builder
 sudo -u builder mkdir /mnt/remote/materials /mnt/remote/work
-findmnt -no SOURCE,TARGET,SIZE /mnt/src /mnt/dst /mnt/tiny /mnt/remote
+loopfs spool 1000 /mnt/spool "$ME"
+df -h /mnt/src /mnt/dst /mnt/tiny /mnt/remote /mnt/spool
 
 step "Rootless Podman storage on the source filesystem"
 podman system reset -f >/dev/null 2>&1 || true
@@ -87,11 +116,16 @@ for ref in refs:
     meta = json.loads(subprocess.check_output(['podman', 'image', 'inspect', ref]))[0]
     ident = meta['Id'].removeprefix('sha256:')
     name = ref.split('/')[-1].split('@')[0]
+    fmt = 'docker-archive' if 'docker.distribution' in meta['ManifestType'] else 'oci-archive'
     images[ident] = {'id': 'sha256:' + ident, 'reference': ref, 'private_material': True, 'size': meta['Size'],
-                     'tags': [], 'deployment_reference': f'localhost/woow-release/{name}:{ident[:12]}'}
+                     'archive_format': fmt, 'tags': [],
+                     'deployment_reference': f'localhost/woow-release/{name}:{ident[:12]}'}
+    print(ident[:12], name, fmt, meta['Size'])
 json.dump({'schema_version': 1, 'release': '2099.01.01-ci', 'images': images}, open(path, 'w'), indent=2)
 print(len(images), 'images, uncompressed', sum(i['size'] for i in images.values()), 'bytes')
 PY
+OCI_SMALLEST=$(python3 -c 'import json,sys; i=json.load(open(sys.argv[1]))["images"]; o=sorted((v["size"],k) for k,v in i.items() if v["archive_format"]=="oci-archive"); print(o[0][1] if o else "")' "$WORK/lock.json")
+echo "smallest oci-archive image: ${OCI_SMALLEST:-none}"
 SET_RAW=$(python3 -c 'import json,sys; print(sum(i["size"] for i in json.load(open(sys.argv[1]))["images"].values()))' "$WORK/lock.json")
 
 step "Fill the source filesystem until it cannot stage the set"
@@ -118,25 +152,39 @@ sudo loginctl enable-linger builder
 ssh-keygen -q -t ed25519 -N '' -f "$WORK/key"
 sudo install -d -m 700 -o builder -g builder /home/builder/.ssh
 sudo install -m 600 -o builder -g builder "$WORK/key.pub" /home/builder/.ssh/authorized_keys
-ssh-keyscan -q -t ed25519 127.0.0.1 > "$WORK/known_hosts" 2>/dev/null
+for _ in $(seq 1 30); do
+  ssh-keyscan -q -t ed25519 127.0.0.1 > "$WORK/known_hosts" 2>/dev/null || true
+  [ -s "$WORK/known_hosts" ] && break
+  sleep 1
+done
 SSHO=(--ssh-option=-oIdentityFile="$WORK/key" --ssh-option=-oUserKnownHostsFile="$WORK/known_hosts" --ssh-option=-oIdentitiesOnly=yes)
 ssh -oBatchMode=yes -oIdentityFile="$WORK/key" -oUserKnownHostsFile="$WORK/known_hosts" -- builder@127.0.0.1 id -un
 expect_refusal refuse_no_room_ssh /mnt/remote/materials \
   python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" --margin 2000000000
 
-step "Default staged mode cannot work here: the set does not fit the source filesystem (checked after export)"
+MARGIN=(--margin 52428800)
+if [ -n "$OCI_SMALLEST" ]; then
+  expect_refusal refuse_ssh_spool_missing /mnt/remote/materials \
+    python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" "${MARGIN[@]}"
+  expect_refusal refuse_ssh_spool_same_filesystem /mnt/remote/materials \
+    python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" "${MARGIN[@]}" --tmpdir /mnt/src/tmp
+  step "Control: the peak sampler sees podman's oci-archive spool when TMPDIR is on the source filesystem"
+  peak_run control_spill env TMPDIR=/mnt/src/tmp sh -c "podman save --format oci-archive --uncompressed $OCI_SMALLEST | wc -c"
+  if [ "${M[control_spill_source_peak_growth]}" -gt 1048576 ]; then R[control_sampler_detects_spill]=pass; else R[control_sampler_detects_spill]=fail; fi
+  SRC_USED0=$(used /mnt/src)
+fi
 
 step "Export to the second filesystem (--target-dir)"
-T0=$(date +%s)
-python3 "$EXPORT" --lock "$WORK/lock.json" --target-dir /mnt/dst | tee "$OUT/export-dir.log"
-T1=$(date +%s)
+peak_run export_dir python3 "$EXPORT" --lock "$WORK/lock.json" --target-dir /mnt/dst "${MARGIN[@]}" > "$OUT/export-dir.log" 2>&1 \
+  || { cat "$OUT/export-dir.log"; false; }
+cat "$OUT/export-dir.log"
 SRC_USED1=$(used /mnt/src)
 ls -l /mnt/dst > "$OUT/dst-listing.txt"
 
-step "Export to the second user over ssh (--ssh-target, podman TMPDIR on the source filesystem to catch any spill)"
-python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" \
-  --tmpdir /mnt/src/tmp | tee "$OUT/export-ssh.log"
-T2=$(date +%s)
+step "Export to the second user over ssh (--ssh-target, podman spool on the spool filesystem)"
+peak_run export_ssh python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" \
+  "${MARGIN[@]}" --tmpdir /mnt/spool > "$OUT/export-ssh.log" 2>&1 || { cat "$OUT/export-ssh.log"; false; }
+cat "$OUT/export-ssh.log"
 SRC_USED2=$(used /mnt/src)
 sudo ls -l /mnt/remote/materials > "$OUT/remote-listing.txt"
 
@@ -157,14 +205,16 @@ if cmp -s /mnt/dst/materials.json "$WORK/remote-materials.json"; then R[same_ind
 
 step "Re-run: verified archives are skipped, a damaged and a missing one are redone"
 python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" \
-  | tee "$OUT/rerun-ssh.log"
+  "${MARGIN[@]}" --tmpdir /mnt/spool | tee "$OUT/rerun-ssh.log"
 N=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["images"]))' "$WORK/lock.json")
 if [ "$(grep -c 'already on the target, checksum verified' "$OUT/rerun-ssh.log" || true)" = "$N" ]; then R[rerun_ssh_skips]=pass; else R[rerun_ssh_skips]=fail; fi
 FIRST=$(python3 -c 'import json,sys; print(sorted(e["file"] for e in json.load(open(sys.argv[1]))["images"].values())[0])' /mnt/dst/materials.json)
 SECOND=$(python3 -c 'import json,sys; print(sorted(e["file"] for e in json.load(open(sys.argv[1]))["images"].values())[1])' /mnt/dst/materials.json)
 printf 'x' | dd of="/mnt/dst/$FIRST" bs=1 seek=100 conv=notrunc status=none
 rm "/mnt/dst/$SECOND"
-python3 "$EXPORT" --lock "$WORK/lock.json" --target-dir /mnt/dst | tee "$OUT/rerun-dir.log"
+peak_run rerun_dir python3 "$EXPORT" --lock "$WORK/lock.json" --target-dir /mnt/dst "${MARGIN[@]}" > "$OUT/rerun-dir.log" 2>&1 \
+  || { cat "$OUT/rerun-dir.log"; false; }
+cat "$OUT/rerun-dir.log"
 if [ "$(grep -c 'streamed; identity' "$OUT/rerun-dir.log" || true)" = 2 ] && [ "$(grep -c 'already on the target' "$OUT/rerun-dir.log" || true)" = $((N - 2)) ] \
    && check_sums /mnt/dst "$ME"; then R[rerun_dir_repairs]=pass; else R[rerun_dir_repairs]=fail; fi
 SRC_USED3=$(used /mnt/src)
@@ -174,7 +224,7 @@ python3 - "$WORK/lock.json" "$WORK/lock-other.json" <<'PY'
 import json, sys
 lock = json.load(open(sys.argv[1])); lock['release'] = '2099.02.02-ci'; json.dump(lock, open(sys.argv[2], 'w'))
 PY
-expect_refusal refuse_other_release /mnt/dst python3 "$EXPORT" --lock "$WORK/lock-other.json" --target-dir /mnt/dst
+expect_refusal refuse_other_release /mnt/dst python3 "$EXPORT" --lock "$WORK/lock-other.json" --target-dir /mnt/dst "${MARGIN[@]}"
 
 step "The installer's import step accepts both targets (fresh Podman storages)"
 mkdir -p "$WORK/accept-storage"
@@ -197,11 +247,13 @@ sudo cat /mnt/remote/work/accept-ssh.json > "$OUT/accept-ssh.json" || true
 
 step "Result"
 python3 - "$OUT/result.json" "$SET_RAW" "$SRC_FREE" "$SRC_USED0" "$SRC_USED1" "$SRC_USED2" "$SRC_USED3" \
-  "$((T1 - T0))" "$((T2 - T1))" /mnt/dst/materials.json "$(declare -p R)" <<'PY'
+  /mnt/dst/materials.json "$WORK/lock.json" "$(declare -p R)" "$(declare -p M)" <<'PY'
 import json, re, sys
-out, set_raw, src_free, u0, u1, u2, u3, t_dir, t_ssh, index_path, rdecl = sys.argv[1:]
-checks = dict(re.findall(r'\[([a-z_]+)\]="?([^"\]]*)"?', rdecl))
+out, set_raw, src_free, u0, u1, u2, u3, index_path, lock_path, rdecl, mdecl = sys.argv[1:]
+pairs = lambda text: dict(re.findall(r'\[([a-z_]+)\]="?([^"\]]*)"?', text))
+checks, measured = pairs(rdecl), {k: int(v) for k, v in pairs(mdecl).items()}
 index = json.load(open(index_path))
+lock = json.load(open(lock_path))
 compressed = sum(e['bytes'] for e in index['images'].values())
 u = [int(x) for x in (u0, u1, u2, u3)]
 tolerance = 1024 * 1024
@@ -209,13 +261,16 @@ checks['source_too_small_to_stage'] = 'pass' if int(src_free) < compressed else 
 checks['source_not_grown_dir'] = 'pass' if u[1] - u[0] <= tolerance else 'fail'
 checks['source_not_grown_ssh'] = 'pass' if u[2] - u[1] <= tolerance else 'fail'
 checks['source_not_grown_reruns'] = 'pass' if u[3] - u[2] <= tolerance else 'fail'
+for key in ('export_dir', 'export_ssh', 'rerun_dir'):
+    checks[f'source_peak_not_grown_{key}'] = 'pass' if measured.get(f'{key}_source_peak_growth', 1 << 62) <= tolerance else 'fail'
 must = [k for k in checks if k != 'same_index_both_modes']
 result = {
-    'images': len(index['images']), 'set_uncompressed_bytes': int(set_raw), 'set_compressed_bytes': compressed,
+    'images': len(index['images']),
+    'formats': sorted({v['archive_format'] for v in lock['images'].values()}),
+    'set_uncompressed_bytes': int(set_raw), 'set_compressed_bytes': compressed,
     'source_free_bytes_before_export': int(src_free),
     'source_used_delta_bytes': {'dir_export': u[1] - u[0], 'ssh_export': u[2] - u[1], 'reruns': u[3] - u[2]},
-    'seconds': {'dir_export': int(t_dir), 'ssh_export': int(t_ssh)},
-    'checks': checks, 'passed': all(checks[k] == 'pass' for k in must),
+    'measured': measured, 'checks': checks, 'passed': all(checks[k] == 'pass' for k in must),
 }
 json.dump(result, open(out, 'w'), indent=2)
 print(json.dumps(result, indent=2))

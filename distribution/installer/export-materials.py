@@ -10,6 +10,8 @@ verify it again on the target, and write materials.json and the archives only on
 They refuse, before anything is written, a target on the same filesystem as the Podman storage
 (directory mode), a target without room for the remaining set plus a margin, or a target that
 belongs to another release. Re-running skips archives whose checksum still verifies.
+Podman stages an oci-archive image (uncompressed) in its TMPDIR before streaming it: in directory
+mode TMPDIR is a folder on the target; with --ssh-target give --tmpdir on another filesystem.
 """
 import argparse
 import fcntl
@@ -218,6 +220,7 @@ def sha256_file(path):
 
 class DirTarget:
     """A mounted directory on another filesystem."""
+    tmpdir_on_target = True
 
     def __init__(self, path, graphroot):
         self.path = path
@@ -285,6 +288,7 @@ class DirTarget:
 
 class SshTarget:
     """A directory on the build machine, reached with ssh (key login; the directory must exist)."""
+    tmpdir_on_target = False
 
     def __init__(self, spec, ssh_options):
         host, sep, path = spec.partition(':')
@@ -329,9 +333,6 @@ class SshTarget:
     def checksum(self, name):
         return self.run(f'sha256sum {self._q(name)}').stdout.decode().split()[0]
 
-    def tmpdir(self):
-        return None
-
     def cleanup(self):
         pass
 
@@ -364,14 +365,18 @@ class SshTarget:
         self.run(f'cat > {self._q(temp)} && mv -f {self._q(temp)} {self._q("materials.json")}', input=text.encode())
 
 
-def plan_stream(lock, target, images, margin):
-    """Read-only preflight. Returns (records, todo). Refuses (SystemExit) before anything is written."""
+def plan_stream(lock, target, images, metas, margin):
+    """Read-only preflight. Returns (records, todo, free, remaining, spool). Refuses before anything is written.
+
+    spool: the largest uncompressed image still to export as oci-archive. Podman stages an oci-archive as an
+    OCI layout in its temporary directory for big files (TMPDIR) before it streams the tar, so that much room
+    is needed there for one image at a time (docker-archive streams without it)."""
     free = target.preflight()
     previous = target.read_index()
     if previous and previous.get('release') != lock['release']:
         raise SystemExit('Refused: the target belongs to another release. Nothing was changed.')
     records = dict(previous.get('images', {}))
-    todo, remaining = [], 0
+    todo, remaining, spool = [], 0, 0
     for ident, record in images:
         old = records.get(ident)
         size = target.existing_size(old['file']) if old else None
@@ -379,24 +384,50 @@ def plan_stream(lock, target, images, margin):
         todo.append((ident, record, done))
         if not done:
             # Upper bound: the uncompressed image size (the archive is compressed and smaller).
-            remaining += int(record.get('size') or 0)
-    if free < remaining + margin:
-        raise SystemExit(f'Refused: the target has {free} bytes free, the remaining set needs up to {remaining} '
-                         f'bytes plus a margin of {margin}. Nothing was changed.')
-    return records, todo, free, remaining
+            raw = int(record.get('size') or metas[ident].get('Size') or 0)
+            remaining += raw
+            if archive_format(record, metas[ident])[0] == 'oci-archive':
+                spool = max(spool, raw)
+    need = remaining + margin + (spool if target.tmpdir_on_target else 0)
+    if free < need:
+        raise SystemExit(f'Refused: the target has {free} bytes free, the remaining set needs up to {need} bytes '
+                         f'(archives {remaining}, podman spool {spool if target.tmpdir_on_target else 0}, margin '
+                         f'{margin}). Nothing was changed.')
+    return records, todo, free, remaining, spool
+
+
+def check_spool(tmpdir, graphroot, spool, margin):
+    """--ssh-target: podman's TMPDIR for oci-archive images must be on another filesystem with room for one image."""
+    if not spool:
+        return
+    if tmpdir is None:
+        raise SystemExit(f'Refused: the set has oci-archive images (podman stages up to {spool} bytes per image in its '
+                         'temporary directory); give --tmpdir on another filesystem than the Podman storage, for '
+                         'example a USB disk. Nothing was changed.')
+    if not tmpdir.is_dir() or not os.access(tmpdir, os.W_OK):
+        raise SystemExit(f'Refused: --tmpdir {tmpdir} is not an existing writable directory. Nothing was changed.')
+    if same_filesystem(tmpdir, graphroot):
+        raise SystemExit('Refused: --tmpdir is on the same filesystem as the Podman storage. Nothing was changed.')
+    free = shutil.disk_usage(tmpdir).free
+    if free < spool + margin:
+        raise SystemExit(f'Refused: --tmpdir has {free} bytes free, podman needs up to {spool} bytes plus a margin of '
+                         f'{margin}. Nothing was changed.')
 
 
 def export_stream(args, lock):
+    graphroot = args.graphroot or podman_graphroot()
     if args.target_dir:
-        graphroot = args.graphroot or podman_graphroot()
         target = DirTarget(args.target_dir.resolve(), graphroot)
     else:
         target = SshTarget(args.ssh_target, args.ssh_option or [])
     images = selected_images(lock, args.all)
     # Inspect every image first (identity, credential-like metadata): refusals before any write.
     metas = {ident: inspect_image(ident) for ident, _ in images}
-    records, todo, free, remaining = plan_stream(lock, target, images, args.margin)
-    print(f'target {target.describe()}: {free} bytes free, remaining set up to {remaining} bytes', flush=True)
+    records, todo, free, remaining, spool = plan_stream(lock, target, images, metas, args.margin)
+    if not target.tmpdir_on_target:
+        check_spool(args.tmpdir, graphroot, spool, args.margin)
+    print(f'target {target.describe()}: {free} bytes free, remaining set up to {remaining} bytes, '
+          f'podman spool up to {spool} bytes', flush=True)
     if args.preflight_only:
         print('Preflight passed; nothing was written.', flush=True)
         return
@@ -407,11 +438,9 @@ def export_stream(args, lock):
         except BlockingIOError:
             raise SystemExit('Another export with this lock file is running.')
         env = dict(os.environ)
-        tmp = target.tmpdir()
+        tmp = target.tmpdir() if target.tmpdir_on_target else args.tmpdir
         if tmp is not None:
             env['TMPDIR'] = str(tmp)
-        elif args.tmpdir:
-            env['TMPDIR'] = str(args.tmpdir)
         try:
             for ident, record, done in todo:
                 fmt, suffix = archive_format(record, metas[ident])
@@ -443,7 +472,7 @@ def main(argv=None):
     parser.add_argument('--ssh-option', action='append', help='Extra ssh argument, repeatable (for example -i, -p)')
     parser.add_argument('--margin', type=int, default=DEFAULT_MARGIN, help='Free bytes to keep on the target')
     parser.add_argument('--graphroot', type=Path, help='Podman storage directory (default: podman info)')
-    parser.add_argument('--tmpdir', type=Path, help='--ssh-target only: TMPDIR for podman save, on another filesystem')
+    parser.add_argument('--tmpdir', type=Path, help='--ssh-target: TMPDIR for podman save (needed for oci-archive images), on another filesystem')
     parser.add_argument('--preflight-only', action='store_true', help='Streaming modes: check and exit, write nothing')
     args = parser.parse_args(argv)
     os.umask(0o077)

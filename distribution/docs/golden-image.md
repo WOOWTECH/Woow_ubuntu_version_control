@@ -267,14 +267,21 @@ target, check the image identity on the stream, compute the SHA-256 on the strea
 on the target, and write `materials.json` only there. Nothing is written under the reference
 machine's own filesystem.
 
-Both modes first check, and refuse without writing anything: a target on the same filesystem as the
-Podman storage (directory mode), a target with less free space than the remaining set (uncompressed
-sizes, an upper bound) plus a 2 GiB margin, a missing target, a target of another release. A
+Podman writes an `oci-archive` image (7 of the 21, the largest 8.70 GB) uncompressed into its
+temporary directory before it streams it. In directory mode that temporary directory is a folder on
+the target; in SSH mode `--tmpdir` must name a directory on another disk with room for the largest
+such image plus the margin (about 11 GB). Both modes first check, and refuse without writing
+anything: a target on the same filesystem as the Podman storage (directory mode), a target with less
+free space than the remaining set (uncompressed sizes, an upper bound) plus the spool (directory
+mode) plus a 2 GiB margin, a missing target, a target of another release, and in SSH mode a missing
+`--tmpdir`, one on the Podman storage filesystem or one without room. A
 re-run skips archives whose checksum still verifies and redoes damaged or missing ones, so an
 interrupted export is simply run again.
 
-**Path A, USB disk (recommended).** A USB 3 disk (blue port, at least 40 GB free, ext4 or exFAT;
-not FAT32, an archive can pass 4 GB) plugged into the reference machine.
+**Path A, USB disk (recommended).** A USB 3 disk (blue port, at least 45 GB free, so a 64 GB disk or
+larger; ext4 or exFAT, not FAT32, an archive can pass 4 GB) plugged into the reference machine. The
+preflight asks for 33.45 GB + 8.70 GB + 2 GiB = about 44.3 GB; the archives themselves take 10 to
+15 GB.
 
 1. On the reference machine, from a clean checkout of the reviewed commit, as the account that runs
    the containers: mount the disk, then
@@ -289,11 +296,13 @@ not FAT32, an archive can pass 4 GB) plugged into the reference machine.
 
 **Path B, wired network over SSH.** Both machines wired to the same gigabit switch; the build machine
 has SSH on during the build (step 1 of "Step by step"). Use a key login from the reference machine to
-the build machine's service account.
+the build machine's service account. A USB stick of at least 16 GB still has to be plugged into the
+reference machine for podman's spool (`--tmpdir <usb>/spool`); it ends empty. Path B is for when only
+a small stick is at hand; otherwise path A is simpler.
 
 1. On the build machine: `sudo mkdir -p /mnt/materials/images && sudo chown woow: /mnt/materials/images`.
 2. On the reference machine:
-   `python3 distribution/installer/export-materials.py --lock distribution/releases/<release>/lock.json --ssh-target woow@<build-lan-ip>:/mnt/materials/images --preflight-only`,
+   `python3 distribution/installer/export-materials.py --lock distribution/releases/<release>/lock.json --ssh-target woow@<build-lan-ip>:/mnt/materials/images --tmpdir <usb>/spool --preflight-only`,
    then the same without `--preflight-only` (extra ssh arguments with `--ssh-option=-i<key>`).
 3. Check on the build machine with the same `sha256sum -c` line as in path A.
 4. The archives then sit on the build machine's own disk. Seal does not remove them: delete

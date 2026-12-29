@@ -91,8 +91,8 @@ class ExportMaterialsTest(unittest.TestCase):
         self.fs_patch.start()
         self.addCleanup(self.fs_patch.stop)
 
-    def write_lock(self, ids, release='2099.01.01-rc1'):
-        images = {ident: {'private_material': True, 'size': 300_000, 'archive_format': 'docker-archive'} for ident in ids}
+    def write_lock(self, ids, release='2099.01.01-rc1', fmt='docker-archive'):
+        images = {ident: {'private_material': True, 'size': 300_000, 'archive_format': fmt} for ident in ids}
         self.lock.write_text(json.dumps({'release': release, 'images': images}))
 
     def run_export(self, *extra):
@@ -184,26 +184,57 @@ class ExportMaterialsTest(unittest.TestCase):
         self.assertFalse((self.target / f'{bad}.docker.tar.zst').exists())
 
     def test_ssh_mode(self):
-        out = self.run_export('--ssh-target', f'builder@example.invalid:{self.target}', '--ssh-option=-p2222')
+        out = self.run_export('--ssh-target', f'builder@example.invalid:{self.target}', '--graphroot', str(self.graphroot), '--ssh-option=-p2222')
         self.assertEqual(out.count('streamed; identity and checksum verified on the target'), 3)
         self.check_target(self.target)
-        out = self.run_export('--ssh-target', f'builder@example.invalid:{self.target}')
+        out = self.run_export('--ssh-target', f'builder@example.invalid:{self.target}', '--graphroot', str(self.graphroot))
         self.assertEqual(out.count('already on the target, checksum verified'), 3)
 
     def test_ssh_missing_dir_refused(self):
         missing = self.tmp / 'absent'
         with self.assertRaisesRegex(SystemExit, 'not an existing writable directory'):
-            self.run_export('--ssh-target', f'builder@example.invalid:{missing}')
+            self.run_export('--ssh-target', f'builder@example.invalid:{missing}', '--graphroot', str(self.graphroot))
         self.assertFalse(missing.exists())
 
     def test_ssh_no_room_refused(self):
         with self.assertRaisesRegex(SystemExit, 'Refused: the target has'):
-            self.run_export('--ssh-target', f'builder@example.invalid:{self.target}', '--margin', str(10 ** 18))
+            self.run_export('--ssh-target', f'builder@example.invalid:{self.target}', '--graphroot', str(self.graphroot), '--margin', str(10 ** 18))
+        self.assertEqual(list(self.target.iterdir()), [])
+
+    def test_ssh_oci_needs_spool_on_other_filesystem(self):
+        self.write_lock(self.ids, fmt='oci-archive')
+        ssh = ('--ssh-target', f'builder@example.invalid:{self.target}', '--graphroot', str(self.graphroot))
+        with self.assertRaisesRegex(SystemExit, 'give --tmpdir'):
+            self.run_export(*ssh)
+        spool = self.tmp / 'spool'
+        spool.mkdir()
+        tiny = unittest.mock.Mock(return_value=unittest.mock.Mock(free=10))
+        with unittest.mock.patch.object(export.shutil, 'disk_usage', tiny), \
+                self.assertRaisesRegex(SystemExit, 'podman needs up to'):
+            self.run_export(*ssh, '--tmpdir', str(spool))
+        self.fs_patch.stop()
+        try:
+            with self.assertRaisesRegex(SystemExit, 'same filesystem'):
+                self.run_export(*ssh, '--tmpdir', str(spool))
+        finally:
+            self.fs_patch.start()
+        self.assertEqual(list(self.target.iterdir()), [])
+        out = self.run_export(*ssh, '--tmpdir', str(spool))
+        self.assertEqual(out.count('streamed; identity and checksum verified on the target'), 3)
+        self.assertEqual(list(spool.iterdir()), [])
+
+    def test_dir_oci_counts_spool(self):
+        self.write_lock(self.ids, fmt='oci-archive')
+        free = shutil.disk_usage(self.target).free
+        # Room for the archives (3 x 300000) and the margin, but not for the spool of one image on top.
+        margin = free - 3 * 300_000 - 150_000
+        with self.assertRaisesRegex(SystemExit, 'podman spool 300000'):
+            self.run_export(*self.dir_args('--margin', str(margin)))
         self.assertEqual(list(self.target.iterdir()), [])
 
     def test_ssh_target_syntax(self):
         with self.assertRaises(SystemExit):
-            self.run_export('--ssh-target', 'builder@example.invalid:relative/dir')
+            self.run_export('--ssh-target', 'builder@example.invalid:relative/dir', '--graphroot', str(self.graphroot))
 
 
 if __name__ == '__main__':
