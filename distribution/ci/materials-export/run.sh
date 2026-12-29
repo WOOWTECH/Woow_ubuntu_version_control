@@ -6,14 +6,17 @@
 # filesystem (--target-dir) and to a second local user over ssh (--ssh-target); the installer's own
 # import step accepts both; the source filesystem does not grow; the refusal paths change nothing.
 # Writes logs and result.json only. Needs sudo (runner only).
-set -euo pipefail
+set -Eeuo pipefail
 OUT=$1
 mkdir -p "$OUT"
 DIST=$(cd "$(dirname "$0")/../.." && pwd)
 EXPORT="$DIST/installer/export-materials.py"
 WORK=$RUNNER_TEMP/materials-export
+ME=$(id -un)
 mkdir -p "$WORK"
 exec > >(tee "$OUT/run.log") 2>&1
+trap 'echo "FAILED at line $LINENO: $BASH_COMMAND"' ERR
+trap 'sleep 1' EXIT
 
 IMAGES=(
   docker.io/library/alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
@@ -32,7 +35,7 @@ loopfs() { # name size-MiB mountpoint owner
   mkfs.ext4 -q -m 0 -F "$WORK/$1.img"
   sudo mkdir -p "$3"
   sudo mount -o loop "$WORK/$1.img" "$3"
-  sudo chown "$4:$4" "$3"
+  sudo chown "$4:" "$3"
 }
 declare -A R
 expect_refusal() { # key target-path command...
@@ -52,9 +55,9 @@ podman --version
 export PATH="$PATH:/usr/sbin:/sbin"
 
 step "Filesystems: source 1200 MiB, target 1500 MiB, remote 1500 MiB (second user), tiny 24 MiB"
-loopfs src 1200 /mnt/src "$USER"
-loopfs dst 1500 /mnt/dst "$USER"
-loopfs tiny 24 /mnt/tiny "$USER"
+loopfs src 1200 /mnt/src "$ME"
+loopfs dst 1500 /mnt/dst "$ME"
+loopfs tiny 24 /mnt/tiny "$ME"
 sudo useradd -m -s /bin/bash builder
 loopfs remote 1500 /mnt/remote builder
 sudo -u builder mkdir /mnt/remote/materials /mnt/remote/work
@@ -147,7 +150,7 @@ for entry in index['images'].values():
 PY
   if [ "$2" = builder ]; then sudo -u builder sh -c "cd $1 && sha256sum -c" < "$WORK/sums.txt"; else (cd "$1" && sha256sum -c "$WORK/sums.txt"); fi
 }
-if check_sums /mnt/dst "$USER"; then R[sums_dir]=pass; else R[sums_dir]=fail; fi
+if check_sums /mnt/dst "$ME"; then R[sums_dir]=pass; else R[sums_dir]=fail; fi
 sudo cat /mnt/remote/materials/materials.json > "$WORK/remote-materials.json"
 if check_sums /mnt/remote/materials builder; then R[sums_ssh]=pass; else R[sums_ssh]=fail; fi
 if cmp -s /mnt/dst/materials.json "$WORK/remote-materials.json"; then R[same_index_both_modes]=yes; else R[same_index_both_modes]=no; fi
@@ -156,14 +159,14 @@ step "Re-run: verified archives are skipped, a damaged and a missing one are red
 python3 "$EXPORT" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" \
   | tee "$OUT/rerun-ssh.log"
 N=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["images"]))' "$WORK/lock.json")
-if [ "$(grep -c 'already on the target, checksum verified' "$OUT/rerun-ssh.log")" = "$N" ]; then R[rerun_ssh_skips]=pass; else R[rerun_ssh_skips]=fail; fi
+if [ "$(grep -c 'already on the target, checksum verified' "$OUT/rerun-ssh.log" || true)" = "$N" ]; then R[rerun_ssh_skips]=pass; else R[rerun_ssh_skips]=fail; fi
 FIRST=$(python3 -c 'import json,sys; print(sorted(e["file"] for e in json.load(open(sys.argv[1]))["images"].values())[0])' /mnt/dst/materials.json)
 SECOND=$(python3 -c 'import json,sys; print(sorted(e["file"] for e in json.load(open(sys.argv[1]))["images"].values())[1])' /mnt/dst/materials.json)
 printf 'x' | dd of="/mnt/dst/$FIRST" bs=1 seek=100 conv=notrunc status=none
 rm "/mnt/dst/$SECOND"
 python3 "$EXPORT" --lock "$WORK/lock.json" --target-dir /mnt/dst | tee "$OUT/rerun-dir.log"
-if [ "$(grep -c 'streamed; identity' "$OUT/rerun-dir.log")" = 2 ] && [ "$(grep -c 'already on the target' "$OUT/rerun-dir.log")" = $((N - 2)) ] \
-   && check_sums /mnt/dst "$USER"; then R[rerun_dir_repairs]=pass; else R[rerun_dir_repairs]=fail; fi
+if [ "$(grep -c 'streamed; identity' "$OUT/rerun-dir.log" || true)" = 2 ] && [ "$(grep -c 'already on the target' "$OUT/rerun-dir.log" || true)" = $((N - 2)) ] \
+   && check_sums /mnt/dst "$ME"; then R[rerun_dir_repairs]=pass; else R[rerun_dir_repairs]=fail; fi
 SRC_USED3=$(used /mnt/src)
 
 step "Refusal: target of another release (nothing may change)"
