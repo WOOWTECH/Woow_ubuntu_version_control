@@ -1,0 +1,350 @@
+{
+ "schema": 1,
+ "release": "2026.12.29-rc1",
+ "lock": "distribution/releases/2026.12.29-rc1/lock.json",
+ "note": "Wave A candidates (2026-12-29): each package at its default-branch head instead of the lock commit (-cand), and the lock commit upgraded to that head with the package's own scripts/upgrade.sh (-upgrade). Images the candidate does not change come from the lock by digest; code-server uses the public release image of the candidate by digest.",
+ "runner_packages": {
+  "netavark": "1.4.0-4",
+  "aardvark-dns": "1.4.0-5",
+  "note": "Installed at exactly these versions by prepare-runner.sh (the job stops on any other). They are the versions the reference machine runs (read-only dpkg-query on 2026-12-27) and the platform finding of the acceptance record depends on them. The lock records only podman under platform_packages; once it records these two, prepare-runner.sh uses the lock's values."
+ },
+ "packages": {
+  "n8n-cand": {
+   "repo": "Woow_podman_n8n",
+   "commit": {
+    "source": "fixed",
+    "sha": "5ebe1f07fdd72701e9c39d7e02d94695a013a77a",
+    "ref": "main 5ebe1f07fdd7 (PR #16 merge)"
+   },
+   "recipe": "n8n",
+   "seed": [
+    "n8n",
+    "n8n-postgres",
+    "n8n-runners",
+    "n8n-valkey"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:15678/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "public images from the lock, by digest",
+   "not_covered": [
+    "Public URL / tunnel (needs an external hostname)"
+   ],
+   "disk": "normal",
+   "timeout": 60
+  },
+  "n8n-upgrade": {
+   "repo": "Woow_podman_n8n",
+   "commit": {
+    "source": "fixed",
+    "sha": "5ebe1f07fdd72701e9c39d7e02d94695a013a77a",
+    "ref": "main 5ebe1f07fdd7 (PR #16 merge)"
+   },
+   "recipe": "n8n",
+   "seed": [
+    "n8n",
+    "n8n-postgres",
+    "n8n-runners",
+    "n8n-valkey"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:15678/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "public images from the lock, by digest",
+   "not_covered": [
+    "Public URL / tunnel (needs an external hostname)",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "normal",
+   "timeout": 120,
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh",
+    "--yes"
+   ]
+  },
+  "omnigent-cand": {
+   "repo": "Woow_podman_omnigent_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "380b53444cd784651bc59e883e43e32f641eefef",
+    "ref": "main 380b53444cd7 (0.21.0-7 + PR #20 + README)"
+   },
+   "recipe": "omnigent",
+   "seed": [
+    "omnigent-server",
+    "omnigent-postgres"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:8000/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "server (public GHCR) and PostgreSQL from the lock by digest; localhost/woow-omnigent-runner built in the job by install.sh (Containerfile.runner)",
+   "not_covered": [
+    "Model provider sign-in for the runner (external authorization)",
+    "Image ID equality with the reference machine for the locally built runner image"
+   ],
+   "disk": "normal",
+   "timeout": 75
+  },
+  "omnigent-upgrade": {
+   "repo": "Woow_podman_omnigent_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "380b53444cd784651bc59e883e43e32f641eefef",
+    "ref": "main 380b53444cd7 (0.21.0-7 + PR #20 + README)"
+   },
+   "recipe": "omnigent",
+   "seed": [
+    "omnigent-server",
+    "omnigent-postgres"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:8000/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "server (public GHCR) and PostgreSQL from the lock by digest; localhost/woow-omnigent-runner built in the job by install.sh (Containerfile.runner)",
+   "not_covered": [
+    "Model provider sign-in for the runner (external authorization)",
+    "Image ID equality with the reference machine for the locally built runner image",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "normal",
+   "timeout": 120,
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ]
+  },
+  "opendesign-cand": {
+   "repo": "Woow_podman_opendesign",
+   "commit": {
+    "source": "fixed",
+    "sha": "22518182374c18cd5d743ef258d5d66b4d364c36",
+    "ref": "tag v4.6.1 = main 22518182374c"
+   },
+   "recipe": "opendesign",
+   "seed": [
+    "open-design-nginx"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:7456/api/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "nginx from the lock by digest; localhost/woow-open-design built in the job by install.sh from Dockerfile.full on the public digest-pinned core ghcr.io/woowtech/open-design-core",
+   "not_covered": [
+    "Paseo bridge (WOOW_OD_PASEO=off, as on the reference machine)",
+    "Model provider sign-in (external authorization)",
+    "Image ID equality with the reference machine for the locally built image"
+   ],
+   "disk": "large",
+   "timeout": 120
+  },
+  "opendesign-upgrade": {
+   "repo": "Woow_podman_opendesign",
+   "commit": {
+    "source": "fixed",
+    "sha": "22518182374c18cd5d743ef258d5d66b4d364c36",
+    "ref": "tag v4.6.1 = main 22518182374c"
+   },
+   "recipe": "opendesign",
+   "seed": [
+    "open-design-nginx"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:7456/api/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "nginx from the lock by digest; localhost/woow-open-design built in the job by install.sh from Dockerfile.full on the public digest-pinned core ghcr.io/woowtech/open-design-core",
+   "not_covered": [
+    "Paseo bridge (WOOW_OD_PASEO=off, as on the reference machine)",
+    "Model provider sign-in (external authorization)",
+    "Image ID equality with the reference machine for the locally built image",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ]
+  },
+  "headscale-cand": {
+   "repo": "Woow_podman_vpn_headscale_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "de57cc5981714872ed82b4d3c2119d6b32bb9f74",
+    "ref": "main de57cc598171 (PR #19 merge)"
+   },
+   "recipe": "headscale",
+   "seed": [
+    "headscale-entrance"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:28080/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "entrance (nginx) from the lock by digest; localhost/woow-headscale and localhost/woow-headplane built in the job by install.sh from digest-pinned public sources",
+   "not_covered": [
+    "headscale-ngrok (needs an ngrok account: external authorization)",
+    "Real VPN peers (enrollment is an external authorization)",
+    "Image ID equality with the reference machine for the locally built images"
+   ],
+   "disk": "normal",
+   "timeout": 75
+  },
+  "headscale-upgrade": {
+   "repo": "Woow_podman_vpn_headscale_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "de57cc5981714872ed82b4d3c2119d6b32bb9f74",
+    "ref": "main de57cc598171 (PR #19 merge)"
+   },
+   "recipe": "headscale",
+   "seed": [
+    "headscale-entrance"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:28080/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "entrance (nginx) from the lock by digest; localhost/woow-headscale and localhost/woow-headplane built in the job by install.sh from digest-pinned public sources",
+   "not_covered": [
+    "headscale-ngrok (needs an ngrok account: external authorization)",
+    "Real VPN peers (enrollment is an external authorization)",
+    "Image ID equality with the reference machine for the locally built images",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "normal",
+   "timeout": 120,
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ]
+  },
+  "code-server-cand": {
+   "repo": "Woow_podman_code_server_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "23b73a360874ed8b7d333103decc55cbe38b943c",
+    "ref": "main 23b73a360874 (image content = release 4.139.1-15)"
+   },
+   "recipe": "code-server",
+   "http": [
+    {
+     "url": "http://127.0.0.1:18443/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "public release image 4.139.1-15 by digest (extra_images), installed with --no-build",
+   "not_covered": [
+    "Tailscale sidecar (needs a tailnet: external authorization)",
+    "Model provider sign-in for the agents (external authorization)",
+    "The two host-local edits of the reference machine (never re-applied)"
+   ],
+   "disk": "large",
+   "timeout": 75,
+   "extra_images": [
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:2d60e0dc02c7e78d1939f4000439f763ba994ddc0c6e7058a4fd1d6bfd595d16",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-15"
+     ],
+     "why": "the public release image 4.139.1-15 (Containerfile, rootfs, patches, extensions and connectors are the same at the candidate commit), tagged the way the candidate Quadlet pins it"
+    }
+   ]
+  },
+  "code-server-upgrade": {
+   "repo": "Woow_podman_code_server_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "23b73a360874ed8b7d333103decc55cbe38b943c",
+    "ref": "main 23b73a360874 (image content = release 4.139.1-15)"
+   },
+   "recipe": "code-server",
+   "http": [
+    {
+     "url": "http://127.0.0.1:18443/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "public release image 4.139.1-15 by digest (extra_images), installed with --no-build",
+   "not_covered": [
+    "Tailscale sidecar (needs a tailnet: external authorization)",
+    "Model provider sign-in for the agents (external authorization)",
+    "The two host-local edits of the reference machine (never re-applied)",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "extra_images": [
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:fe8b6a0f1b90863cb784cc8a4d69ba33783ee7b87d6322bf975a59511905370d",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-8"
+     ],
+     "why": "the locked public image (4.139.1-8), tagged the way the Quadlet of the lock commit pins it"
+    },
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:2d60e0dc02c7e78d1939f4000439f763ba994ddc0c6e7058a4fd1d6bfd595d16",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-15"
+     ],
+     "why": "the public release image 4.139.1-15 (Containerfile, rootfs, patches, extensions and connectors are the same at the candidate commit), tagged the way the candidate Quadlet pins it"
+    }
+   ],
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ]
+  }
+ }
+}

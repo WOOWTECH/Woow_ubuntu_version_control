@@ -100,7 +100,7 @@ def main():
     out = Path(os.environ['RUNNER_TEMP']) / 'fresh-out'
     out.mkdir(parents=True, exist_ok=True)
     lock = json.loads((ROOT / 'distribution/releases/2026.12.29-rc1/lock.json').read_text())
-    spec = json.loads((HERE / 'packages.json').read_text())['packages'][args.package]
+    spec = json.loads(Path(os.environ.get('FRESH_PACKAGES_FILE') or HERE / 'packages.json').read_text())['packages'][args.package]
     result = {'package': args.package, 'job': os.environ.get('JOB_NAME', args.package),
               'repo': spec['repo'], 'images_note': spec.get('images', ''),
               'not_covered': spec.get('not_covered', []), 'checks': {}, 'problems': []}

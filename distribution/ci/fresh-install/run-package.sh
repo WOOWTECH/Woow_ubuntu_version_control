@@ -12,7 +12,7 @@ PKG=${1:?usage: run-package.sh <package-id>}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 LOCK=$ROOT/distribution/releases/2026.12.29-rc1/lock.json
-PACKAGES=$HERE/packages.json
+PACKAGES=${FRESH_PACKAGES_FILE:-$HERE/packages.json}  # another entry list: wave-candidate runs
 OUT=${RUNNER_TEMP:?}/fresh-out
 LOGS=$OUT/logs
 STEPS=$OUT/steps.jsonl
@@ -43,7 +43,10 @@ for raw in iter(sys.stdin.buffer.readline, b""):
 }
 
 step() { # step <name> <required yes|no> <command...>: rc = the command's exit status
-  local name=$1 required=$2 start rc
+  # STEP_PREFIX names the steps of the first install of an upgrade run ("from-"); STEP_FORCE_INFO=1
+  # makes them informational: there the required step from-healthy decides.
+  local name=${STEP_PREFIX:-}$1 required=$2 start rc
+  [[ ${STEP_FORCE_INFO:-0} != 1 ]] || required=no
   shift 2
   start=$(date +%s)
   "$@" 2>&1 </dev/null | stamp >"$LOGS/$name.log"
@@ -89,17 +92,34 @@ case $source_kind in
   *) echo "unknown commit source $source_kind" >&2; exit 2 ;;
 esac
 [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve the commit for $REPO_NAME" >&2; exit 2; }
+# "upgrade_from": install this commit first (the lock's, or a fixed one), then move the same
+# checkout to the commit above and run the package's documented upgrade ("upgrade" command list).
+FROM_SHA=''
+case $(spec upgrade_from.source) in
+  '') ;;
+  lock) FROM_SHA=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["sources"][sys.argv[2]])' "$LOCK" "$REPO_NAME") ;;
+  fixed) FROM_SHA=$(spec upgrade_from.sha) ;;
+  *) echo "unknown upgrade_from source" >&2; exit 2 ;;
+esac
+[[ -z $FROM_SHA || $FROM_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve the upgrade_from commit for $REPO_NAME" >&2; exit 2; }
 SRC=$SRC_ROOT/$REPO_NAME
-python3 -I -c 'import json, sys; print(json.dumps({"package": sys.argv[1], "repo": sys.argv[2], "commit": sys.argv[3], "ref": sys.argv[4], "commit_source": sys.argv[5]}, indent=2))' \
-  "$PKG" "$REPO_NAME" "$SHA" "$REF" "$source_kind" >"$OUT/package.json"
-echo "package $PKG: $REPO_NAME at $SHA ($REF)"
+python3 -I -c 'import json, sys; print(json.dumps({"package": sys.argv[1], "repo": sys.argv[2], "commit": sys.argv[3], "ref": sys.argv[4], "commit_source": sys.argv[5], "upgrade_from": sys.argv[6]}, indent=2))' \
+  "$PKG" "$REPO_NAME" "$SHA" "$REF" "$source_kind" "$FROM_SHA" >"$OUT/package.json"
+echo "package $PKG: $REPO_NAME at $SHA ($REF)${FROM_SHA:+, upgraded from $FROM_SHA}"
 
-fetch_shallow() {
+fetch_shallow() { # fetch_shallow [commit]: default $SHA
+  local want=${1:-$SHA}
   git init -q "$SRC" &&
     git -C "$SRC" remote add origin "https://github.com/WOOWTECH/$REPO_NAME.git" &&
-    git -C "$SRC" fetch -q --depth 1 origin "$SHA" &&
+    git -C "$SRC" fetch -q --depth 1 origin "$want" &&
     git -C "$SRC" checkout -q --detach FETCH_HEAD &&
-    [[ $(git -C "$SRC" rev-parse HEAD) == "$SHA" ]]
+    [[ $(git -C "$SRC" rev-parse HEAD) == "$want" ]]
+}
+move_checkout() { # the operator's "git pull": the same checkout moves to the candidate commit
+  git -C "$SRC" fetch -q --depth 1 origin "$SHA" &&
+    git -C "$SRC" checkout -q --detach FETCH_HEAD &&
+    [[ $(git -C "$SRC" rev-parse HEAD) == "$SHA" ]] &&
+    git -C "$SRC" status --porcelain | { ! grep -q .; }
 }
 fetch_full() { # the MCP release gate needs origin/main to prove the commit is merged
   git clone -q --filter=blob:none "https://github.com/WOOWTECH/$REPO_NAME.git" "$SRC" &&
@@ -108,6 +128,8 @@ fetch_full() { # the MCP release gate needs origin/main to prove the commit is m
 }
 if [[ $(spec recipe) == mcp-admins ]]; then
   step fetch-source yes fetch_full || exit 1
+elif [[ -n $FROM_SHA ]]; then
+  step fetch-source yes fetch_shallow "$FROM_SHA" || exit 1
 else
   step fetch-source yes fetch_shallow || exit 1
 fi
@@ -265,7 +287,25 @@ recipe_mcp-admins() {
 
 recipe=$(spec recipe)
 declare -F "recipe_$recipe" >/dev/null || { echo "packages.json names recipe '$recipe', which run-package.sh does not define" >&2; exit 2; }
-"recipe_$recipe"
+if [[ -n $FROM_SHA ]]; then
+  # 1. the earlier commit through the same recipe (informational steps), judged by from-healthy
+  STEP_PREFIX=from- STEP_FORCE_INFO=1 "recipe_$recipe"
+  step from-healthy yes python3 -I "$HERE/upgrade-data.py" healthy --timeout 420 || exit 1
+  # 2. data written before the upgrade: a marker in every volume, a row in every PostgreSQL
+  #    container, a Headscale user
+  step data-seed yes python3 -I "$HERE/upgrade-data.py" seed --state "$OUT/upgrade-data.json" || exit 1
+  # 3. "git pull" to the candidate in the same checkout, then the package's upgrade path
+  step move-checkout yes move_checkout || exit 1
+  upgrade_cmd=()
+  while IFS= read -r word; do upgrade_cmd+=("$word"); done < <(spec upgrade | python3 -I -c 'import json, sys; [print(w) for w in json.load(sys.stdin)]')
+  ((${#upgrade_cmd[@]})) || { echo "an upgrade_from entry needs an upgrade command list" >&2; exit 2; }
+  step install-upgrade yes bash "$SRC/${upgrade_cmd[0]}" "${upgrade_cmd[@]:1}"
+  # 4. the candidate's own smoke after the upgrade, and the data written in step 2
+  step smoke-after-upgrade yes bash "$SRC/tests/smoke.sh"
+  step data-verify yes python3 -I "$HERE/upgrade-data.py" verify --state "$OUT/upgrade-data.json" --checkout "$SRC"
+else
+  "recipe_$recipe"
+fi
 if ((failed)); then
   echo "package $PKG: a required step failed"
   exit 1

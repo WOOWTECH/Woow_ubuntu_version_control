@@ -11,6 +11,7 @@ URL in the acceptance record.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,7 +22,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--only', default='')
     args = parser.parse_args()
-    packages = json.loads((HERE / 'packages.json').read_text())['packages']
+    # FRESH_PACKAGES_FILE: another entry list (wave-candidate runs); default packages.json here.
+    packages = json.loads(Path(os.environ.get('FRESH_PACKAGES_FILE') or HERE / 'packages.json').read_text())['packages']
     wanted = [x.strip() for x in args.only.split(',') if x.strip()]
     if not wanted:
         listing = HERE / 'run-only.txt'

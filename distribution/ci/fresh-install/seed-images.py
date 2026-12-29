@@ -7,6 +7,8 @@ the package's own Quadlet pins resolve to exactly the locked content. Private im
 pulled (they are listed as such). "retag" adds a local tag to a locked image (as the release
 installer does for code-server); "standin" pulls a public stand-in for a private image and tags
 it with the package's pinned tag (recorded as a stand-in, never as the locked image).
+"extra_images" (wave-candidate runs) pulls a public image by digest and gives it the local tags a
+candidate commit pins; its image ID is recorded and never compared with the lock.
 
 Writes a JSON report; prints one line per image (references and IDs only).
 """
@@ -48,7 +50,7 @@ def main():
     args = parser.parse_args()
     lock = json.loads(args.lock.read_text())
     spec = json.loads(args.packages.read_text())['packages'][args.package]
-    report = {'seeded': [], 'retagged': [], 'standin': None, 'private_not_pulled': []}
+    report = {'seeded': [], 'retagged': [], 'standin': None, 'private_not_pulled': [], 'extra': []}
     ok = True
     with args.log.open('a') as log:
         for name in spec.get('seed', []):
@@ -103,6 +105,23 @@ def main():
                 ok = False
             report['standin'] = entry
             print(f"{standin['container']}: stand-in {standin['reference']} tagged {standin['tag']} ({entry['status']})")
+        for item in spec.get('extra_images', []):
+            entry = {'reference': item['reference'], 'tags': item['tags'], 'why': item.get('why', '')}
+            if '@sha256:' not in item['reference']:
+                entry['status'] = 'not pinned by digest: refused'
+                ok = False
+            else:
+                got = pull(item['reference'], log)
+                if got:
+                    for tag in item['tags']:
+                        run(['podman', 'tag', got, tag])
+                    entry['image_id'] = got
+                    entry['status'] = 'ok'
+                else:
+                    entry['status'] = 'pull failed'
+                    ok = False
+            report['extra'].append(entry)
+            print(f"extra image {item['reference']} -> {entry.get('image_id', '')[:12]} tagged {' '.join(item['tags'])} ({entry['status']})")
     args.out.write_text(json.dumps(report, indent=2) + '\n')
     return 0 if ok else 1
 
