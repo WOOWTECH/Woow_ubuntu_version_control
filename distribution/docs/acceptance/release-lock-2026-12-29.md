@@ -64,6 +64,14 @@ Hermes was read as: the package pointer names a clean checkout whose HEAD is `4f
    (working clones of other commits only, or hand-installed before the repository existed). Kept at their
    2026.12.27-rc1 commits: image IDs unchanged and no unit file changed since 2026.12.27-rc1.
 3. **Two MCP admin builds**: unchanged (`mcp_builds`, `second_build`).
+4. **Health-check watchdog (`Woow_podman_hc_watchdog`)**: the lock names `f232c9fe6d15`, but the reference
+   machine does not run that commit. It runs a build installed by hand on 2026-11-16, before the repository
+   existed (the user units and the program carry that date). Checked read-only on 2026-12-30: the timer and
+   path units are byte-identical to `f232c9fe6d15`; the service unit and the program differ (comments, test
+   hooks, and a configurable extra-store list where the hand-installed copy hard-codes one store), as
+   `provenance.json` already says. Open until the next lock, which resolves it either way: install the
+   locked commit on the reference machine with the package's own installer, or record in the lock what
+   actually runs there.
 
 Format of the records (the draft's acceptance asked for it): every commit value is a bare 40-character SHA,
 with explanations in separate fields (`ref`, `evidence`, `same_tree_as`, `later_on_branch`); a test checks
