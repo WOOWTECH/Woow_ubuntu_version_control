@@ -215,7 +215,16 @@ PY
 if check_sums /mnt/dst "$ME"; then R[sums_dir]=pass; else R[sums_dir]=fail; fi
 sudo cat /mnt/remote/materials/materials.json > "$WORK/remote-materials.json"
 if check_sums /mnt/remote/materials builder; then R[sums_ssh]=pass; else R[sums_ssh]=fail; fi
-if cmp -s /mnt/dst/materials.json "$WORK/remote-materials.json"; then R[same_index_both_modes]=yes; else R[same_index_both_modes]=no; fi
+# Informational: docker-archive streams are byte-identical between runs; podman's oci-archive tar is not
+# (its temporary OCI layout carries fresh file times), so those entries may differ between the two exports.
+R[same_index_both_modes]=$(python3 - /mnt/dst/materials.json "$WORK/remote-materials.json" <<'PY'
+import json, sys
+a, b = (json.load(open(p))['images'] for p in sys.argv[1:])
+diff = sorted({a[k]['format'] for k in a if a[k] != b.get(k)} | {b[k]['format'] for k in b if k not in a})
+print('identical' if not diff else 'differs: ' + ' '.join(diff))
+PY
+)
+echo "same index in both modes: ${R[same_index_both_modes]}"
 
 step "Re-run: verified archives are skipped, a damaged and a missing one are redone"
 "${EXP[@]}" --lock "$WORK/lock.json" --ssh-target builder@127.0.0.1:/mnt/remote/materials "${SSHO[@]}" \
@@ -254,7 +263,10 @@ sudo cp -r "$DIST" /mnt/remote/work/distribution
 sudo cp "$WORK/lock.json" /mnt/remote/work/lock.json
 sudo chown -R builder:builder /mnt/remote/work
 SSHC=(ssh -oBatchMode=yes -oIdentityFile="$WORK/key" -oUserKnownHostsFile="$WORK/known_hosts" -- builder@127.0.0.1)
-if "${SSHC[@]}" python3 /mnt/remote/work/distribution/ci/materials-export/accept.py /mnt/remote/work/distribution \
+# The runner image sets XDG_RUNTIME_DIR for its own user in the login environment; the second user's
+# rootless Podman needs its own (created by linger).
+if "${SSHC[@]}" 'export XDG_RUNTIME_DIR=/run/user/$(id -u); for _ in 1 2 3 4 5 6 7 8 9 10; do test -d "$XDG_RUNTIME_DIR" && break; sleep 1; done;' \
+     python3 /mnt/remote/work/distribution/ci/materials-export/accept.py /mnt/remote/work/distribution \
      /mnt/remote/work/lock.json /mnt/remote/materials /mnt/remote/work/accept-ssh.json; then
   R[installer_accepts_ssh]=pass; else R[installer_accepts_ssh]=fail; fi
 sudo cat /mnt/remote/work/accept-ssh.json > "$OUT/accept-ssh.json" || true

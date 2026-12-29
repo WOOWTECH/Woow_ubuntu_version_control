@@ -28,6 +28,8 @@ throwaway GitHub-hosted Ubuntu 24.04 runner (workflow `materials-export-e2e.yml`
 6. The installer's own import step (`woow-release.py import_images`) loads both targets into fresh
    Podman storages (`accept.py`), after refusing a tampered checksum index.
 7. `result.json`: sizes, formats, source usage peaks and deltas (must stay within 1 MiB), times, every check.
+   `same_index_both_modes` is informational: docker-archive entries are byte-identical between the two
+   exports, podman's oci-archive tar is not (its temporary OCI layout carries fresh file times).
 
 ssh uses a `known_hosts` line built from the runner's own host key file (no `ssh-keyscan` polling).
 Logs and JSON results only; nothing from any other machine is used.
