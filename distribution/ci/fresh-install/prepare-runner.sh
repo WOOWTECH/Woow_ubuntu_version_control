@@ -10,7 +10,7 @@ set -euo pipefail
 disk_mode=${1:-normal}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
-LOCK=$ROOT/distribution/releases/2026.12.27-rc1/lock.json
+LOCK=$ROOT/distribution/releases/2026.12.29-rc1/lock.json
 OUT=${RUNNER_TEMP:?}/fresh-out
 mkdir -p "$OUT/logs"
 user=$(id -un)

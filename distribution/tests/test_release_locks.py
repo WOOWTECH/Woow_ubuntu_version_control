@@ -1,7 +1,7 @@
 """Checks every committed release lock with the rules the installer applies to its own release.
 
-woow-release.py installs 2026.12.27-rc1 (RELEASE); 2026.11.15-rc1 stays checked as the
-earlier validated release. Every lock gets the same rules: same shape, immutable
+woow-release.py installs 2026.12.29-rc1 (RELEASE); 2026.12.27-rc1 and 2026.11.15-rc1 stay checked as
+earlier releases. Every lock gets the same rules: same shape, immutable
 references, provenance and brand material bound to the exact lock bytes, the vendor
 package pins, and no host details in the newer release files.
 """
@@ -42,6 +42,47 @@ def new_release_paths():
 class ReleaseLocks(unittest.TestCase):
     def test_there_is_more_than_the_first_lock(self):
         self.assertIn('2026.12.27-rc1', locks())
+        self.assertIn('2026.12.29-rc1', locks())
+
+    def test_the_new_lock_moves_only_the_three_updated_sources(self):
+        # 2026.12.29-rc1 records the reference machine after its update of 2026-12-29: Cockpit add-ons 2026.12.28.1,
+        # EMQX and Nextcloud moved; images, containers, packages and native assets are those of 2026.12.27-rc1.
+        old, new = locks()['2026.12.27-rc1'], locks()['2026.12.29-rc1']
+        moved = {repo for repo in new['sources'] if new['sources'][repo] != old['sources'].get(repo)}
+        self.assertEqual(moved, {'Woow_cockpit', 'Woow_podman_emqx', 'Woow_podman_nextcloud'})
+        self.assertEqual(list(new['sources']), list(old['sources']))
+        self.assertEqual(new['sources']['Woow_cockpit'], '6c24bd78f4abce4fdd062e6e697bec2a6aac3e45')
+        self.assertEqual(new['sources']['Woow_podman_emqx'], '6daacec498ca691c5e672c96cfc531ff158d27c0')
+        self.assertEqual(new['sources']['Woow_podman_nextcloud'], '6fb1ed6f3edd8e6bbc292071972f47494881289b')
+        for key in new:
+            if key not in ('release', 'sources'):
+                with self.subTest(key=key):
+                    self.assertEqual(new[key], old[key])
+        provenance = json.loads((RELEASES / '2026.12.29-rc1/provenance.json').read_text())
+        self.assertEqual(provenance['backports'], [])
+        self.assertEqual(provenance['pending_changes'], [])
+        self.assertEqual(provenance['previous_release']['lock_sha256'], sha256(RELEASES / '2026.12.27-rc1/lock.json'))
+        self.assertEqual((RELEASES / '2026.12.29-rc1/native-clis/claude/package-lock.json').read_bytes(),
+                         (RELEASES / '2026.12.27-rc1/native-clis/claude/package-lock.json').read_bytes())
+        self.assertEqual((RELEASES / '2026.12.29-rc1/native-clis/codex/package-lock.json').read_bytes(),
+                         (RELEASES / '2026.12.27-rc1/native-clis/codex/package-lock.json').read_bytes())
+
+    def test_pinned_values_are_bare_full_commits(self):
+        # Every commit value in the new provenance is a bare 40-character SHA; explanations go into their own field.
+        provenance = json.loads((RELEASES / '2026.12.29-rc1/provenance.json').read_text())
+
+        def walk(value, path):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key in ('commit', 'swap_to', 'main_commit', 'tree', 'locked', 'generator', 'source_commit',
+                               'applies_to') and isinstance(item, str):
+                        with self.subTest(path=path + '/' + key):
+                            self.assertRegex(item, r'^[a-f0-9]{40}$')
+                    walk(item, path + '/' + key)
+            elif isinstance(value, list):
+                for n, item in enumerate(value):
+                    walk(item, f'{path}[{n}]')
+        walk(provenance, '')
 
     def test_every_lock_has_the_rc1_shape(self):
         image_keys = set(next(iter(RC1['images'].values())))
@@ -138,9 +179,11 @@ class ReleaseLocks(unittest.TestCase):
                     self.assertRegex(cockpit[key], r'^[a-f0-9]{40}$')
 
     def test_new_brand_material_installs_the_locked_cockpit(self):
-        material = json.loads((MATERIALS / '2026.12.27-rc1-dual-brand.json').read_text())
-        lock = locks()['2026.12.27-rc1']
-        self.assertEqual(material['cockpit']['commit'], lock['sources']['Woow_cockpit'])
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+            with self.subTest(release=release):
+                material = json.loads((MATERIALS / f'{release}-dual-brand.json').read_text())
+                lock = locks()[release]
+                self.assertEqual(material['cockpit']['commit'], lock['sources']['Woow_cockpit'])
 
     def test_pending_swaps_name_full_commits(self):
         for name in locks():
@@ -197,10 +240,15 @@ class ReleaseLocks(unittest.TestCase):
         self.assertIn('25a2352d24a7', emqx)
 
     def test_remote_access_packages_are_pinned(self):
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+            with self.subTest(release=release):
+                self.check_remote_access_packages_are_pinned(release)
+
+    def check_remote_access_packages_are_pinned(self, release):
         # Delivered devices are maintained through RustDesk or Tailscale (no SSH), so the
         # first image must install exactly the reference versions, from their vendors.
-        lock = locks()['2026.12.27-rc1']
-        provenance = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())
+        lock = locks()[release]
+        provenance = json.loads((RELEASES / release / 'provenance.json').read_text())
         packages = provenance['remote_access']['packages']
         self.assertEqual(set(packages), {'tailscale', 'rustdesk'})
         for name, entry in packages.items():
@@ -215,10 +263,15 @@ class ReleaseLocks(unittest.TestCase):
                 self.assertNotIn(name, lock['platform_packages'])
 
     def test_nodejs_20_is_pinned_from_its_vendor_signed_index(self):
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+            with self.subTest(release=release):
+                self.check_nodejs_20_is_pinned_from_its_vendor_signed_index(release)
+
+    def check_nodejs_20_is_pinned_from_its_vendor_signed_index(self, release):
         # deploy.py of the pinned Cockpit needs Node.js 20 or later at /usr/bin/node for a cloudflare
         # Pi entrance; Ubuntu 24.04 ships 18. The image follows the reference machine's package.
-        lock = locks()['2026.12.27-rc1']
-        provenance = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())
+        lock = locks()[release]
+        provenance = json.loads((RELEASES / release / 'provenance.json').read_text())
         node = provenance['vendor_packages']['packages']['nodejs']
         self.assertEqual(set(provenance['vendor_packages']['packages']), {'nodejs'})
         self.assertEqual((node['version'], node['architecture'], node['node_version']),
@@ -245,10 +298,15 @@ class ReleaseLocks(unittest.TestCase):
         self.assertFalse([item for item in provenance['phase_2_blockers'] if 'Node.js 20' in item])
 
     def test_netavark_and_aardvark_dns_are_platform_packages_from_the_ubuntu_signed_index(self):
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+            with self.subTest(release=release):
+                self.check_netavark_and_aardvark_dns_are_platform_packages_from_the_ubuntu_signed_index(release)
+
+    def check_netavark_and_aardvark_dns_are_platform_packages_from_the_ubuntu_signed_index(self, release):
         # Container networking of every Podman package (added 2026-12-28): the versions the reference
         # machine runs, from the Ubuntu archive, with the size and sha256 of its signed Packages index.
-        lock = locks()['2026.12.27-rc1']
-        provenance = json.loads((RELEASES / '2026.12.27-rc1/provenance.json').read_text())
+        lock = locks()[release]
+        provenance = json.loads((RELEASES / release / 'provenance.json').read_text())
         section = provenance['platform_packages']
         self.assertEqual(set(section['packages']), {'netavark', 'aardvark-dns'})
         self.assertEqual({k: lock['platform_packages'][k] for k in section['packages']},

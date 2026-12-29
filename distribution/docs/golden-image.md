@@ -101,8 +101,9 @@ output if it is found; `capture.py verify` searches again on the finished file.
 | 3 | Split the install into image build and first boot | Tools in this directory; to be proven on the build machine |
 | 4 | Produce the image and flash a second N100 | Waiting for phases 2 and 3; follow the acceptance checklist |
 
-`woow-release.py` installs release `2026.12.27-rc1`
-([its README](../releases/2026.12.27-rc1/README.md)). Tailscale, RustDesk and
+`woow-release.py` installs release `2026.12.29-rc1`
+([its README](../releases/2026.12.29-rc1/README.md); it differs from `2026.12.27-rc1` only in the
+Cockpit, EMQX and Nextcloud commits). Tailscale, RustDesk and
 Node.js 20 are vendor packages pinned in that release's `provenance.json`
 (steps `remote-tailscale`, `remote-rustdesk`, `vendor-nodejs`). `build.py`
 refuses a release build while any step is still marked `pending-new-lock`;

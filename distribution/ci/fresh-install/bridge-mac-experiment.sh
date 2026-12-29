@@ -21,7 +21,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
-LOCK=$ROOT/distribution/releases/2026.12.27-rc1/lock.json
+LOCK=$ROOT/distribution/releases/2026.12.29-rc1/lock.json
 OUT=${RUNNER_TEMP:?}/fresh-out
 WORK=$RUNNER_TEMP/bmac # the probe writes here (bind mount); not part of the artifact
 mkdir -p "$OUT/logs" "$WORK"
