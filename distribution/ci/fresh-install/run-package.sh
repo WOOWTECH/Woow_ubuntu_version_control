@@ -106,10 +106,34 @@ fetch_full() { # the MCP release gate needs origin/main to prove the commit is m
     git -C "$SRC" checkout -q --detach "$SHA" &&
     [[ $(git -C "$SRC" rev-parse HEAD) == "$SHA" ]]
 }
-if [[ $(spec recipe) == mcp-admins ]]; then
+if [[ $(spec recipe) == mcp-admins || $(spec recipe) == upgrade-mcp ]]; then
   step fetch-source yes fetch_full || exit 1
 else
   step fetch-source yes fetch_shallow || exit 1
+fi
+if [[ -n $(spec upgrade_from.source) ]]; then
+  # Wave-b update runs (wave-upgrade.sh): the commit lock.json records is installed first, from a second
+  # checkout, and the candidate above is the update.
+  [[ $(spec upgrade_from.source) == lock ]] || { echo "unknown upgrade_from source" >&2; exit 2; }
+  FROM_SHA=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["sources"][sys.argv[2]])' "$LOCK" "$REPO_NAME")
+  [[ $FROM_SHA =~ ^[0-9a-f]{40}$ ]] || { echo "could not resolve the locked commit for $REPO_NAME" >&2; exit 2; }
+  FROM_SRC=$SRC_ROOT/$REPO_NAME-from
+  echo "package $PKG: update from $FROM_SHA (lock.json) to $SHA"
+  python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); d["upgrade_from"] = sys.argv[2]; json.dump(d, open(sys.argv[1], "w"), indent=2)' \
+    "$OUT/package.json" "$FROM_SHA"
+  fetch_from() {
+    if [[ $(spec recipe) == upgrade-mcp ]]; then
+      git clone -q --filter=blob:none "https://github.com/WOOWTECH/$REPO_NAME.git" "$FROM_SRC" &&
+        git -C "$FROM_SRC" checkout -q --detach "$FROM_SHA"
+    else
+      git init -q "$FROM_SRC" && git -C "$FROM_SRC" remote add origin "https://github.com/WOOWTECH/$REPO_NAME.git" &&
+        git -C "$FROM_SRC" fetch -q --depth 1 origin "$FROM_SHA" && git -C "$FROM_SRC" checkout -q --detach FETCH_HEAD
+    fi &&
+      [[ $(git -C "$FROM_SRC" rev-parse HEAD) == "$FROM_SHA" ]]
+  }
+  step fetch-source-from yes fetch_from || exit 1
+  # shellcheck source=wave-upgrade.sh
+  . "$HERE/wave-upgrade.sh"
 fi
 if [[ -n $(spec backport.line) ]]; then
   # A recorded backport (packages.json "backport"): added to the pinned template before the

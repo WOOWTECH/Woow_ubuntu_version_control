@@ -158,3 +158,13 @@ could not run as designed (a pull or container start failed, or a phase has no d
 - `workload-container.sh` gives the watchdog a container to watch (a delivered device always has
   its applications' containers). `watchdog-heal-test.sh` deliberately replaces the user manager's
   private socket. Both exist for the throwaway runner only; never run them on a real machine.
+
+## Wave-b candidate runs (lane branch only)
+
+Entries with `"wave": "b"` in `packages.json` test the next update wave of six components against what
+release 2026.12.29-rc1 locks: `<id>-head` installs the component's default-branch head (pinned by commit)
+on a fresh runner; `<id>-upgrade` (`"upgrade_from": {"source": "lock"}`, `wave-upgrade.sh`) installs the
+locked commit, leaves test data, runs the candidate's documented update path from a second checkout and
+checks that the data survived and the candidate runs, while `uptime-probe.py` records the outage windows
+(data for the expected downtime, never a check by itself). They run only by a manual dispatch with
+`only=<ids>` on the lane branch.
