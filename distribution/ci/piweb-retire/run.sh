@@ -120,7 +120,14 @@ sudo install -m 0644 "$WORK/cockpit/brands/woowtech/brand.json" /etc/cockpit/bra
 sudo install -d -m 0755 /opt/woow-pwa
 sudo install -m 0644 "$WORK/cockpit/pwa-gateway/nginx.conf" /etc/nginx/woow-front.conf
 (cd / && sudo python3 -I "$WORK/cockpit/scripts/pi_web_mode.py" --mode cloudflare --record-pwa /etc/nginx/woow-front.conf)
-sudo systemd-run --unit=ci-front --property=Restart=on-failure /usr/sbin/nginx -c /etc/nginx/woow-front.conf -g 'daemon off;'
+# nginx opens /dev/stdout and /dev/stderr itself (access_log, error_log): that fails on systemd's journal socket, so
+# the transient units log to plain files, as the container runtime gives it pipes.
+front_up() {
+  sudo systemd-run --unit="$1" --property=StandardOutput=append:/run/ci-front.log \
+    --property=StandardError=append:/run/ci-front.log /usr/sbin/nginx -c /etc/nginx/woow-front.conf -g 'daemon off;'
+}
+sudo nginx -t -c /etc/nginx/woow-front.conf 2>&1 | tail -n 3
+front_up ci-front
 # backends
 umask 077
 python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))' >"$WORK/cookie"
@@ -133,6 +140,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now woowtech-piweb-gateway.service woowtech-piweb-gateway-vpn.service woowtech-piweb-gateway-public.service
 for _ in $(seq 1 20); do ss -ltnH | grep -q '127.0.0.1:29091 ' && break; sleep 0.5; done
 sudo systemctl --no-pager status ci-front 2>&1 | tail -n 8
+sudo tail -n 5 /run/ci-front.log
 sleep 2
 COOKIE_HDR="Cookie: cockpit=$(cat "$WORK/cookie")"
 check before-lan 'LAN gateway answers 401 without a session' test "$(code "http://$LAN:19094/")" = 401
@@ -194,7 +202,7 @@ sleep 2
 say 'refusal C: the front does not send /pi-web/ to the public gateway'
 sudo systemctl stop ci-front
 refusal front-down 'front on 127.0.0.1:29091'
-sudo systemd-run --unit=ci-front2 /usr/sbin/nginx -c /etc/nginx/woow-front.conf -g 'daemon off;'
+front_up ci-front2
 sleep 2
 
 if [[ $OPTION == switch ]]; then
