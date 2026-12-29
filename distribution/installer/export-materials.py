@@ -192,6 +192,8 @@ def stream_image(command, sink, env=None):
     for worker in workers:
         worker.join()
     zrc, src = zstd.wait(), save.wait()
+    for pipe in (save.stdout, save.stderr, zstd.stdout):
+        pipe.close()
     if sink_error:
         raise SystemExit(f'Writing to the target failed: {sink_error}')
     if src or zrc:
@@ -213,8 +215,11 @@ def podman_graphroot():
     return Path(subprocess.check_output(['podman', 'info', '--format', '{{.Store.GraphRoot}}'], text=True).strip())
 
 
-def sha256_file(path):
+def sha256_file(path, from_disk=False):
+    """SHA-256 of a file; from_disk drops the file's cached pages first so the bytes are read back from the disk."""
     with open(path, 'rb') as stream:
+        if from_disk:
+            os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
@@ -271,8 +276,11 @@ class DirTarget:
             raise
         return partial, result
 
+    def discard(self, partial):
+        partial.unlink(missing_ok=True)
+
     def verify_and_publish(self, partial, name, expected):
-        actual = sha256_file(partial)
+        actual = sha256_file(partial, from_disk=True)
         if actual != expected:
             partial.unlink(missing_ok=True)
             raise SystemExit(f'Checksum on the target differs from the stream: {name}')
@@ -341,17 +349,25 @@ class SshTarget:
         proc = subprocess.Popen([*self.base, f'cat > {self._q(partial)}'], stdin=subprocess.PIPE,
                                 stderr=subprocess.PIPE)
         try:
-            result = produce(proc.stdin)
-        finally:
             try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            error = proc.stderr.read()
-            rc = proc.wait()
-        if rc:
-            raise SystemExit(f'Writing on the target failed ({rc}): ' + error.decode(errors='replace')[-300:])
+                result = produce(proc.stdin)
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                error = proc.stderr.read()
+                proc.stderr.close()
+                rc = proc.wait()
+            if rc:
+                raise SystemExit(f'Writing on the target failed ({rc}): ' + error.decode(errors='replace')[-300:])
+        except BaseException:
+            self.discard(partial)
+            raise
         return partial, result
+
+    def discard(self, partial):
+        self.run(f'rm -f {self._q(partial)}', check=False)
 
     def verify_and_publish(self, partial, name, expected):
         actual = self.checksum(partial)
@@ -451,6 +467,7 @@ def export_stream(args, lock):
                 partial, (config, checksum, size) = target.write_stream(
                     name, lambda sink: stream_image(save_command(fmt, ident), sink, env))
                 if config != ident:
+                    target.discard(partial)
                     raise SystemExit(f'Archive changes image identity: {ident}; not published to index.')
                 target.verify_and_publish(partial, name, checksum)
                 records[ident] = {'file': name, 'sha256': checksum, 'bytes': size, 'format': fmt, 'config_id': ident}

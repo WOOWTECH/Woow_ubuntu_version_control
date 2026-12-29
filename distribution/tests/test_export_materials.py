@@ -182,6 +182,18 @@ class ExportMaterialsTest(unittest.TestCase):
             self.run_export(*self.dir_args())
         self.assertFalse((self.target / 'materials.json').exists())
         self.assertFalse((self.target / f'{bad}.docker.tar.zst').exists())
+        self.assertEqual([p.name for p in self.target.iterdir()], [])
+        ssh = ('--ssh-target', f'builder@example.invalid:{self.target}', '--graphroot', str(self.graphroot))
+        with self.assertRaisesRegex(SystemExit, 'changes image identity'):
+            self.run_export(*ssh)
+        self.assertEqual([p.name for p in self.target.iterdir()], [])
+
+    def test_failed_stream_leaves_no_partial(self):
+        (self.store / (self.ids[2] + '.tar')).write_bytes(b'not a tar archive' * 100)
+        for args in (self.dir_args(), ('--ssh-target', f'builder@example.invalid:{self.target}', '--graphroot', str(self.graphroot))):
+            with self.assertRaisesRegex(SystemExit, 'Archive check failed'):
+                self.run_export(*args)
+            self.assertEqual(sorted(p.name for p in self.target.iterdir() if p.name.endswith('.partial')), [])
 
     def test_ssh_mode(self):
         out = self.run_export('--ssh-target', f'builder@example.invalid:{self.target}', '--graphroot', str(self.graphroot), '--ssh-option=-p2222')
