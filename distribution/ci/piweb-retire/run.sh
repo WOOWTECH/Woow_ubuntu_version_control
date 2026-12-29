@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CI harness for owner-retire-legacy-piweb.sh, on a throwaway GitHub-hosted Ubuntu 24.04 runner only.
 #
-#   bash distribution/ci/piweb-retire/run.sh <switch|retire-only> <results dir>
+#   bash distribution/ci/piweb-retire/run.sh <switch|retire-only|switch-putback> <results dir>
 #
 # Builds the before state of an old Cockpit host from public sources only: the three legacy gateway units with the
 # same names, the legacy gateway program and Pi Web package from Woow_cockpit 93c97578 (2026-11-13, the version such
@@ -11,8 +11,20 @@
 # as a normal user (no write system calls under strace), refusal paths that must change nothing, the real run
 # pasted into an interactive shell of a second sudo account (like the Cockpit terminal), the outcome, the backups,
 # the RESULT block, and a second run that must report ALREADY DONE and change nothing.
+#
+# switch-putback runs the option switch where the restarted public gateway does not answer: a fixture (a drop-in
+# on the public unit whose ExecStartPost starts a oneshot unit) adds a firewall rule that rejects connections to the
+# public listener whenever the gateway program on disk is the new one, and removes it when the old one is back. The
+# owner block must put the old files back and exit 4; with the rule kept for every program it must exit 5 and tell
+# the owner to stop. The owner block and the pinned upstream files are not changed. Then the fixture is removed and
+# a last run must finish the switch (DONE).
 set -uo pipefail
+MODE=normal
 OPTION=${1:?option}
+if [[ $OPTION == switch-putback ]]; then
+  MODE=putback
+  OPTION=switch
+fi
 RES=${2:?results dir}
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 SCRIPT=$HERE/owner-retire-legacy-piweb.sh
@@ -27,6 +39,8 @@ VPN=198.51.100.10
 ORIGIN=https://console.example.com
 ADMIN=ci-admin
 mkdir -p "$RES" "$WORK"
+PRIV=$WORK/priv
+mkdir -p -m 0700 "$PRIV"
 RESULTS=$RES/results.jsonl
 : >"$RESULTS"
 FAILED=0
@@ -44,6 +58,12 @@ check() { # check NAME DETAIL command...
   if "$@"; then record "$name" pass "$detail"; else record "$name" fail "$detail"; fi
 }
 code() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 --noproxy '*' "$@" || true; }
+refused() { # refused URL: the connection is refused (curl exit 7), not just a timeout or an HTTP error
+  local rc=0
+  curl -s -o /dev/null --max-time 5 --noproxy '*' "$1" || rc=$?
+  echo "curl exit $rc for $1"
+  test "$rc" = 7
+}
 
 snapshot() { # snapshot FILE: everything a run may change, plus unit states and listeners
   {
@@ -62,7 +82,8 @@ paste_block() { # paste_block OPTION OUT: the block pasted into ci-admin's inter
   local paste=$WORK/paste-$1.txt rc
   { printf '%s\n' "sudo bash -s -- $1 <<'WOOW_OWNER_STEP'"; cat "$SCRIPT"; printf '%s\n' 'WOOW_OWNER_STEP'; } >"$paste"
   chmod 0644 "$paste"
-  sudo python3 -I "$PTYPASTE" --user "$ADMIN" --paste "$paste" --timeout 600 >"$2.raw" 2>"$2.driver"
+  sudo python3 -I "$PTYPASTE" --user "$ADMIN" --paste "$paste" --password-file "$PRIV/admin-password" \
+    --timeout 600 >"$2.raw" 2>"$2.driver"
   rc=$?
   tr -d '\r' <"$2.raw" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$2"
   rm -f "$2.raw"
@@ -152,11 +173,21 @@ check before-front-auth 'front /pi-web/ serves Pi with a session (old gateway)' 
   test "$(code -H 'Host: console.example.com' -H 'X-Forwarded-Proto: https' -H "$COOKIE_HDR" http://127.0.0.1:29091/pi-web/)" = 200
 snapshot "$RES/snap-0-before.txt"
 
-# second sudo account, like the Cockpit terminal (cannot read the runner's home)
+# second sudo account, like the Cockpit terminal (cannot read the runner's home); sudo asks for its own password,
+# a generated one, masked before use and typed by ptypaste.py at the real sudo prompt
 sudo useradd --create-home --user-group --shell /bin/bash "$ADMIN"
-printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$ADMIN" | sudo tee "/etc/sudoers.d/90-$ADMIN" >/dev/null
-sudo chmod 0440 "/etc/sudoers.d/90-$ADMIN"
+sudo usermod -aG sudo "$ADMIN"
+python3 -I -c 'import secrets; print(secrets.token_urlsafe(18))' >"$PRIV/admin-password"
+echo "::add-mask::$(cat "$PRIV/admin-password")"
+printf '%s:%s\n' "$ADMIN" "$(cat "$PRIV/admin-password")" | sudo chpasswd
 chmod 0700 "$HOME"
+check admin-needs-password "$ADMIN may use sudo only with its password (sudo -n fails)" \
+  bash -c "! sudo -u '$ADMIN' -H sudo -n true 2>/dev/null"
+check admin-cannot-read-home "$ADMIN cannot read the runner's home" bash -c "! sudo -u '$ADMIN' -H ls '$HOME' >/dev/null 2>&1"
+sudo_prompted() { # sudo_prompted OUT: the paste met one sudo password prompt, and the password is not in the transcript
+  grep -q 'sudo asked for the password; typed it once' "$1.driver" && grep -q 'sudo password prompts: 1$' "$1.driver" &&
+    ! grep -qF -f "$PRIV/admin-password" "$1"
+}
 
 say 'read-only check as a normal user'
 strace -f -qq -o "$WORK/check.strace" -e trace=openat,creat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat,truncate,link,symlink \
@@ -173,6 +204,20 @@ snapshot "$RES/snap-1-after-check.txt"
 check check-changes-nothing 'snapshot unchanged after check' cmp -s "$RES/snap-0-before.txt" "$RES/snap-1-after-check.txt"
 check check-needs-no-root 'check ran as a non-root user' test "$(id -u)" != 0
 
+finish() {
+  sudo journalctl -u woowtech-piweb-gateway-public -u woowtech-piweb-gateway -u woowtech-piweb-gateway-vpn \
+    -u ci-gateway-fault --no-pager >"$RES/journal-gateways.txt" 2>&1 || true
+  sha256sum "$RES"/*.txt >"$RES/SHA256SUMS" 2>/dev/null || true
+  python3 -I -c '
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+bad = [r["test"] for r in rows if r["status"] != "pass"]
+json.dump({"option": sys.argv[2], "tests": len(rows), "failed": bad}, open(sys.argv[3], "w"), indent=2)
+print("tests", len(rows), "failed", bad)
+' "$RESULTS" "$1" "$RES/summary.json"
+  exit "$FAILED"
+}
+
 refusal() { # refusal NAME EXPECT_TEXT: paste the block, expect exit 3, the text, and no change
   local name=$1 want=$2 rc
   snapshot "$RES/snap-$name-before.txt"
@@ -182,7 +227,14 @@ refusal() { # refusal NAME EXPECT_TEXT: paste the block, expect exit 3, the text
   check "refusal-$name-rc" 'exit 3 (refused)' test "$rc" = 3
   check "refusal-$name-reason" "RESULT says REFUSED: $want" grep -q "outcome  REFUSED: .*$want" "$RES/refusal-$name.txt"
   check "refusal-$name-nothing-changed" 'snapshot unchanged, no backup made' cmp -s "$RES/snap-$name-before.txt" "$RES/snap-$name-after.txt"
+  check "refusal-$name-next" 'RESULT tells the owner nothing was changed' grep -q '^next     nothing was changed' "$RES/refusal-$name.txt"
 }
+
+if [[ $MODE == putback ]]; then
+  # shellcheck source=distribution/ci/piweb-retire/putback.sh
+  source "$HERE/putback.sh"
+  finish switch-putback
+fi
 
 say 'refusal A: someone is using the LAN entrance right now'
 curl -s -N --max-time 200 --noproxy '*' -H "$COOKIE_HDR" "http://$LAN:19094/stream" >/dev/null &
@@ -235,7 +287,9 @@ cat "$RES/run-1.txt"
 snapshot "$RES/snap-3-after-run.txt"
 check run-rc 'exit 0' test "$rc" = 0
 check run-outcome 'RESULT says DONE' grep -q '^outcome  DONE$' "$RES/run-1.txt"
-for line in option outcome source changed legacy public backup ufw log rc; do
+check run-sudo-prompt 'the paste met a real sudo password prompt (typed once, not in the transcript)' sudo_prompted "$RES/run-1.txt"
+check run-next 'RESULT says nothing else to do' grep -q '^next     nothing else to do' "$RES/run-1.txt"
+for line in option outcome source changed legacy public backup ufw log rc next; do
   check "run-result-$line" "RESULT block has the $line line" grep -q "^$line " "$RES/run-1.txt"
 done
 record run-duration pass "$((t1 - t0)) s from paste to prompt"
@@ -244,8 +298,8 @@ for u in woowtech-piweb-gateway woowtech-piweb-gateway-vpn; do
   check "after-$u-disabled" "$u disabled" test "$(systemctl is-enabled $u)" = disabled
   check "after-$u-unit-kept" "$u unit file kept" sudo test -f "/etc/systemd/system/$u.service"
 done
-check after-lan-closed 'LAN entrance closed' test "$(code "http://$LAN:19094/")" = 000
-check after-vpn-closed 'VPN entrance closed' test "$(code "http://$VPN:19094/")" = 000
+check after-lan-closed 'LAN entrance closed (connection refused, curl exit 7)' refused "http://$LAN:19094/"
+check after-vpn-closed 'VPN entrance closed (connection refused, curl exit 7)' refused "http://$VPN:19094/"
 check after-public-active 'public unit active and enabled' \
   bash -c 'test "$(systemctl is-active woowtech-piweb-gateway-public)" = active && test "$(systemctl is-enabled woowtech-piweb-gateway-public)" = enabled'
 check after-front 'front /pi-web/ answers 401 without a session' \
@@ -314,13 +368,4 @@ check upstream-after-installs 'upstream deploy.py --apply succeeds after the ret
 check upstream-after-front 'front /pi-web/ serves Pi with a session after the upstream install' \
   bash -c "for _ in \$(seq 1 30); do curl -s --max-time 5 --noproxy '*' -H 'Host: console.example.com' -H 'X-Forwarded-Proto: https' -H '$COOKIE_HDR' http://127.0.0.1:29091/pi-web/ | grep -q 'pi stand-in' && exit 0; sleep 0.5; done; exit 1"
 
-sudo journalctl -u woowtech-piweb-gateway-public -u woowtech-piweb-gateway -u woowtech-piweb-gateway-vpn --no-pager >"$RES/journal-gateways.txt" 2>&1 || true
-sha256sum "$RES"/*.txt >"$RES/SHA256SUMS" 2>/dev/null || true
-python3 -I -c '
-import json, sys
-rows = [json.loads(l) for l in open(sys.argv[1])]
-bad = [r["test"] for r in rows if r["status"] != "pass"]
-json.dump({"option": sys.argv[2], "tests": len(rows), "failed": bad}, open(sys.argv[3], "w"), indent=2)
-print("tests", len(rows), "failed", bad)
-' "$RESULTS" "$OPTION" "$RES/summary.json"
-exit "$FAILED"
+finish "$OPTION"

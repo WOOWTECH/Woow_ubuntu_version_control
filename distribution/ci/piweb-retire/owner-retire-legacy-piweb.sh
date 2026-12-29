@@ -18,6 +18,7 @@
 #                mode record) rendered by deploy.py --output at the pinned commit, restart the public unit, check
 #                that it answers, then stop and disable the LAN and VPN units. Any failure before the old units are
 #                touched puts the files back and restarts the public unit.
+#                The RESULT block then says FAILED (exit 4 put back, exit 5 needs a look) with the unit states.
 #   retire-only  real run, as root: only stop and disable the LAN and VPN units; nothing else changes.
 #
 # Pasted as one block into the Cockpit terminal (a second sudo account that cannot read the main account's home):
@@ -486,7 +487,9 @@ real_run() {
     for f in "${SWITCH_FILES[@]}"; do
       install -o root -g root -m 0644 -T -- "$RENDER$f" "$f.woow-new" && mv -fT -- "$f.woow-new" "$f" || {
         put_files_back
-        OUTCOME="FAILED AND PUT BACK: could not write $f"
+        OUTCOME="FAILED AND PUT BACK: could not write $f; the LAN and VPN units were not touched"
+        CHANGED='nothing in the end (the switch files were put back from the backup)'
+        report_units
         return 4
       }
       echo "installed $f"
@@ -499,8 +502,15 @@ real_run() {
         echo "$PUBLIC_UNIT did not come back; putting the files back"
         put_files_back
         systemctl restart -- "$PUBLIC_UNIT"
-        if wait_public; then OUTCOME='FAILED AND PUT BACK: the new gateway did not answer; the old one runs again'; return 4; fi
+        if wait_public; then
+          OUTCOME='FAILED AND PUT BACK: the new gateway did not answer; the old one runs again; the LAN and VPN units were not touched'
+          CHANGED='nothing in the end (the switch files were put back from the backup)'
+          report_units
+          return 4
+        fi
         OUTCOME="FAILED: the new gateway did not answer and the old one does not answer either; backup $BK"
+        CHANGED='the switch files were put back from the backup, but the public gateway does not answer'
+        report_units
         return 5
       fi
     fi
@@ -590,6 +600,12 @@ main() {
   printf 'ufw      %s\n' "$UFW"
   printf 'log      %s\n' "$LOG"
   printf 'rc       %s\n' "$rc"
+  case $rc in
+    0) printf 'next     nothing else to do; paste this block back\n' ;;
+    3) printf 'next     nothing was changed; paste this block back\n' ;;
+    4) printf 'next     the switch did not happen and the old version runs again; do not paste the block again; paste this block back\n' ;;
+    *) printf 'next     STOP: do not run anything else and do not paste the block again; paste this block back now\n' ;;
+  esac
   return "$rc"
 }
 

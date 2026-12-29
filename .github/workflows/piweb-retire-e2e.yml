@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        option: [switch, retire-only]
+        option: [switch, retire-only, switch-putback]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run the owner block on stand-ins (option ${{ matrix.option }})

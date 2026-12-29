@@ -38,5 +38,15 @@ time. Nothing in the block is specific to one machine.
 legacy units and package of Woow_cockpit 93c97578 on documentation addresses, the upstream PWA front, stand-in
 backends (`standins.py`), the read-only check under strace (no write system calls), refusal paths (connection in
 use, public unit stopped, front down, edited public unit) that must change nothing, the real run pasted by a second
-sudo account through `../update-path/ptypaste.py`, outcome, backups, RESULT block and log mode, a second run, and
-the upstream `deploy.py --apply`: refused before, accepted after.
+sudo account through `../update-path/ptypaste.py` (it types the account's generated, masked password at the real
+sudo prompt), outcome, backups, RESULT block and log mode, a second run, and the upstream `deploy.py --apply`:
+refused before, accepted after. Closed ports must refuse the connection (curl exit 7).
+
+The third job, `switch-putback` (`putback.sh`), starts the switch for real while a fixture makes the restarted
+public gateway unreachable: a drop-in on the public unit starts a oneshot unit after each start that adds a firewall
+rule rejecting connections to the public listener whenever the new gateway program is on disk (and removes it when
+the old one is back). The block must exit 4 with every replaced file back byte for byte (against the pre-run
+snapshot and the backup), the old program answering, and the LAN and VPN units untouched (same main PID and start
+time); a second paste with the fault still there does the same. With the rule kept for every program it must exit
+5 and tell the owner to stop and paste the RESULT block back. Without the fixture, a last run finishes (DONE).
+The RESULT block always ends with a `next` line that says what the owner does now.
