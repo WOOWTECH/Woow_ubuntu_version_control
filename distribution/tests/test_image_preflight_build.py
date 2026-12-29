@@ -738,7 +738,7 @@ class BuildTests(unittest.TestCase):
                             gather=lambda: dict(FRESH), marked=lambda: True,
                             provenance={'remote_access': {'packages': {'nodejs': node}}})
         self.assertEqual(moved.blocked(self.remote_step(moved, 'nodejs')),
-                         'not pinned: provenance.json of release 2026.12.27-rc1 has no vendor_packages entry for nodejs')
+                         'not pinned: provenance.json of release 2026.12.29-rc1 has no vendor_packages entry for nodejs')
         self.assertEqual(moved.commands(self.remote_step(moved, 'nodejs')), [])
         self.assertFalse(moved.view()['release_eligible'])
 
@@ -749,7 +749,7 @@ class BuildTests(unittest.TestCase):
         view = builder.view()
         blocked = {row['id'] for row in view['steps'] if row['blocked']}
         self.assertEqual(blocked, {s['id'] for s in builder.plan['steps'] if s.get('status') == 'pending-new-lock'})
-        self.assertEqual(view['release'], '2026.12.27-rc1')
+        self.assertEqual(view['release'], '2026.12.29-rc1')
         host = []
 
         def no_host_commands(*a, **kw):
@@ -776,7 +776,7 @@ class BuildTests(unittest.TestCase):
                 self.assertTrue(builder.done(step))
         image = json.loads(runner.inputs['sudo tee /etc/woow-image/image.json'])
         self.assertEqual(image['native_clis'], {'claude': '2.1.346', 'codex': '0.177.4'})
-        self.assertEqual(image['release'], '2026.12.27-rc1')
+        self.assertEqual(image['release'], '2026.12.29-rc1')
         cockpit = next(c for c in calls if c.endswith('woow-release.py cockpit --address 198.51.100.9 --brand apporo'))
         self.assertLess(calls.index(cockpit), calls.index('sudo tee /etc/woow-image/image.json'))
         self.assertLess(max(calls.index(c) for c in calls if 'tailscale_1.104.5_amd64.deb' in c),

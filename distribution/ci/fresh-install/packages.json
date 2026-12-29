@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "release": "2026.12.27-rc1",
-  "lock": "distribution/releases/2026.12.27-rc1/lock.json",
+  "release": "2026.12.29-rc1",
+  "lock": "distribution/releases/2026.12.29-rc1/lock.json",
   "note": "One GitHub-hosted runner per entry. commit.source: lock = the commit lock.json records for the repo; fixed = the sha given; branch-head = the branch head, resolved when the job starts and recorded in the result. seed = lock containers whose public images are pulled by the digest the lock records (image ID checked against the lock) before the package installs. backport = a recorded backport added to the pinned template before the installer renders it (apply-backport.py), as the image build applies it.",
   "runner_packages": {
     "netavark": "1.4.0-4",
@@ -27,7 +27,7 @@
       "seed": ["woow-emqx", "woow-emqx-entrance"],
       "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],
       "images": "public images from the lock, by digest",
-      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "937ab4b as the first image ships it: with the upstream cleanup line of a0f1eac added as a recorded backport (that combination is the entry emqx-backport); the reference machine's hand-made variant of the line is never copied"],
+      "not_covered": ["ngrok tunnel (needs an ngrok account: external authorization)", "The unclean-shutdown leftover test of the cleanup line (the lock commit 6daacec498ca carries the line itself since 2026.12.29-rc1; the leftover test ran on the 2026.12.27-rc1 backport, entry emqx-backport)"],
       "disk": "normal",
       "timeout": 60
     },
@@ -44,7 +44,7 @@
     },
     "emqx-backport": {
       "repo": "Woow_podman_emqx",
-      "commit": {"source": "lock"},
+      "commit": {"source": "fixed", "sha": "937ab4b15fb7d33ce89befa988cde3d1db4741b8", "ref": "the EMQX commit of 2026.12.27-rc1, whose recorded backport this entry tests (retired in 2026.12.29-rc1)"},
       "recipe": "emqx",
       "backport": {
         "file": "quadlet/emqx.container",
@@ -52,7 +52,7 @@
         "after": "[Service]",
         "line": "ExecStartPre=/usr/bin/podman rm --ignore --force woow-emqx-entrance woow-emqx-ngrok",
         "source_commit": "a0f1eac0f2959f2843a1d26248787f6ca00e76ed",
-        "why": "The decided first image ships EMQX 937ab4b with this upstream cleanup line (Woow_podman_emqx PR #18, a0f1eac) added right after [Service] as a recorded backport (release lock provenance, backports), until the reference machine is updated and the lock is collected again."
+        "why": "Release 2026.12.27-rc1 ships EMQX 937ab4b with this upstream cleanup line (Woow_podman_emqx PR #18, a0f1eac) added right after [Service] as a recorded backport (its provenance, backports). Release 2026.12.29-rc1 locks 6daacec498ca, which carries the line itself, and has no backport."
       },
       "seed": ["woow-emqx", "woow-emqx-entrance"],
       "http": [{"url": "http://127.0.0.1:18083/", "expect": [200]}],

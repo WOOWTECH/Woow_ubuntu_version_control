@@ -1,13 +1,13 @@
 Release overlay: the rootless configuration backup of Woow_podman_nextcloud PR #8 (die when the
 configuration cannot be read inside the Podman user namespace, 0600 archive with its checksum),
 rebased onto the source that the release lock pins. installer/patch-nextcloud-backup.py applies it.
-Base: Woow_podman_nextcloud 19a76095e00f80167453856295c0b26b4f38beae
+Base: Woow_podman_nextcloud 6fb1ed6f3edd8e6bbc292071972f47494881289b
 
 diff --git a/scripts/app.sh b/scripts/app.sh
-index 9aafb1d..f559129 100644
+index 403a16f..eb9dc54 100644
 --- a/scripts/app.sh
 +++ b/scripts/app.sh
-@@ -264,6 +264,25 @@ app_restore_roles() {
+@@ -409,6 +409,25 @@ app_restore_roles() {
    podman exec -i "$DB_CONTAINER" psql -U "$DB_USER" -d postgres -q >/dev/null 2>&1 <"$1" || true
  }
  
@@ -34,10 +34,10 @@ index 9aafb1d..f559129 100644
  app_write_checksums() {
    local list
 diff --git a/scripts/backup.sh b/scripts/backup.sh
-index f9d60e1..42f8ce9 100755
+index 56d69f1..ffc7dc6 100755
 --- a/scripts/backup.sh
 +++ b/scripts/backup.sh
-@@ -69,15 +69,7 @@ app_maintenance on
+@@ -71,15 +71,7 @@ app_maintenance on
  maint=1
  app_dump_db "$dest/nextcloud.pgdump"
  app_dump_roles "$dest/roles.sql"

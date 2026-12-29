@@ -1,8 +1,9 @@
 # Fresh-install runs on GitHub-hosted runners
 
 [`.github/workflows/fresh-install-e2e.yml`](../../../.github/workflows/fresh-install-e2e.yml)
-installs each Podman package of release [2026.12.27-rc1](../../releases/2026.12.27-rc1/) (and
-the commits merged on 2026-12-27) on its own clean GitHub-hosted Ubuntu 24.04 runner:
+installs each Podman package of release [2026.12.29-rc1](../../releases/2026.12.29-rc1/) (and
+the commits merged on 2026-12-27; runs before 2026-12-29 used 2026.12.27-rc1, which pins the same
+commits except Woow_podman_emqx and Woow_podman_nextcloud) on its own clean GitHub-hosted Ubuntu 24.04 runner:
 
 1. `prepare-runner.sh`: rootless Podman 4.9 (the lock's package version), netavark and
    aardvark-dns, Quadlet under `systemd --user`, linger on (`loginctl enable-linger`). It fails

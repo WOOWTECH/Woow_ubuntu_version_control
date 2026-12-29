@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "base_release": "2026.12.29-rc1",
+  "base_lock_sha256": "4db595763540d4d327a5bbc048058b791cfa7a94b1fe6c201b9fac4c5e51b7bc",
+  "brands": ["woowtech", "apporo"],
+  "cockpit": {
+    "repository": "https://github.com/WOOWTECH/Woow_cockpit.git",
+    "commit": "6c24bd78f4abce4fdd062e6e697bec2a6aac3e45",
+    "tree": "902bcf94deb8a1aa1659a903dbed33319f508887",
+    "main_commit": "6c24bd78f4abce4fdd062e6e697bec2a6aac3e45",
+    "interface_version": 1
+  }
+}

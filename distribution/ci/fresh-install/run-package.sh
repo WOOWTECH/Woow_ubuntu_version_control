@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install one package of the 2026.12.27-rc1 lock on this clean runner through its documented
+# Install one package of the 2026.12.29-rc1 lock on this clean runner through its documented
 # install path, at the pinned commit, and run its own smoke checks.
 # CI only (throwaway GitHub runner); never run it on a real machine.
 #
@@ -11,7 +11,7 @@ set -uo pipefail
 PKG=${1:?usage: run-package.sh <package-id>}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
-LOCK=$ROOT/distribution/releases/2026.12.27-rc1/lock.json
+LOCK=$ROOT/distribution/releases/2026.12.29-rc1/lock.json
 PACKAGES=$HERE/packages.json
 OUT=${RUNNER_TEMP:?}/fresh-out
 LOGS=$OUT/logs
@@ -162,7 +162,7 @@ recipe_hermes() {
 recipe_nextcloud() {
   step install-first-run yes bash "$SRC/scripts/install.sh" || return
   step install yes bash "$SRC/scripts/install.sh" || return
-  if [[ $PKG == nextcloud-284266 ]]; then
+  if [[ $PKG == nextcloud-284266 || $PKG == nextcloud-lock ]]; then  # the lock commit 6fb1ed6f3edd contains PR #13
     step office-admin-console yes python3 -I "$HERE/probe-office-admin.py" --expect refused
   else
     step office-admin-console no python3 -I "$HERE/probe-office-admin.py" --expect record
