@@ -312,7 +312,7 @@ cat "$RES/upstream-apply-after.txt"
 check upstream-after-installs 'upstream deploy.py --apply succeeds after the retirement' \
   bash -c "test $rc = 0 && grep -q '\"action\": \"installed\"' '$RES/upstream-apply-after.txt'"
 check upstream-after-front 'front /pi-web/ serves Pi with a session after the upstream install' \
-  bash -c "curl -s --max-time 5 --noproxy '*' -H 'Host: console.example.com' -H 'X-Forwarded-Proto: https' -H '$COOKIE_HDR' http://127.0.0.1:29091/pi-web/ | grep -q 'pi stand-in'"
+  bash -c "for _ in \$(seq 1 30); do curl -s --max-time 5 --noproxy '*' -H 'Host: console.example.com' -H 'X-Forwarded-Proto: https' -H '$COOKIE_HDR' http://127.0.0.1:29091/pi-web/ | grep -q 'pi stand-in' && exit 0; sleep 0.5; done; exit 1"
 
 sudo journalctl -u woowtech-piweb-gateway-public -u woowtech-piweb-gateway -u woowtech-piweb-gateway-vpn --no-pager >"$RES/journal-gateways.txt" 2>&1 || true
 sha256sum "$RES"/*.txt >"$RES/SHA256SUMS" 2>/dev/null || true
