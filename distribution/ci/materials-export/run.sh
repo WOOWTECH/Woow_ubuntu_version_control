@@ -263,9 +263,10 @@ sudo cp -r "$DIST" /mnt/remote/work/distribution
 sudo cp "$WORK/lock.json" /mnt/remote/work/lock.json
 sudo chown -R builder:builder /mnt/remote/work
 SSHC=(ssh -oBatchMode=yes -oIdentityFile="$WORK/key" -oUserKnownHostsFile="$WORK/known_hosts" -- builder@127.0.0.1)
-# The runner image sets XDG_RUNTIME_DIR for its own user in the login environment; the second user's
-# rootless Podman needs its own (created by linger).
-if "${SSHC[@]}" 'export XDG_RUNTIME_DIR=/run/user/$(id -u); for _ in 1 2 3 4 5 6 7 8 9 10; do test -d "$XDG_RUNTIME_DIR" && break; sleep 1; done;' \
+# The runner image puts its own user's XDG_* directories into every login environment; the second user's
+# rootless Podman gets a clean environment with its own runtime directory (created by linger).
+if "${SSHC[@]}" 'for _ in 1 2 3 4 5 6 7 8 9 10; do test -d /run/user/$(id -u) && break; sleep 1; done;' \
+     'env -i HOME="$HOME" USER=builder LOGNAME=builder PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR=/run/user/$(id -u)' \
      python3 /mnt/remote/work/distribution/ci/materials-export/accept.py /mnt/remote/work/distribution \
      /mnt/remote/work/lock.json /mnt/remote/materials /mnt/remote/work/accept-ssh.json; then
   R[installer_accepts_ssh]=pass; else R[installer_accepts_ssh]=fail; fi
