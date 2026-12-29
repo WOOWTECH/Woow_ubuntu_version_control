@@ -1,7 +1,9 @@
 # shellcheck shell=bash
 # Sourced by run.sh for the option switch-putback (CI runner only): the switch starts for real, but the restarted
 # public gateway does not answer. Expect exit 4 with every replaced file put back and the LAN and VPN units never
-# touched; then exit 5 when the old gateway does not answer either; then a last run without the fault (DONE).
+# touched; then exit 5 when the old gateway does not answer either; then exit 5 when a put-back copy really fails
+# (an immutable target); then a last run without the fault (DONE). A package file that is absent before the switch
+# (style.css) must be absent again after every put-back.
 
 GW=/usr/local/libexec/woowtech-piweb-gateway.mjs
 SWITCHED=("$GW" /etc/woowtech-cockpit/pi-web-mode.json /usr/local/share/cockpit/woowpiweb/index.html
@@ -9,6 +11,8 @@ SWITCHED=("$GW" /etc/woowtech-cockpit/pi-web-mode.json /usr/local/share/cockpit/
   /usr/local/share/cockpit/woowpiweb/manifest.json)
 FRONT_URL=http://127.0.0.1:29091/pi-web/
 FRONT_HDR=(-H 'Host: console.example.com' -H 'X-Forwarded-Proto: https')
+ABSENT_PKG=/usr/local/share/cockpit/woowpiweb/style.css
+IMMUTABLE_PKG=/usr/local/share/cockpit/woowpiweb/app.js
 
 file_sums() { # file_sums: sha256, mode and owner of every file the switch may replace (and of the package
   # directory), or "absent PATH"
@@ -48,11 +52,16 @@ say 'fault fixture: the public listener rejects connections while the new gatewa
 sudo tee /usr/local/sbin/ci-gateway-fault >/dev/null <<'EOF'
 #!/bin/bash
 # CI fixture: reject connections to the public listener while the gateway program on disk has the sha256 given as
-# $1 (the new one), or always while /run/ci-fault-always exists; otherwise remove the rule.
+# $1 (the new one), or always while /run/ci-fault-always exists; otherwise remove the rule. While
+# /run/ci-fault-immutable exists and the new program is on disk, make the new app.js immutable so that the put-back
+# copy onto it really fails.
 set -u
 RULE=(-p tcp -d 127.0.0.1 --dport 19095 -j REJECT --reject-with tcp-reset)
 while iptables -w -C INPUT "${RULE[@]}" 2>/dev/null; do iptables -w -D INPUT "${RULE[@]}"; done
 sha=$(sha256sum /usr/local/libexec/woowtech-piweb-gateway.mjs | cut -d' ' -f1)
+if [[ -e /run/ci-fault-immutable && $sha == "$1" ]]; then
+  chattr +i /usr/local/share/cockpit/woowpiweb/app.js && echo 'ci-fault: app.js made IMMUTABLE'
+fi
 if [[ -e /run/ci-fault-always || $sha == "$1" ]]; then
   iptables -w -I INPUT 1 "${RULE[@]}"
   echo "ci-fault: public listener REJECTED (gateway ${sha:0:12})"
@@ -73,6 +82,10 @@ check fixture-open-with-old 'with the old program the fixture leaves the public 
   test "$(code "${FRONT_HDR[@]}" "$FRONT_URL")" = 401
 check fixture-no-rule-with-old 'no reject rule while the old program runs' bash -c '! sudo iptables -w -C INPUT -p tcp -d 127.0.0.1 --dport 19095 -j REJECT --reject-with tcp-reset 2>/dev/null'
 sleep 1
+
+say 'a package file that is absent before the switch: the switch installs it, every put-back must remove it again'
+sudo rm -f "$ABSENT_PKG"
+check absent-pkg-before "$ABSENT_PKG absent before the switch" sudo test ! -e "$ABSENT_PKG"
 
 file_sums >"$RES/sums-pre-run.txt"
 legacy_ids >"$RES/legacy-pre-run.txt"
@@ -110,6 +123,10 @@ verify_put_back() { # verify_put_back TAG OUT BACKUPS: the files, units and back
   check "$tag-new-program-ran" 'the new program was installed and the public unit restarted with it (fixture rejected it)' \
     grep -q "public listener REJECTED (gateway ${NEW_GATEWAY_SHA:0:12})" "$RES/fault-$tag.txt"
   check "$tag-said-putting-back" 'the run said it put the files back' grep -q 'did not come back; putting the files back' "$out"
+  check "$tag-said-verified" 'the run compared the put-back with the backup and found it equal' \
+    grep -q '^put-back: every file equals its backup copy$' "$out"
+  check "$tag-absent-pkg-gone" "the package file absent before the switch ($ABSENT_PKG) is gone again" sudo test ! -e "$ABSENT_PKG"
+  check "$tag-manifest-absent-pkg" 'the backup MANIFEST records that package file as absent' sudo grep -qx "absent $ABSENT_PKG" "$bk/MANIFEST"
   check "$tag-not-success" 'RESULT cannot be read as success (no DONE, no ALREADY DONE, no ok line "restarted with the upstream gateway")' \
     bash -c "! grep -q -E '^outcome  (DONE|ALREADY DONE)|^  ok    .*restarted with the upstream gateway and answers' '$out'"
   check "$tag-result-legacy" 'RESULT legacy line: both units active/enabled and listening' \
@@ -183,6 +200,52 @@ check recovery-front 'front /pi-web/ answers 401 again (old program)' test "$(co
 legacy_ids >"$RES/legacy-recovery.txt"
 check recovery-legacy-same 'LAN and VPN units still untouched after the recovery' cmp -s "$RES/legacy-pre-run.txt" "$RES/legacy-recovery.txt"
 
+say 'put-back D: a put-back copy really fails (the new app.js is immutable; expect exit 5, STOP, backup intact)'
+sudo touch /run/ci-fault-immutable
+file_sums >"$RES/sums-pre-immutable.txt"
+check immutable-pre-equals-pre-run 'before put-back D the files equal the pre-run snapshot' cmp -s "$RES/sums-pre-run.txt" "$RES/sums-pre-immutable.txt"
+rc=$(run_pb putback-immutable)
+O=$RES/run-putback-immutable.txt
+bk=$(newest_backup)
+check putback-immutable-fixture 'the fixture made the new app.js immutable before the put-back' grep -q 'app.js made IMMUTABLE' "$RES/fault-putback-immutable.txt"
+check putback-immutable-really-immutable 'app.js still carries the immutable flag (the copy onto it could not succeed)' \
+  bash -c "sudo lsattr -d '$IMMUTABLE_PKG' | cut -d' ' -f1 | grep -q i"
+check putback-immutable-rc 'exit 5 (needs a look)' test "$rc" = 5
+check putback-immutable-outcome 'RESULT says FAILED: putting the files back failed or does not match the backup' \
+  grep -q '^outcome  FAILED: the new gateway did not answer, and putting the files back failed or does not match the backup; backup /var/backups/woow-piweb-retire/' "$O"
+check putback-immutable-changed 'RESULT changed line says unknown, not nothing' \
+  grep -q '^changed  unknown: putting the switch files back failed or does not match the backup' "$O"
+check putback-immutable-next 'RESULT next line tells the owner to STOP and paste it back' \
+  grep -q '^next     STOP: do not run anything else and do not paste the block again; paste this block back now$' "$O"
+check putback-immutable-rc-line 'RESULT rc line 5' grep -q '^rc       5$' "$O"
+check putback-immutable-not-success 'RESULT cannot be read as success (no DONE, ALREADY DONE, PUT BACK, "nothing in the end")' \
+  bash -c "! grep -q -E '^outcome  (DONE|ALREADY DONE|FAILED AND PUT BACK)|^changed  nothing in the end|^put-back: every file equals' '$O'"
+check putback-immutable-copy-failed 'the run reported the failed copy' grep -q '^put-back: copy of /usr/local/share/cockpit/woowpiweb failed$' "$O"
+check putback-immutable-mismatch 'the run reported that app.js differs from its backup copy' \
+  grep -q "^put-back: /usr/local/share/cockpit/woowpiweb differs from its backup copy: .*app.js" "$O"
+check putback-immutable-said-failed 'the run said the put-back failed' grep -q '^put-back: FAILED or does not match the backup$' "$O"
+check putback-immutable-backup-sums 'the newest backup SHA256SUMS still verifies' sudo bash -c "cd '$bk' && sha256sum --quiet -c SHA256SUMS"
+backup_sums "$bk" >"$RES/sums-putback-immutable-backup.txt"
+check putback-immutable-backup-is-pre-run 'the newest backup holds exactly the pre-run files (sha256, mode, owner; absent ones absent)' \
+  cmp -s "$RES/sums-pre-run.txt" "$RES/sums-putback-immutable-backup.txt"
+check putback-immutable-all-backups 'all four backups verify' \
+  sudo bash -c 'n=0; for d in /var/backups/woow-piweb-retire/*/; do (cd "$d" && sha256sum --quiet -c SHA256SUMS) || exit 1; n=$((n + 1)); done; test "$n" = 4'
+file_sums >"$RES/sums-putback-immutable-after.txt"
+check putback-immutable-gateway-old 'the other copies still went back: gateway program is the legacy one' \
+  grep -q "^$LEGACY_GATEWAY_SHA  [0-7]*:root:root $GW\$" "$RES/sums-putback-immutable-after.txt"
+pre_app=$(grep " $IMMUTABLE_PKG\$" "$RES/sums-pre-run.txt" | cut -d' ' -f1)
+check putback-immutable-app-differs 'app.js is not the pre-run one (the copy onto it really failed)' \
+  test "$(sudo sha256sum "$IMMUTABLE_PKG" | cut -d' ' -f1)" != "$pre_app"
+check putback-immutable-absent-pkg-gone "the package file absent before the switch is gone again" sudo test ! -e "$ABSENT_PKG"
+check putback-immutable-mode-record-gone 'the mode record absent before is absent again' sudo test ! -e /etc/woowtech-cockpit/pi-web-mode.json
+legacy_ids >"$RES/legacy-putback-immutable-after.txt"
+check putback-immutable-legacy-untouched 'LAN and VPN units never touched' cmp -s "$RES/legacy-pre-run.txt" "$RES/legacy-putback-immutable-after.txt"
+check putback-immutable-public-old 'the old program answers again (front 401)' test "$(code "${FRONT_HDR[@]}" "$FRONT_URL")" = 401
+check putback-immutable-result-public 'RESULT changed line says the public gateway answers' grep -q 'public gateway answers: yes$' "$O"
+check putback-immutable-sudo-prompt 'the paste met a real sudo password prompt' sudo_prompted "$O"
+sudo rm -f /run/ci-fault-immutable
+sudo chattr -i "$IMMUTABLE_PKG"
+
 say 'last run: fixture removed, the switch must finish (DONE)'
 sudo rm -f /etc/systemd/system/woowtech-piweb-gateway-public.service.d/90-ci-fault.conf
 sudo rmdir /etc/systemd/system/woowtech-piweb-gateway-public.service.d
@@ -203,8 +266,8 @@ check final-lan-refused 'LAN entrance closed (curl exit 7)' refused "http://$LAN
 check final-vpn-refused 'VPN entrance closed (curl exit 7)' refused "http://$VPN:19094/"
 curl -s --max-time 5 --noproxy '*' "${FRONT_HDR[@]}" -H "$COOKIE_HDR" "$FRONT_URL" >"$WORK/pi-page-final.html"
 check final-front-auth 'front /pi-web/ serves Pi with a session (new program)' grep -q 'pi stand-in' "$WORK/pi-page-final.html"
-check final-backups 'four backup directories (two put-backs, the failed put-back, the last run), all verify' \
-  sudo bash -c 'n=0; for d in /var/backups/woow-piweb-retire/*/; do (cd "$d" && sha256sum --quiet -c SHA256SUMS) || exit 1; n=$((n + 1)); done; test "$n" = 4'
+check final-backups 'five backup directories (two put-backs, two failed put-backs, the last run), all verify' \
+  sudo bash -c 'n=0; for d in /var/backups/woow-piweb-retire/*/; do (cd "$d" && sha256sum --quiet -c SHA256SUMS) || exit 1; n=$((n + 1)); done; test "$n" = 5'
 rc=$(paste_block switch "$RES/run-final-2.txt")
 tail -n 14 "$RES/run-final-2.txt"
 check final-rerun 'a further run says ALREADY DONE (exit 0)' \

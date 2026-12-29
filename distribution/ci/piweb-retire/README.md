@@ -48,5 +48,10 @@ rule rejecting connections to the public listener whenever the new gateway progr
 the old one is back). The block must exit 4 with every replaced file back byte for byte (against the pre-run
 snapshot and the backup), the old program answering, and the LAN and VPN units untouched (same main PID and start
 time); a second paste with the fault still there does the same. With the rule kept for every program it must exit
-5 and tell the owner to stop and paste the RESULT block back. Without the fixture, a last run finishes (DONE).
+5 and tell the owner to stop and paste the RESULT block back. A put-back copy that really fails (the fixture makes
+the new `app.js` immutable with `chattr +i`) must give exit 5 with the STOP line and a RESULT that cannot be read as
+success, with the backup still verifying. A package file absent before the switch (`style.css` is removed first)
+must be absent again after every put-back: the block records each package file as present or absent in `MANIFEST`,
+and after a put-back compares every file with its backup copy (content, mode, owner). Without the fixture, a last
+run finishes (DONE).
 The RESULT block always ends with a `next` line that says what the owner does now.
