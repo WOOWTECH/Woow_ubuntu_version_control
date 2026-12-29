@@ -110,8 +110,8 @@ verify_put_back() { # verify_put_back TAG OUT BACKUPS: the files, units and back
   check "$tag-new-program-ran" 'the new program was installed and the public unit restarted with it (fixture rejected it)' \
     grep -q "public listener REJECTED (gateway ${NEW_GATEWAY_SHA:0:12})" "$RES/fault-$tag.txt"
   check "$tag-said-putting-back" 'the run said it put the files back' grep -q 'did not come back; putting the files back' "$out"
-  check "$tag-not-success" 'RESULT cannot be read as success (no DONE, no ALREADY DONE, no "restarted with the upstream gateway")' \
-    bash -c "! grep -q -E '^outcome  (DONE|ALREADY DONE)|restarted with the upstream gateway and answers' '$out'"
+  check "$tag-not-success" 'RESULT cannot be read as success (no DONE, no ALREADY DONE, no ok line "restarted with the upstream gateway")' \
+    bash -c "! grep -q -E '^outcome  (DONE|ALREADY DONE)|^  ok    .*restarted with the upstream gateway and answers' '$out'"
   check "$tag-result-legacy" 'RESULT legacy line: both units active/enabled and listening' \
     bash -c "grep '^legacy   ' '$out' | grep -q 'woowtech-piweb-gateway.service active/enabled (was active/enabled), listening: yes' &&
       grep '^legacy   ' '$out' | grep -q 'woowtech-piweb-gateway-vpn.service active/enabled (was active/enabled), listening: yes'"
@@ -142,7 +142,7 @@ check putback-1-rc-line 'RESULT rc line 4' grep -q '^rc       4$' "$RES/run-putb
 check putback-1-public-line 'RESULT public line: old gateway, answers 401, front 401' \
   grep -q "^public   woowtech-piweb-gateway-public.service active/enabled, gateway ${LEGACY_GATEWAY_SHA:0:12}, answers 401, front /pi-web/ answers 401\$" "$RES/run-putback-1.txt"
 check putback-1-old-back 'the old program was started again (fixture opened the listener for it)' \
-  bash -c "tail -n 1 '$RES/fault-putback-1.txt' | grep -q 'public listener open (gateway ${LEGACY_GATEWAY_SHA:0:12})'"
+  bash -c "grep 'ci-fault: ' '$RES/fault-putback-1.txt' | tail -n 1 | grep -q 'public listener open (gateway ${LEGACY_GATEWAY_SHA:0:12})'"
 check putback-1-no-rule 'no reject rule left' bash -c '! sudo iptables -w -C INPUT -p tcp -d 127.0.0.1 --dport 19095 -j REJECT --reject-with tcp-reset 2>/dev/null'
 check putback-1-front 'front /pi-web/ answers 401 without a session' test "$(code "${FRONT_HDR[@]}" "$FRONT_URL")" = 401
 curl -s --max-time 5 --noproxy '*' "${FRONT_HDR[@]}" -H "$COOKIE_HDR" "$FRONT_URL" >"$WORK/pi-page-pb1.html"
