@@ -73,7 +73,8 @@ Hermes 實際讀到的是：套件指標指向一個乾淨的目錄，HEAD 是 `
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52523284770> | 新機安裝，head `8fc0bd8`，`emqx-lock`（EMQX `6daacec498ca`）和 `nextcloud-lock`（Nextcloud `6fb1ed6f3edd`），各在乾淨的機器上 | 通過，2/2（EMQX 16 項檢查通過；Nextcloud 冒煙測試通過、Office 管理頁被拒絕） |
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52523289633> | 母片 VM 端到端，head `8fc0bd8`：母片建置含 Cockpit 外掛 `6c24bd78f4ab`（第 1 階段）和 EMQX `6daacec498ca`（第 2 階段）、封存、擷取、燒錄、第一次開機 | 第 1、第 2 階段都通過（母片建置、封存、擷取、燒錄、第一次開機、重開機） |
 | 同一次執行的 mutation-check | 變更步驟的變異測試 | 失敗：一個過期的變異（M69，補丁基準那一行還寫舊的 Nextcloud commit）；下一個 commit 已修正 |
-| MUTATION_RUN | 修正後的變異測試 | MUTATION_RESULT_ZH |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532109914> | 母片 VM 端到端再跑一次，head `d72267c`（M69 修正後）：測試工具檢查、變異測試、第 1 和第 2 階段 | 通過：變異測試 146 個變異全部被抓到（M69 也被抓到）；第 1、第 2 階段都通過 |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532096981> | Reproducible Ubuntu distribution，head `d72267c` | 通過 |
 
 同樣版本之前已通過、沒有重跑的：建置用廠商版本
 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52392670296>（Node.js 20、netavark 和 aardvark-dns、CLI 鎖定檔）；

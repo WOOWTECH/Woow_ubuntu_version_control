@@ -91,7 +91,8 @@ Tests that already passed at the same pins were not run again.
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52523284770> | Fresh install, head `8fc0bd8`, `emqx-lock` (EMQX `6daacec498ca`) and `nextcloud-lock` (Nextcloud `6fb1ed6f3edd`) on clean runners | passed, 2 of 2 (EMQX 16 checks passed; Nextcloud smoke passed and the Office admin console refused) |
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52523289633> | Golden image VM end-to-end, head `8fc0bd8`: image build with the Cockpit add-ons at `6c24bd78f4ab` (stage 1) and EMQX at `6daacec498ca` (stage 2), seal, capture, flash, first boot | stage 1 and stage 2 passed (image build, seal, capture, flash, first boot, reboot) |
 | same run, job mutation-check | mutation check of the change steps | failed: one stale mutation (M69, the overlay base line still named the old Nextcloud commit); fixed in the next commit |
-| MUTATION_RUN | mutation check after the fix | MUTATION_RESULT |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532109914> | Golden image VM end-to-end again, head `d72267c` (the M69 fix): harness checks, mutation check, stage 1 and stage 2 | passed: mutation check 146 of 146 mutations killed (M69 killed); stage 1 and stage 2 passed |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532096981> | Reproducible Ubuntu distribution, head `d72267c` | passed |
 
 Earlier green runs at the same pins, not repeated: build-lock vendor pins
 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52392670296> (Node.js 20,
