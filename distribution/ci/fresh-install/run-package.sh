@@ -234,6 +234,13 @@ recipe_opendesign() {
   step install yes bash "$SRC/scripts/install.sh" --accept-defaults --set WOOW_OD_PASEO=off
 }
 
+recipe_opendesign-paseo() {
+  # Agent Connect (Paseo) on, as on the reference machine; a documentation-range HTTPS origin.
+  step install yes bash "$SRC/scripts/install.sh" --accept-defaults --set WOOW_OD_PASEO=on \
+    --set OPENDESIGN_PASEO_ORIGIN=https://agent-connect.example.com \
+    --set OD_ALLOWED_ORIGINS=http://127.0.0.1:7456,http://localhost:7456,https://agent-connect.example.com
+}
+
 recipe_headscale() {
   step install yes bash "$SRC/scripts/install.sh" --accept-defaults
 }

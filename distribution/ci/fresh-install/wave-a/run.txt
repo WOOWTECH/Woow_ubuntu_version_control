@@ -1,11 +1,5 @@
 # Entries of wave-a/packages.json to run (one per line).
-n8n-cand
-n8n-upgrade
-omnigent-cand
+# Iteration 1 (run 52553139936) ran the ten -cand and -upgrade entries.
+opendesign-paseo-upgrade
+omnigent-fix-upgrade
 omnigent-upgrade
-opendesign-cand
-opendesign-upgrade
-headscale-cand
-headscale-upgrade
-code-server-cand
-code-server-upgrade

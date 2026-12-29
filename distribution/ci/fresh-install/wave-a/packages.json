@@ -345,6 +345,76 @@
    "upgrade": [
     "scripts/upgrade.sh"
    ]
+  },
+  "opendesign-paseo-upgrade": {
+   "repo": "Woow_podman_opendesign",
+   "commit": {
+    "source": "fixed",
+    "sha": "22518182374c18cd5d743ef258d5d66b4d364c36",
+    "ref": "tag v4.6.1 = main 22518182374c"
+   },
+   "recipe": "opendesign-paseo",
+   "seed": [
+    "open-design-nginx"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:7456/api/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "nginx from the lock by digest; localhost/woow-open-design built in the job by install.sh from Dockerfile.full on the public digest-pinned core ghcr.io/woowtech/open-design-core",
+   "not_covered": [
+    "Model provider sign-in (external authorization)",
+    "Image ID equality with the reference machine for the locally built image",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)",
+    "Agent Connect sign-in of Claude Code or Codex (external authorization); the origin is a documentation name, no browser reaches it"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ]
+  },
+  "omnigent-fix-upgrade": {
+   "repo": "Woow_podman_omnigent_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "e2fd761f34b022c04aa353ba75313ea562d0d1f8",
+    "ref": "fix/health-refresh-start-period-20261229 (draft PR #28 on main 380b534)"
+   },
+   "recipe": "omnigent",
+   "seed": [
+    "omnigent-server",
+    "omnigent-postgres"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:8000/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "server (public GHCR) and PostgreSQL from the lock by digest; localhost/woow-omnigent-runner built in the job by install.sh (Containerfile.runner)",
+   "not_covered": [
+    "Model provider sign-in for the runner (external authorization)",
+    "Image ID equality with the reference machine for the locally built runner image",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "normal",
+   "timeout": 120,
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ]
   }
  }
 }
