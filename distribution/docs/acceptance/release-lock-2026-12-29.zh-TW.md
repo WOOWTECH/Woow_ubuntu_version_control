@@ -62,7 +62,7 @@ Hermes 實際讀到的是：套件指標指向一個乾淨的目錄，HEAD 是 `
 - `pending_changes` 是空的；Cockpit 和 EMQX 的本機修改都由上游解決。
 - Nextcloud 備份補丁改成對齊 `6fb1ed6f3edd`（只有行號）；它的變異測試改成指向新的基準。
 - 重建舊版：這個補丁檔所有版本共用，它的 `Base:` 行現在寫 `6fb1ed6f3edd`。所以要建置或安裝 2026.12.27-rc1
-  （Nextcloud `19a76095e00f`），須使用本倉庫 `42deff96ddab` 或更早、且仍含 2026.12.27-rc1 的 checkout；較新的
+  （Nextcloud `19a76095e00f`），須使用本倉庫剛好在 `42deff96ddab` 的 checkout（2026.12.29-rc1 合併前 main 的最後一個 commit；更早的部分 commit 也建不出來）；較新的
   checkout 只帶 2026.12.29-rc1 用的補丁。
 - 新的品牌材料鎖 `2026.12.29-rc1-dual-brand.json`；兩個品牌設定和安裝器（`RELEASE`）都改用 2026.12.29-rc1。
 - 新機安裝 CI 改用新清單；`nextcloud-lock` 現在要求 Office 管理頁被拒絕，因為清單的 commit 已含 PR #13。

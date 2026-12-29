@@ -78,8 +78,8 @@ this. No checkout folder names or other host layout are recorded.
   names the new base.
 - Building an older release: the overlay file is shared by every release, and its `Base:` line now
   names `6fb1ed6f3edd`. Building or installing 2026.12.27-rc1 (Nextcloud `19a76095e00f`) therefore needs
-  a checkout of this repository at `42deff96ddab` or earlier that still contains 2026.12.27-rc1; a newer
-  checkout carries the overlay for 2026.12.29-rc1 only.
+  a checkout of this repository at exactly `42deff96ddab`, the last main commit before 2026.12.29-rc1 was
+  merged (some older commits cannot build it either); a newer checkout carries the overlay for 2026.12.29-rc1 only.
 - New brand material lock `2026.12.29-rc1-dual-brand.json`; both brand profiles and the installer
   (`RELEASE`) use 2026.12.29-rc1.
 - Fresh-install CI follows the new lock; `nextcloud-lock` now requires the Office admin console to be
