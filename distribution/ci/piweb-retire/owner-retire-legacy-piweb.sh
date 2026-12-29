@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # owner-retire-legacy-piweb.sh: retire the two legacy Pi Web gateway units (LAN and VPN listeners) of a Cockpit
 # host, and optionally move its public Pi Web entrance to the upstream "cloudflare" mode of Woow_cockpit.
 #
@@ -125,7 +126,7 @@ NEED=()
 
 # ---- facts and preconditions shared by every option ---------------------------------------------------------------
 gather() {
-  local u st load active enabled code body front_sha n
+  local u st load active enabled code front_sha n
   say "preconditions (option $OPTION)"
   if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then okay 'systemd is the init system'; else
     fail 'systemd is not running here'; return
@@ -390,8 +391,8 @@ put_files_back() {
 }
 
 wait_public() {
-  local i code
-  for i in $(seq 1 30); do
+  local code
+  for _ in $(seq 1 30); do
     if [[ $(systemctl is-active -- "$PUBLIC_UNIT" 2>/dev/null) == active ]]; then
       code=$(http_status "http://127.0.0.1:$PUB_PORT/" "$ORIGIN_HOST")
       if [[ $code == 401 ]]; then

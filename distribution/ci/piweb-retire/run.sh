@@ -83,7 +83,10 @@ check no-history-expansion 'every ! is followed by a space, = or (' bash -c "! g
 check sha256-file 'owner-retire-legacy-piweb.sha256 matches' bash -c "cd '$HERE' && sha256sum -c owner-retire-legacy-piweb.sha256"
 
 say 'before state: an old Cockpit host (public sources only)'
-sudo apt-get install -y -qq nginx-core strace >/dev/null 2>&1 || sudo apt-get install -y -qq nginx strace >/dev/null
+sudo apt-get update -qq >/dev/null
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx-light strace >/dev/null 2>&1 ||
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx strace >/dev/null
+check nginx-installed 'nginx and strace installed from the Ubuntu archive' test -x /usr/sbin/nginx -a -x /usr/bin/strace
 sudo systemctl disable --now nginx >/dev/null 2>&1 || true
 if [[ -x /usr/bin/node ]]; then :; else sudo ln -s "$(command -v node)" /usr/bin/node; fi
 /usr/bin/node --version
@@ -128,7 +131,9 @@ sudo systemd-run --unit=ci-cockpit python3 -I "$HERE/standins.py" cockpit /root/
 sudo systemd-run --unit=ci-pi python3 -I "$HERE/standins.py" pi
 sudo systemctl daemon-reload
 sudo systemctl enable --now woowtech-piweb-gateway.service woowtech-piweb-gateway-vpn.service woowtech-piweb-gateway-public.service
-sleep 3
+for _ in $(seq 1 20); do ss -ltnH | grep -q '127.0.0.1:29091 ' && break; sleep 0.5; done
+sudo systemctl --no-pager status ci-front 2>&1 | tail -n 8
+sleep 2
 COOKIE_HDR="Cookie: cockpit=$(cat "$WORK/cookie")"
 check before-lan 'LAN gateway answers 401 without a session' test "$(code "http://$LAN:19094/")" = 401
 check before-vpn 'VPN gateway answers 401 without a session' test "$(code "http://$VPN:19094/")" = 401
