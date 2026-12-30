@@ -171,3 +171,105 @@ recipe_upgrade-mcp() {
   ((rc == 0)) || return
   step verify-data yes mcp_verify "$product-mcp-admin" "$port"
 }
+
+# ---- Odoo in TENANT-CLOUD mode (the mode the reference machine runs), public stand-in images ----------
+# The env file is the repository's tenant-cloud profile with the two image lines emptied (so the package's
+# own digest-pinned public Odoo 18 and pgvector images stand in for the private PaaS images), database
+# odoo, a throwaway admin login. The locked commit cannot finish a FRESH tenant install by itself (its
+# bootstrap never marks the new database for adoption, so its own image gate refuses it); the documented
+# gate option --adopt-fresh is run once in between, then the locked install.sh again. After that the host
+# state matches a long-running tenant host: gate marker = running image, database manager closed,
+# dbfilter ^odoo$, gateway on. Then data, then the candidate's upgrade.sh from a second checkout path.
+QDIR=$HOME/.config/containers/systemd
+ODOO_TENANT_UNITS='odoo.container odoo-db.container odoo-db-data.volume odoo-gateway.container odoo-web-data.volume odoo.network'
+odoo_tenant_env() {
+  mkdir -p "$HOME/.config/odoo18" && chmod 700 "$HOME/.config/odoo18" &&
+    (umask 077 && cp "$FROM_SRC/config/profiles/tenant-cloud.profile" "$HOME/.config/odoo18/odoo18.env") &&
+    env_set "$HOME/.config/odoo18/odoo18.env" WOOW_ODOO_IMAGE '' &&
+    env_set "$HOME/.config/odoo18/odoo18.env" WOOW_ODOO_DB_IMAGE '' &&
+    env_set "$HOME/.config/odoo18/odoo18.env" WOOW_ODOO_DEFAULT_DB odoo &&
+    env_set "$HOME/.config/odoo18/odoo18.env" WOOW_ODOO_ADMIN_LOGIN ci-admin@example.invalid &&
+    grep -E '^WOOW_ODOO_(TENANT_CLOUD|LIST_DB|DB_FILTER|DEFAULT_DB|GATEWAY_ENABLED|IMAGE|DB_IMAGE)=' "$HOME/.config/odoo18/odoo18.env"
+}
+odoo_tenant_adopt() {
+  local img
+  img=$(sed -n 's/^ODOO_IMAGE=//p' "$FROM_SRC/scripts/common.sh")
+  bash "$FROM_SRC/scripts/upgrade-gate.sh" --image "$img" --adopt-fresh
+}
+odoo_tenant_units_sha() { (cd "$QDIR" && sha256sum $ODOO_TENANT_UNITS); }
+odoo_tenant_render_check() { # <tree> <label>: offline render (odoo-render.sh) must equal the installed units
+  local w=$RUNNER_TEMP/odoo-render-$2
+  bash "$HERE/odoo-render.sh" "$1" "$w" "$1" >"$OUT/odoo-render-$2.sha256" || return 1
+  awk -v d="$QDIR" '{print $1"  "d"/"substr($2,3)}' "$OUT/odoo-render-$2.sha256" | sha256sum -c - || return 1
+  grep -E '^(addons_path|log_level|list_db|dbfilter|db_name) ' "$w/conf/odoo.conf.shape" | tee "$OUT/odoo-conf-shape-$2.txt"
+}
+odoo_tenant_seed() {
+  podman exec -i odoo18-web odoo shell -c /etc/odoo/odoo.conf -d odoo --no-http --log-level=warn <<PY | tee "$OUT/odoo-seed.txt"
+partners = env['res.partner'].create([{'name': 'wave-partner-%03d' % i, 'comment': 'kept-$FROM_SHA'} for i in range(200)])
+att = env['ir.attachment'].create({'name': 'wave.txt', 'raw': b'kept-$FROM_SHA\n' * 2000, 'res_model': 'res.partner', 'res_id': partners[0].id})
+env.cr.commit()
+print('SEED partners=%d attachment=%s store=%s' % (len(partners), att.checksum, att.store_fname))
+PY
+  grep -q '^SEED partners=200 ' "$OUT/odoo-seed.txt" &&
+    podman inspect --format '{{.Image}}' odoo18-web odoo18-db >"$OUT/odoo-images-before.txt" &&
+    podman exec odoo18-db psql -X -U odoo -d odoo -Atqc "SELECT value FROM ir_config_parameter WHERE key='woow_paas_platform.upgrade_done'" | tee "$OUT/odoo-gate-marker-before.txt" &&
+    odoo_tenant_units_sha | tee "$OUT/odoo-units-before.sha256"
+}
+odoo_tenant_verify() {
+  local fail=0 store sum
+  read -r _ _ sum store < <(sed -n 's/^SEED partners=\([0-9]*\) attachment=\([0-9a-f]*\) store=\(.*\)$/x \1 \2 \3/p' "$OUT/odoo-seed.txt")
+  expect '200 partners kept' bash -c "[[ \$(podman exec odoo18-db psql -X -U odoo -d odoo -Atqc \"SELECT count(*) FROM res_partner WHERE name LIKE 'wave-partner-%' AND comment LIKE '%kept-$FROM_SHA%'\") == 200 ]]" || fail=1
+  expect 'attachment row kept' bash -c "[[ \$(podman exec odoo18-db psql -X -U odoo -d odoo -Atqc \"SELECT count(*) FROM ir_attachment WHERE checksum = '$sum'\") -ge 1 ]]" || fail=1
+  expect 'attachment file in the filestore' podman exec odoo18-web test -s "/var/lib/odoo/filestore/odoo/$store" || fail=1
+  podman inspect --format '{{.Image}}' odoo18-web odoo18-db >"$OUT/odoo-images-after.txt"
+  expect 'same Odoo and database images' cmp -s "$OUT/odoo-images-before.txt" "$OUT/odoo-images-after.txt" || fail=1
+  podman exec odoo18-db psql -X -U odoo -d odoo -Atqc "SELECT value FROM ir_config_parameter WHERE key='woow_paas_platform.upgrade_done'" >"$OUT/odoo-gate-marker-after.txt"
+  expect 'gate marker unchanged' cmp -s "$OUT/odoo-gate-marker-before.txt" "$OUT/odoo-gate-marker-after.txt" || fail=1
+  expect 'container time zone TZ=UTC' bash -c "podman inspect --format '{{range .Config.Env}}{{println .}}{{end}}' odoo18-web | grep -qx 'TZ=UTC'" || fail=1
+  expect 'no public add-ons mount in tenant mode' bash -c "! podman inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' odoo18-web | grep -qx /opt/woow/public-addons" || fail=1
+  odoo_tenant_units_sha >"$OUT/odoo-units-after.sha256"
+  diff "$OUT/odoo-units-before.sha256" "$OUT/odoo-units-after.sha256" | sed -n 's/^> [0-9a-f]*  //p' | sort >"$OUT/odoo-units-changed.txt"
+  cat "$OUT/odoo-units-changed.txt"
+  expect 'exactly odoo.container changed' bash -c "[[ \$(paste -sd' ' '$OUT/odoo-units-changed.txt') == odoo.container ]]" || fail=1
+  expect 'ExecStartPre points at the new checkout' grep -q "^ExecStartPre=.*$(basename "$SRC")/scripts/upgrade-gate.sh " "$QDIR/odoo.container" || fail=1
+  expect 'package-dir = new checkout' bash -c "[[ \$(cat '$HOME/.config/odoo18/package-dir') == '$SRC' ]]" || fail=1
+  expect 'placeholder secret odoo18-smtp-password created' podman secret exists odoo18-smtp-password || fail=1
+  expect 'database manager still closed (list_db False, dbfilter ^odoo$ in env)' bash -c "grep -qx 'WOOW_ODOO_LIST_DB=False' '$HOME/.config/odoo18/odoo18.env' && grep -qx 'WOOW_ODOO_DB_FILTER=^odoo\$' '$HOME/.config/odoo18/odoo18.env'" || fail=1
+  expect 'no pending restart left' bash -c "[[ ! -s '$HOME/.local/state/woow-quadlet/odoo18/pending-restart' ]]" || fail=1
+  for u in odoo-db.service odoo.service odoo-gateway.service; do expect "$u active" unit_active "$u" || fail=1; done
+  expect 'Odoo health' http_ok http://127.0.0.1:18069/web/health || fail=1
+  expect 'gateway health' http_ok http://127.0.0.1:18080/nginx-health || fail=1
+  expect 'login page through the gateway' bash -c "curl -fsSL --max-time 30 http://127.0.0.1:18080/web/login | grep -q 'name=\"password\"'" || fail=1
+  ls -l "$HOME/.local/share/woow-backups/odoo18/" | tee "$OUT/odoo-backups.txt"
+  du -sb "$HOME/.local/share/woow-backups/odoo18" | tee -a "$OUT/odoo-backups.txt"
+  return "$fail"
+}
+odoo_tenant_probe2_start() {
+  rm -f "$PROBE_STOP"
+  python3 -I "$HERE/uptime-probe.py" http://127.0.0.1:18069/web/health "$OUT/downtime-odoo-web.json" "$PROBE_STOP" >"$LOGS/probe-odoo-web.log" 2>&1 &
+  PROBE_PID=$!
+  python3 -I "$HERE/uptime-probe.py" http://127.0.0.1:18080/web/login "$OUT/downtime-odoo-gateway-login.json" "$PROBE_STOP" >"$LOGS/probe-odoo-gateway.log" 2>&1 &
+  PROBE_PID2=$!
+}
+odoo_tenant_probe2_stop() {
+  touch "$PROBE_STOP"
+  wait "$PROBE_PID" "$PROBE_PID2"
+  cat "$LOGS/probe-odoo-web.log" "$LOGS/probe-odoo-gateway.log"
+}
+recipe_upgrade-odoo-tenant() {
+  step tenant-env yes odoo_tenant_env || return
+  step install-from-first no bash "$FROM_SRC/scripts/install.sh"
+  step adopt-fresh-gate yes odoo_tenant_adopt || return
+  step install-from yes bash "$FROM_SRC/scripts/install.sh" || return
+  step smoke-from yes bash "$FROM_SRC/tests/smoke.sh" || return
+  step render-check-from yes odoo_tenant_render_check "$FROM_SRC" lock || return
+  step seed-data yes odoo_tenant_seed || return
+  odoo_tenant_probe2_start
+  step upgrade yes bash "$SRC/scripts/upgrade.sh"
+  local rc=$?
+  odoo_tenant_probe2_stop
+  step upgrade-journal no bash -c "journalctl --user -u odoo.service -u odoo-gateway.service --since '-15min' --no-pager | grep -E 'systemd\\[[0-9]+\\]: (Start|Stop)' || true"
+  ((rc == 0)) || return
+  step render-check-target yes odoo_tenant_render_check "$SRC" target || return
+  step verify-data yes odoo_tenant_verify
+}
