@@ -1,0 +1,57 @@
+name: Health-check watchdog, hand-made to package (real run)
+# A hand-installed podman-hc-watchdog (same three units, one extra store hard-coded in the program) moved to
+# Woow_podman_hc_watchdog's own scripts/install.sh, at the release-lock pin and at the package's default head,
+# on throwaway GitHub-hosted Ubuntu 24.04 runners; plus a clean install of each. Checks: files equal the package,
+# replaced files backed up, exactly one watchdog, no timer gap, state kept, a lost healthcheck timer and a failing
+# check healed on a Quadlet stand-in, the November 2026 socket incident healed, and (upgrade) the way back.
+# Public sources only (the package at pinned commits, images by digest); artifacts hold logs and JSON results only.
+# See distribution/ci/watchdog-align/align-test.sh.
+on:
+  push:
+    branches: [watchdog-align-20261230]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: watchdog-align-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  align:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - scenario: upgrade-pin
+            commit: f232c9fe6d15df524cf4c3e938f4fe393cb36f33   # lock 2026.12.29-rc1
+          - scenario: upgrade-head
+            commit: ad8353f8f51b2663ba69cde5767f106130a15f68   # main, PR #2 (empty-host fix)
+          - scenario: clean-pin
+            commit: f232c9fe6d15df524cf4c3e938f4fe393cb36f33
+          - scenario: clean-head
+            commit: ad8353f8f51b2663ba69cde5767f106130a15f68
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Package at the commit under test
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WOOWTECH/Woow_podman_hc_watchdog
+          ref: ${{ matrix.commit }}
+          path: pkg
+      - name: Package at its first release (source of the hand-made stand-in)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WOOWTECH/Woow_podman_hc_watchdog
+          ref: f232c9fe6d15df524cf4c3e938f4fe393cb36f33
+          path: legacy-src
+      - name: Run (${{ matrix.scenario }})
+        run: bash distribution/ci/watchdog-align/align-test.sh '${{ matrix.scenario }}' pkg legacy-src "$RUNNER_TEMP/results-${{ matrix.scenario }}"
+      - name: Upload logs and JSON results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: watchdog-align-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/results-${{ matrix.scenario }}
+          retention-days: 7
