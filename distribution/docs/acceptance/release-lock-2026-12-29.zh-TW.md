@@ -6,6 +6,10 @@
 （Cockpit 外掛 2026.12.28.1 連同 Apporo 並行入口、EMQX、Nextcloud）。這份紀錄寫：記錄了什麼、怎麼記錄、每個元件的決定、
 缺口和每個缺口怎麼解決、CI 執行結果，以及沒有涵蓋的部分。
 
+> **勘誤（2026-12-30）：** 第一次密碼的 PAM 例外（`build.py` 寫的本機 `/etc/pam.d/systemd-user`，改掉初始密碼前有效）
+> 是在 **2026-12-28** 決定並接受的，2026-12-29 才記進這份清單。已發布的 2026.12.29-rc1 `provenance.json`
+> 把決定日期寫成 2026-12-29；已發布的清單不再更改，所以在這裡更正日期。
+
 ## 記錄了什麼、怎麼記錄
 
 - 工具：倉庫自己的 `distribution/image/lock-from-host.py`，版本 `42deff96ddab1fa8b630c432077f15848bc8c9f1`
@@ -38,7 +42,7 @@
 | Woow_native_os_pi_agent | `0dc491446c116898696684cdb551e685ff593a45` | 維持 | 版本標籤 v0.2.27（工具） |
 | Woow_podman_litellm、n8n、omnigent_package、opendesign、vpn_headscale_package、hermes | 和 2026.12.27-rc1 相同 | 維持 | 套件指標（工具）等於 2026.12.27-rc1 的 commit |
 | Woow_cloudflare_tunnel_webgui、Woow_podman__mcp_server | 和 2026.12.27-rc1 相同 | 維持 | 映像標籤（工具） |
-| Woow_podman_odoo、code_server_package、woowtechbot、hc_watchdog | 和 2026.12.27-rc1 相同 | 維持 | 工具的缺口；映像相同、單元檔沒變 |
+| Woow_podman_odoo、code_server_package、woowtechbot、hc_watchdog | 和 2026.12.27-rc1 相同 | 維持 | 工具的缺口；映像相同、單元檔沒變（hc_watchdog：參考機器跑的是手動安裝的版本，見缺口 4） |
 
 Hermes 實際讀到的是：套件指標指向一個乾淨的目錄，HEAD 是 `4fb676c93285`；`hermes-agent` 映像標籤也是同一個 commit。
 單元檔這次沒有再比對（2026.12.27-rc1 之後沒變）。
@@ -49,8 +53,9 @@ Hermes 實際讀到的是：套件指標指向一個乾淨的目錄，HEAD 是 `
    指向實際安裝的發行版。安裝器是從 `6c24bd78f4ab`（PR #60 合併進 main）執行的；兩者的 tree 都是 `902bcf94deb8`。
    清單寫 `6c24bd78f4ab`（安裝器和收據都寫它；品牌材料鎖需要 main 上的 commit）；分支上的 commit 記在
    `provenance.json` 的 `same_tree_as`。
-2. **Home Assistant、Odoo、code-server、woowtechbot、MCP edge、健康檢查看門狗**：沒有套件指標（只有其他 commit 的工作目錄，
-   或是倉庫成立前手動安裝的）。維持 2026.12.27-rc1 的 commit：映像 ID 沒變，2026.12.27-rc1 之後也沒有單元檔變過。
+2. **Home Assistant、Odoo、code-server、woowtechbot、MCP edge**：沒有套件指標（只有其他 commit 的工作目錄）。
+   維持 2026.12.27-rc1 的 commit：映像 ID 沒變，2026.12.27-rc1 之後也沒有單元檔變過。健康檢查看門狗同樣沒有套件指標，
+   清單也維持它在 2026.12.27-rc1 的 commit，但參考機器上跑的不是這個 commit：見第 4 項。
 3. **兩次 MCP 管理映像建置**：沒變（`mcp_builds`、`second_build`）。
 4. **健康檢查看門狗（`Woow_podman_hc_watchdog`）**：清單寫的是 `f232c9fe6d15`，但參考機器上跑的不是這個 commit，
    而是 2026-11-16 手動安裝的版本（那時倉庫還沒成立；使用者單元檔和程式的日期都是這一天）。2026-12-30 以唯讀方式
