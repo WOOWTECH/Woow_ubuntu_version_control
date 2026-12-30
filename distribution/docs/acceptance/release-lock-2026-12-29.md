@@ -7,6 +7,12 @@ after its update of 2026-12-29 (Cockpit add-ons 2026.12.28.1 with the Apporo par
 Nextcloud). This record says what was recorded and how, the decision for each component, the gaps and how
 each was closed, the CI runs, and what is not covered.
 
+> **Erratum (2026-12-30):** the PAM first-password exception (the local `/etc/pam.d/systemd-user` that
+> `build.py` writes until the initial password is changed) was decided on **2026-12-28** on the owner's
+> behalf, as recommended (accept the exception), with the owner able to change it; it was then recorded in
+> this lock on 2026-12-29. The released `provenance.json` of 2026.12.29-rc1 dates the
+> decision itself 2026-12-29; a released lock is not changed, so this line corrects the date here.
+
 ## What was recorded and how
 
 - Tool: the repository's own `distribution/image/lock-from-host.py` at commit
@@ -47,7 +53,7 @@ order of 2026.12.27-rc1).
 | Woow_native_os_pi_agent | `0dc491446c116898696684cdb551e685ff593a45` | keeps | version tag v0.2.27 (generator) |
 | Woow_podman_litellm, n8n, omnigent_package, opendesign, vpn_headscale_package, hermes | as in 2026.12.27-rc1 | keep | package pointer (generator) equals the 2026.12.27-rc1 commit |
 | Woow_cloudflare_tunnel_webgui, Woow_podman__mcp_server | as in 2026.12.27-rc1 | keep | image label (generator) |
-| Woow_podman_odoo, code_server_package, woowtechbot, hc_watchdog | as in 2026.12.27-rc1 | keep | generator gap; same images, units unchanged |
+| Woow_podman_odoo, code_server_package, woowtechbot, hc_watchdog | as in 2026.12.27-rc1 | keep | generator gap; same images, units unchanged (hc_watchdog: the reference machine runs a hand-installed build, see gap 4) |
 
 Hermes was read as: the package pointer names a clean checkout whose HEAD is `4fb676c93285`, and the
 `hermes-agent` image label names the same commit. Its unit files were not compared again (unchanged since
@@ -60,9 +66,11 @@ Hermes was read as: the package pointer names a clean checkout whose HEAD is `4f
    `6c24bd78f4ab`, the merge of PR #60 into main; both have tree `902bcf94deb8`. Pinned to `6c24bd78f4ab`
    (installer and receipt name it; the brand material lock needs a main commit). The branch commit is kept
    in `provenance.json` as `same_tree_as`.
-2. **Home Assistant, Odoo, code-server, woowtechbot, MCP edge, health-check watchdog**: no package pointer
-   (working clones of other commits only, or hand-installed before the repository existed). Kept at their
-   2026.12.27-rc1 commits: image IDs unchanged and no unit file changed since 2026.12.27-rc1.
+2. **Home Assistant, Odoo, code-server, woowtechbot, MCP edge**: no package pointer. Home Assistant,
+   code-server and woowtechbot have only working clones of other commits, Odoo has no pinned checkout, and
+   MCP edge was hand-installed before its repository existed. Kept at their 2026.12.27-rc1 commits: image
+   IDs unchanged and no unit file changed since 2026.12.27-rc1. The health-check watchdog has no package pointer either and the lock also keeps
+   its 2026.12.27-rc1 commit, but the reference machine does not run that commit: see gap 4.
 3. **Two MCP admin builds**: unchanged (`mcp_builds`, `second_build`).
 4. **Health-check watchdog (`Woow_podman_hc_watchdog`)**: the lock names `f232c9fe6d15`, but the reference
    machine does not run that commit. It runs a build installed by hand on 2026-11-16, before the repository
