@@ -8,8 +8,9 @@ Nextcloud). This record says what was recorded and how, the decision for each co
 each was closed, the CI runs, and what is not covered.
 
 > **Erratum (2026-12-30):** the PAM first-password exception (the local `/etc/pam.d/systemd-user` that
-> `build.py` writes until the initial password is changed) was decided and accepted on **2026-12-28**, and
-> then recorded in this lock on 2026-12-29. The released `provenance.json` of 2026.12.29-rc1 dates the
+> `build.py` writes until the initial password is changed) was decided on **2026-12-28** on the owner's
+> behalf, as recommended (accept the exception), with the owner able to change it; it was then recorded in
+> this lock on 2026-12-29. The released `provenance.json` of 2026.12.29-rc1 dates the
 > decision itself 2026-12-29; a released lock is not changed, so this line corrects the date here.
 
 ## What was recorded and how
@@ -65,9 +66,10 @@ Hermes was read as: the package pointer names a clean checkout whose HEAD is `4f
    `6c24bd78f4ab`, the merge of PR #60 into main; both have tree `902bcf94deb8`. Pinned to `6c24bd78f4ab`
    (installer and receipt name it; the brand material lock needs a main commit). The branch commit is kept
    in `provenance.json` as `same_tree_as`.
-2. **Home Assistant, Odoo, code-server, woowtechbot, MCP edge**: no package pointer (working clones of
-   other commits only). Kept at their 2026.12.27-rc1 commits: image IDs unchanged and no unit file changed
-   since 2026.12.27-rc1. The health-check watchdog has no package pointer either and the lock also keeps
+2. **Home Assistant, Odoo, code-server, woowtechbot, MCP edge**: no package pointer. Home Assistant,
+   code-server and woowtechbot have only working clones of other commits, Odoo has no pinned checkout, and
+   MCP edge was hand-installed before its repository existed. Kept at their 2026.12.27-rc1 commits: image
+   IDs unchanged and no unit file changed since 2026.12.27-rc1. The health-check watchdog has no package pointer either and the lock also keeps
    its 2026.12.27-rc1 commit, but the reference machine does not run that commit: see gap 4.
 3. **Two MCP admin builds**: unchanged (`mcp_builds`, `second_build`).
 4. **Health-check watchdog (`Woow_podman_hc_watchdog`)**: the lock names `f232c9fe6d15`, but the reference

@@ -7,7 +7,7 @@
 缺口和每個缺口怎麼解決、CI 執行結果，以及沒有涵蓋的部分。
 
 > **勘誤（2026-12-30）：** 第一次密碼的 PAM 例外（`build.py` 寫的本機 `/etc/pam.d/systemd-user`，改掉初始密碼前有效）
-> 是在 **2026-12-28** 決定並接受的，2026-12-29 才記進這份清單。已發布的 2026.12.29-rc1 `provenance.json`
+> 是在 **2026-12-28** 照建議代老闆決定接受的，老闆仍可以改；2026-12-29 才記進這份清單。已發布的 2026.12.29-rc1 `provenance.json`
 > 把決定日期寫成 2026-12-29；已發布的清單不再更改，所以在這裡更正日期。
 
 ## 記錄了什麼、怎麼記錄
@@ -53,7 +53,8 @@ Hermes 實際讀到的是：套件指標指向一個乾淨的目錄，HEAD 是 `
    指向實際安裝的發行版。安裝器是從 `6c24bd78f4ab`（PR #60 合併進 main）執行的；兩者的 tree 都是 `902bcf94deb8`。
    清單寫 `6c24bd78f4ab`（安裝器和收據都寫它；品牌材料鎖需要 main 上的 commit）；分支上的 commit 記在
    `provenance.json` 的 `same_tree_as`。
-2. **Home Assistant、Odoo、code-server、woowtechbot、MCP edge**：沒有套件指標（只有其他 commit 的工作目錄）。
+2. **Home Assistant、Odoo、code-server、woowtechbot、MCP edge**：沒有套件指標。Home Assistant、code-server、
+   woowtechbot 只有其他 commit 的工作目錄，Odoo 沒有固定版本的目錄，MCP edge 則是倉庫成立前手動安裝的。
    維持 2026.12.27-rc1 的 commit：映像 ID 沒變，2026.12.27-rc1 之後也沒有單元檔變過。健康檢查看門狗同樣沒有套件指標，
    清單也維持它在 2026.12.27-rc1 的 commit，但參考機器上跑的不是這個 commit：見第 4 項。
 3. **兩次 MCP 管理映像建置**：沒變（`mcp_builds`、`second_build`）。
