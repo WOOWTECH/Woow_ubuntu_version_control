@@ -149,7 +149,8 @@ if ((legacy)); then
   python3 -I "$here/make-legacy.py" "$legacy_src" "$out/legacy-files" "$EXTRA_REL" || { rec FAIL 'make-legacy'; exit 1; }
   mkdir -p "$HOME/.local/bin" "$UNIT_DIR" "$HOME/$EXTRA_REL"
   install -m 755 "$out/legacy-files/$NAME" "$BIN"
-  for u in service timer path; do install -m 644 "$out/legacy-files/$NAME.$u" "$UNIT_DIR/$NAME.$u"; done
+  # The hand-made units on the reference layout are group-writable (mode 664, umask 002).
+  for u in service timer path; do install -m 664 "$out/legacy-files/$NAME.$u" "$UNIT_DIR/$NAME.$u"; done
   for f in "$BIN" "$UNIT_DIR/$NAME.service" "$UNIT_DIR/$NAME.timer" "$UNIT_DIR/$NAME.path"; do legacy_sha[$f]=$(sha "$f"); done
   # History the hand-made build had written (must survive the move).
   mkdir -p "$STATE/incidents/20260101-000000-seed" && chmod 700 "$STATE"
@@ -169,6 +170,25 @@ path_enter=$(prop "$NAME.path" ActiveEnterTimestampMonotonic)
 args=(--yes)
 # shellcheck disable=SC2088 # literal ~/: the watchdog expands it, the stores file stays portable
 ((legacy)) && args+=(--extra-store "~/$EXTRA_REL")
+if ((legacy)); then
+  # The plan's step 1: the dry run must list exactly these actions (and change nothing).
+  bash "$pkg/scripts/install.sh" --dry-run "${args[@]:1}" >"$out/dry-run.log" 2>&1
+  drc=$?
+  cat "$out/dry-run.log"
+  check 'dry run exits 0' test "$drc" -eq 0
+  grep -o '\[dry-run\] .*' "$out/dry-run.log" | sed "s#$HOME#~#g" >"$out/dry-run-actions.txt"
+  printf '%s\n' \
+    "[dry-run] would update ~/.local/bin/$NAME" \
+    "[dry-run] would update ~/.config/systemd/user/$NAME.service" \
+    "[dry-run] would chmod 644 ~/.config/systemd/user/$NAME.timer" \
+    "[dry-run] would chmod 644 ~/.config/systemd/user/$NAME.path" \
+    "[dry-run] would create ~/.config/$NAME/stores (no extra store)" \
+    "[dry-run] would add ~/$EXTRA_REL to ~/.config/$NAME/stores" >"$out/dry-run-expected.txt"
+  check 'dry run lists exactly the plan step 1 actions (incl. chmod 644 of timer and path)' \
+    diff -u "$out/dry-run-expected.txt" "$out/dry-run-actions.txt"
+  check 'dry run changed nothing (modes still 664, no stores file)' \
+    bash -c "[[ \$(stat -c %a $UNIT_DIR/$NAME.timer $UNIT_DIR/$NAME.path | sort -u) == 664 && ! -e $HOME/.config/$NAME/stores ]]"
+fi
 before_install=$(mono)
 bash "$pkg/scripts/install.sh" "${args[@]}" >"$out/install.log" 2>&1
 rc=$?
@@ -177,6 +197,8 @@ check 'install.sh exits 0' test "$rc" -eq 0
 for pair in "bin/$NAME:$BIN" "systemd/$NAME.service:$UNIT_DIR/$NAME.service" "systemd/$NAME.timer:$UNIT_DIR/$NAME.timer" "systemd/$NAME.path:$UNIT_DIR/$NAME.path"; do
   check "installed ${pair%%:*} equals the package" cmp -s "$pkg/${pair%%:*}" "${pair#*:}"
 done
+check 'modes after the install: program 755, the three units 644' \
+  test "$(stat -c %a "$BIN" "$UNIT_DIR/$NAME.service" "$UNIT_DIR/$NAME.timer" "$UNIT_DIR/$NAME.path" | tr '\n' ' ')" = '755 644 644 644 '
 sha256sum "$BIN" "$UNIT_DIR/$NAME".* | sed "s#$HOME#~#" | tee "$out/installed-sha256.txt"
 check 'exactly one watchdog after the install' one_watchdog
 check 'timer and path unit enabled' test "$(systemctl --user is-enabled "$NAME.timer" "$NAME.path" | sort -u)" = enabled
@@ -213,7 +235,7 @@ rm -f "$HOME/hc-standin/ok"
 mark=$(date '+%Y-%m-%d %H:%M:%S')
 check 'the installed service run succeeds' run_service
 journalctl --user -u "$NAME.service" --since "$mark" --no-pager -o cat | tee "$out/heal-run.log"
-check 'it ran the check first (on failure: kill) and it failed' grep -q 'hc-standin: one healthcheck before its timer (on failure: kill): rc=' "$out/heal-run.log"
+check 'it ran the check first (on failure: kill) and it failed' grep -q 'hc-standin: one healthcheck before its timer (on failure: kill): rc=[1-9]' "$out/heal-run.log"
 check 'it recreated the timer' grep -q 'hc-standin: healthcheck timer created' "$out/heal-run.log"
 check 'the failing check killed the stand-in and systemd started a new one' \
   wait_for 90 bash -c "c=\$(podman inspect -f '{{.Id}}' hc-standin 2>/dev/null) && [[ -n \$c && \$c != $old ]]"
@@ -228,13 +250,15 @@ check 'still exactly one watchdog after the heals' one_watchdog
 # ---- 6. the way back ----------------------------------------------------------------------------------------
 if ((legacy)); then
   section '6. the way back: the files from the install backup'
-  install -m 755 "$bk/$NAME" "$BIN"
-  install -m 644 "$bk/$NAME.service" "$UNIT_DIR/$NAME.service"
+  cp -p "$bk/$NAME" "$BIN"
+  cp -p "$bk/$NAME.service" "$UNIT_DIR/$NAME.service"
   rm -f "$HOME/.config/$NAME/stores" && rmdir "$HOME/.config/$NAME"
   systemctl --user daemon-reload
   ok=1
   for f in "${!legacy_sha[@]}"; do [[ $(sha "$f") == "${legacy_sha[$f]}" ]] || { echo "differs: $f"; ok=0; }; done
   check 'way back: all four files equal the hand-made build again' test "$ok" -eq 1
+  check 'way back: program 755 and .service 664 again (cp -p keeps the backup mode)' \
+    test "$(stat -c %a "$BIN" "$UNIT_DIR/$NAME.service" | tr '\n' ' ')" = '755 664 '
   check 'way back: timer and path active' systemctl --user is-active --quiet "$NAME.timer" "$NAME.path"
   check 'way back: the hand-made service run succeeds' run_service
   check 'way back: exactly one watchdog' one_watchdog
