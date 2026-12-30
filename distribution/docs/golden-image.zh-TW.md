@@ -134,6 +134,36 @@ MCP 產品裝在 MCP 入口自己的對照表指定的連接埠（`headscale` �
 8. **交機**：登入畫面會顯示這台的初始密碼，第一次登入時系統會要求改密碼，改完後大約兩分鐘內，「首次登入檢查」會把畫面上的密碼、交機資料裡的初始密碼，以及做母片時加上的 `/etc/pam.d/systemd-user` 一起拿掉（見下面「服務帳號的背景服務和初始密碼」）。RustDesk 的新 ID 和密碼在只有管理員看得到的交機資料裡。
 9. **最後檢查**：`verify.py dynamic` 確認新身分、服務都正常、沒有偷偷下載新映像檔，SSH 仍然關著、沒有程式在 22 號連接埠等連線；`service-account-manager-pam` 在改密碼之前（有做母片時加的檔案）和改密碼之後（檔案已拿掉）都會通過。用 CI 縮小範圍做出來的測試母片（`build.py --ci-scope`，只在 CI 的虛擬機上用）燒出來的機器，會多一項 `ci-scoped-image` 警告；範圍裡沒有安裝的程式（例如它們的網址、沒有任何應用程式時的服務密碼）會在檢查裡列出來（`outside_ci_scope`），不會去問。只有 `image.json`、清場紀錄和第一次開機計畫三處寫的範圍一致時才這樣做，不一致就全部照常檢查。
 
+## 做母片那天：私有映像材料怎麼搬
+
+做母片時，要把這一版的私有映像（2026.12.29-rc1 共 21 個）從參考機器匯出來。2026-12-30 在參考機器上量到：未壓縮合計 33.45 GB（每個映像檔都包含它全部的層），壓縮後估計約 10 到 15 GB（抽樣兩個壓縮成原本的 31% 到 33%）。參考機器只剩約 18 GB，而且要保留 12 GB，所以**不能先存在參考機器自己的硬碟上**，要用匯出工具 `export-materials.py` 的兩種「直接串流」方式之一：一邊匯出一邊壓縮，直接寫到目的地，一邊算校驗碼，寫完在目的地再算一次比對，`materials.json` 也只寫在目的地。參考機器自己的硬碟一個位元組都不會多寫。
+
+其中 7 個是 OCI 格式（最大的 8.70 GB），Podman 匯出這種格式時會先把整個映像「未壓縮」暫放在暫存資料夾。隨身硬碟方式會把暫存資料夾放在目的地硬碟上；SSH 方式則一定要用 `--tmpdir` 指定另一顆硬碟上的資料夾（要有約 11 GB 空間）。開始寫之前會先檢查，下面任何一種情況都會直接拒絕、什麼都不寫：目的地跟映像存放處在同一顆硬碟（隨身硬碟方式）、目的地空間不夠（以未壓縮大小、暫存空間加 2 GiB 估算）、目的地不存在、目的地裡放的是別的版本；SSH 方式沒給 `--tmpdir`、`--tmpdir` 在參考機器自己的硬碟上或空間不夠。中途斷掉就再執行一次：校驗碼正確的檔案會跳過，壞掉或缺少的會重做。
+
+**方式 A：USB 隨身硬碟（建議）**。USB 3 的 SSD 或傳統硬碟，不要用一般隨身碟（插藍色孔），至少 45 GB 空間（所以要 64 GB 以上的硬碟；檢查時以 33.45 + 8.70 GB 加 2 GiB 約 44.3 GB 計算，實際檔案約 10 到 15 GB），格式用 ext4 或 exFAT（不要用 FAT32，單一檔案可能超過 4 GB）。
+
+1. 在參考機器上，用執行容器的那個帳號、在審核過的版本目錄裡：接上硬碟，先執行下面這一行，只檢查、不寫入，會印出空間夠不夠：
+   `python3 distribution/installer/export-materials.py --lock distribution/releases/<版本>/lock.json --target-dir <硬碟>/images --preflight-only`
+2. 拿掉 `--preflight-only` 再執行一次，每個映像印一行「streamed; identity and checksum verified on the target」。
+3. 用下面這一行檢查，21 個檔案都要顯示 `OK`，然後退出硬碟：
+   `cd <硬碟>/images && python3 -c "import json; [print(e['sha256'] + '  ' + e['file']) for e in json.load(open('materials.json'))['images'].values()]" | sha256sum -c`
+4. 把硬碟接到做母片的機器，掛載到 `/mnt/materials/images`（或在 `build.py` 用 `--materials` 指定位置），在 `/mnt/materials/images` 裡**再跑一次第 3 步的檢查那一行**：剛寫完時檔案可能有一部分還是從記憶體讀的，換到另一台機器再檢查一次，才能確定硬碟上的內容正確。
+
+**方式 B：有線網路（SSH）**。兩台都接在同一台 Gigabit 交換器上；做母片的機器在建置期間本來就開著 SSH。參考機器上仍然要插一支至少 16 GB 的隨身碟當暫存（`--tmpdir <隨身碟>/spool`，做完會是空的）；Podman 會在上面寫入再讀回約 18 GB，所以這支最好也是 USB 3 的 SSD。手邊只有小隨身碟時才用這個方式，否則方式 A 比較簡單。
+
+1. 在做母片的機器上（參考機器的 SSH 金鑰已經放進服務帳號的 `~/.ssh/authorized_keys`）：
+   `sudo mkdir -p /mnt/materials/images && sudo chown woow: /mnt/materials/images`
+2. 在參考機器上先只檢查：
+   `python3 distribution/installer/export-materials.py --lock distribution/releases/<版本>/lock.json --ssh-target woow@<做母片機器的位址>:/mnt/materials/images --tmpdir <隨身碟>/spool --preflight-only`
+   通過後拿掉 `--preflight-only` 正式執行（要指定金鑰時加 `--ssh-option=-i<金鑰檔>`）。
+3. 在做母片的機器上檢查，21 個檔案都要顯示 `OK`：
+   `cd /mnt/materials/images && python3 -c "import json; [print(e['sha256'] + '  ' + e['file']) for e in json.load(open('materials.json'))['images'].values()]" | sha256sum -c`
+4. 這時材料放在做母片機器自己的硬碟上，清場不會刪它：**映像載入步驟（`release-images`）完成後、清場之前，把 `/mnt/materials` 刪掉**（翻模只複製用到的區塊，刪掉的檔案不會進母片）。
+
+**順序**：匯出並檢查 → 把目的地的 `materials.json` 放進專案的 `distribution/releases/<版本>/materials.json`，開 PR 審核合併（安裝程式只相信專案裡的那一份，對不上就拒絕載入）→ 用那個版本照「做一次母片的流程」做。
+
+**時間（估計值，還沒有整套實測過）**：參考機器忙碌時抽樣每秒約 50 到 57 MB，全部約 34 GB 要 15 到 30 分鐘，寫到 USB 3 硬碟或 Gigabit 網路約再 2 到 3 分鐘，每次檢查也差不多。另外 7 個 OCI 格式的映像（未壓縮共 18.13 GB）會先寫進暫存再讀出來：方式 A 在那顆 USB 硬碟上，方式 B 在 `--tmpdir` 那支隨身碟上。USB 3 SSD 幾分鐘就好；慢的隨身碟（每秒寫 20 到 30 MB）會多 15 分鐘以上，所以兩種方式都建議用 USB 3 SSD。抓一個到一個半小時。匯出時容器照常運作，只會讀取映像，不會改動。
+
 ## 第一次開機需要網路的地方
 
 | 需要什麼 | 為什麼 | 沒有的話 |

@@ -20,7 +20,7 @@
 | A3 | 服務帳號 | `id woow` | 帳號存在，而且在 `sudo` 群組 |
 | A4 | 固定網路位址 | 在路由器上看 | 已幫這台保留固定位址 |
 | A5 | 體檢 | `python3 distribution/image/preflight.py` | 顯示 `Preflight passed` |
-| A6 | 映像檔材料 | 材料硬碟已接上；大小和校驗碼跟該版本的 `materials.json` 一致 | 全部一致 |
+| A6 | 映像檔材料 | 用 `export-materials.py --target-dir` 或 `--ssh-target` 匯出（見 golden-image.zh-TW.md「做母片那天：私有映像材料怎麼搬」）；在材料目錄執行那一節的 `sha256sum -c` 檢查；`materials.json` 跟審核過版本裡的 `distribution/releases/<版本>/materials.json` 相同 | 每個檔案都 `OK`；兩個檔案完全相同 |
 | A7 | 程式版本 | `git rev-parse HEAD`、`git status` | 跟發佈說明寫的版本一樣，而且沒有未存的修改 |
 | A8 | 硬碟配置 | `findmnt -n -o SOURCE,FSTYPE /`、`ls /sys/firmware/efi`、`swapon --show`、`lsblk -f /dev/<硬碟>` | 系統分割區是 ext4、直接在分割區上（沒有 `/dev/mapper`）；UEFI 開機；交換空間是檔案（TYPE `file`）；硬碟上只有一個 EFI 分割區（vfat，也是唯一的 FAT 分割區）和唯一一個 ext2/3/4 分割區，也就是系統分割區（沒有另外切 `/home`、`/var` 或 `/boot`），除此之外最多只有一個 BIOS boot 分割區；體檢的 `uefi`、`root-ext4-partition`、`one-ext-partition`、`fat-only-efi-partition`、`no-other-partitions`、`no-swap-partition` 都通過 |
 | A9 | 體檢不能被跳過（反向測試，在任何體檢不過的機器上） | `python3 distribution/image/build.py --allow-pending --only mark-build-machine --temporary-sudo` | 顯示 `REFUSED: Preflight refused ...`；沒有產生 `/etc/woow-image/build-machine.json`，也沒有 `/etc/sudoers.d/woow-image-build` |

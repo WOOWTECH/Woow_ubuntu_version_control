@@ -190,7 +190,7 @@ Replace the values in angle brackets. The service account in the examples is `wo
    `Preflight passed`.
 4. **Plan.** `python3 distribution/image/build.py --dry-run --address <build-lan-ip>`
    shows every command and the preflight verdict without changing anything.
-5. **Build.** Mount the authorized image materials and run
+5. **Build.** Bring the authorized image materials (see "Image materials on build day" below) and run
    `python3 distribution/image/build.py --address <build-lan-ip> --materials <materials-dir> --temporary-sudo`.
    If a step fails, read its private log in `~/.local/state/woow-image/build/logs/`,
    fix the cause and run the same command again; finished steps are skipped.
@@ -253,6 +253,79 @@ Replace the values in angle brackets. The service account in the examples is `wo
     First boot already removed the first-boot gate (`05-woow-first-boot-gate.conf`);
     the account gate (`10-woow-account-gate.conf`) stays and is satisfied by the
     marker (checklist F12).
+
+## Image materials on build day
+
+The build loads the private images of the release from authorized archives (`--materials`, default
+`/mnt/materials/images`). For lock 2026.12.29-rc1 that is 21 images: 33.45 GB (31.2 GiB)
+uncompressed, measured on the reference machine on 2026-12-30 (the sum of the image sizes; every
+archive carries all layers of its image). The archives are zstd level 3; two sample images compressed
+to 31 to 33 percent, so expect roughly 10 to 15 GB of archives. The reference machine has about 18 GB
+free and must keep 12 GB, so it can never stage the set on its own disk: use one of the two streaming
+modes of `distribution/installer/export-materials.py`. Both stream `podman save | zstd` straight to the
+target, check the image identity on the stream, compute the SHA-256 on the stream and verify it again
+on the target, and write `materials.json` only there. Nothing is written under the reference
+machine's own filesystem.
+
+Podman writes an `oci-archive` image (7 of the 21, the largest 8.70 GB) uncompressed into its
+temporary directory before it streams it. In directory mode that temporary directory is a folder on
+the target; in SSH mode `--tmpdir` must name a directory on another disk with room for the largest
+such image plus the margin (about 11 GB). Both modes first check, and refuse without writing
+anything: a target on the same filesystem as the Podman storage (directory mode), a target with less
+free space than the remaining set (uncompressed sizes, an upper bound) plus the spool (directory
+mode) plus a 2 GiB margin, a missing target, a target of another release, and in SSH mode a missing
+`--tmpdir`, one on the Podman storage filesystem or one without room. A
+re-run skips archives whose checksum still verifies and redoes damaged or missing ones, so an
+interrupted export is simply run again.
+
+**Path A, USB disk (recommended).** A USB 3 SSD or hard disk, not a thumb stick (blue port, at least 45 GB free, so a 64 GB disk or
+larger; ext4 or exFAT, not FAT32, an archive can pass 4 GB) plugged into the reference machine. The
+preflight asks for 33.45 GB + 8.70 GB + 2 GiB = about 44.3 GB; the archives themselves take 10 to
+15 GB.
+
+1. On the reference machine, from a clean checkout of the reviewed commit, as the account that runs
+   the containers: mount the disk, then
+   `python3 distribution/installer/export-materials.py --lock distribution/releases/<release>/lock.json --target-dir <usb>/images --preflight-only`
+   (prints the free space and the size it needs; writes nothing).
+2. The same command without `--preflight-only`. It prints one line per image
+   (`streamed; identity and checksum verified on the target`).
+3. `cd <usb>/images && python3 -c "import json; [print(e['sha256'] + '  ' + e['file']) for e in json.load(open('materials.json'))['images'].values()]" | sha256sum -c`
+   must print `OK` for all 21 archives. Unmount the disk.
+4. Plug the disk into the build machine and mount it so that the archives are in
+   `/mnt/materials/images` (or pass `--materials <dir>` to `build.py`). Run the same `sha256sum -c`
+   line there again, in `/mnt/materials/images`: right after writing, part of the file can still be
+   read from memory, so only this second check proves what is really on the disk.
+
+**Path B, wired network over SSH.** Both machines wired to the same gigabit switch; the build machine
+has SSH on during the build (step 1 of "Step by step"). Use a key login from the reference machine to
+the build machine's service account. A USB stick of at least 16 GB still has to be plugged into the
+reference machine for podman's spool (`--tmpdir <usb>/spool`); it ends empty. Prefer a USB 3 SSD
+for it too: podman writes about 18 GB to it and reads it back (see the time below). Path B is for when only
+a small stick is at hand; otherwise path A is simpler.
+
+1. On the build machine (the reference machine's SSH key is already in the service account's
+   `~/.ssh/authorized_keys`): `sudo mkdir -p /mnt/materials/images && sudo chown woow: /mnt/materials/images`.
+2. On the reference machine:
+   `python3 distribution/installer/export-materials.py --lock distribution/releases/<release>/lock.json --ssh-target woow@<build-lan-ip>:/mnt/materials/images --tmpdir <usb>/spool --preflight-only`,
+   then the same without `--preflight-only` (extra ssh arguments with `--ssh-option=-i<key>`).
+3. On the build machine: `cd /mnt/materials/images && python3 -c "import json; [print(e['sha256'] + '  ' + e['file']) for e in json.load(open('materials.json'))['images'].values()]" | sha256sum -c` must print `OK` for all 21 archives.
+4. The archives then sit on the build machine's own disk. Seal does not remove them: delete
+   `/mnt/materials` after the step `release-images` and before seal (capture copies only used blocks,
+   so deleted archives do not travel into the image).
+
+**Order on build day.** Export (path A or B) and check, then commit the target's `materials.json` as
+`distribution/releases/<release>/materials.json` in a reviewed pull request (the installer trusts only
+the committed index and refuses any archive whose entry differs), then steps 1 to 5 of "Step by step"
+with that commit checked out.
+
+**Time for about 34 GB (an estimate, not measured end to end).** The reference machine compressed
+about 50 to 57 MB/s of image data per sample while busy, so plan 15 to 30 minutes of export for the
+whole set, plus about 2 to 3 minutes of writing on a USB 3 disk or gigabit network (10 to 15 GB) and
+the same again for each check. On top of that, podman writes the 7 `oci-archive` images uncompressed
+(18.13 GB in all) into its spool and reads them back: on the USB disk (path A) or on the `--tmpdir`
+stick (path B). A USB 3 SSD does that in a few minutes; a slow thumb stick (20 to 30 MB/s writing)
+adds 15 minutes or more, which is why a USB 3 SSD is recommended for both paths. Plan one to one and
+a half hours. The containers keep running; the export only reads the images.
 
 ## First boot and the network
 
