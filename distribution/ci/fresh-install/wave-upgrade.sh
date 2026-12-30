@@ -323,6 +323,8 @@ recipe_upgrade-odoo-tenant() {
   mv "$OUT/downtime-odoo-gateway-login.json" "$OUT/downtime-wayback-odoo-gateway-login.json"
   cat "$OUT"/downtime-wayback-*.json
   ((rc == 0)) || return
-  step smoke-wayback yes bash "$FROM_SRC/tests/smoke.sh" || return
-  step verify-wayback yes odoo_tenant_wayback_verify
+  # run 52744846702: the locked smoke started 1 s after the way back hit the gateway's short 502 window
+  # (seen after every odoo.service restart, both commits); wait for the gateway first, keep the sequence
+  step verify-wayback yes odoo_tenant_wayback_verify || return
+  step smoke-wayback yes bash "$FROM_SRC/tests/smoke.sh"
 }
