@@ -16,8 +16,10 @@
 # on the public unit whose ExecStartPost starts a oneshot unit) adds a firewall rule that rejects connections to the
 # public listener whenever the gateway program on disk is the new one, and removes it when the old one is back. The
 # owner block must put the old files back and exit 4; with the rule kept for every program it must exit 5 and tell
-# the owner to stop. The owner block and the pinned upstream files are not changed. Then the fixture is removed and
-# a last run must finish the switch (DONE).
+# the owner to stop. With the new app.js made immutable by the fixture, a put-back copy really fails: it must exit 5
+# with STOP and an honest RESULT, and leave the backup intact. A package file removed before the switch must be gone
+# after every put-back. The owner block and the pinned upstream files are not changed. Then the fixture is removed
+# and a last run must finish the switch (DONE).
 set -uo pipefail
 MODE=normal
 OPTION=${1:?option}

@@ -5,12 +5,20 @@ name: Retire legacy Pi Web gateways (owner block, real run)
 # sudo account, its backups and RESULT block, and a second run (ALREADY DONE). One job per option.
 # Public sources only (Woow_cockpit at pinned commits); a generated session cookie is masked; artifacts hold logs
 # and JSON results only. See distribution/ci/piweb-retire/README.md.
+# Runs on every pull request and every push to main that touches the owner block, its stand-ins, its unit test
+# or this workflow, so a later change cannot silently break the block after the first merge.
 on:
-  push:
-    branches: [feat/retire-legacy-piweb-gateways-20261229]
+  pull_request:
     paths:
       - '.github/workflows/piweb-retire-e2e.yml'
       - 'distribution/ci/piweb-retire/**'
+      - 'distribution/tests/test_piweb_retire.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/piweb-retire-e2e.yml'
+      - 'distribution/ci/piweb-retire/**'
+      - 'distribution/tests/test_piweb_retire.py'
   workflow_dispatch:
 permissions:
   contents: read

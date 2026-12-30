@@ -17,8 +17,10 @@
 #   switch       real run, as root: install the upstream cloudflare-mode files (gateway program, Pi Web package,
 #                mode record) rendered by deploy.py --output at the pinned commit, restart the public unit, check
 #                that it answers, then stop and disable the LAN and VPN units. Any failure before the old units are
-#                touched puts the files back and restarts the public unit.
-#                The RESULT block then says FAILED (exit 4 put back, exit 5 needs a look) with the unit states.
+#                touched puts the files back and restarts the public unit. The put-back checks every copy and
+#                removal and compares each file with its backup copy (content, mode, owner; absent stays absent).
+#                The RESULT block then says FAILED (exit 4 put back and verified, exit 5 needs a look: the put-back
+#                failed or does not match, or the public gateway does not answer) with the unit states.
 #   retire-only  real run, as root: only stop and disable the LAN and VPN units; nothing else changes.
 #
 # Pasted as one block into the Cockpit terminal (a second sudo account that cannot read the main account's home):
@@ -358,7 +360,8 @@ make_backup() {
     printf '%s is-active=%s is-enabled=%s\n' "$u" "$(systemctl is-active -- "$u" 2>/dev/null)" \
       "$(systemctl is-enabled -- "$u" 2>/dev/null)" >>"$BK/systemctl/states.txt"
   done
-  if [[ $OPTION == switch ]]; then list+=("$GATEWAY_FILE" "$PLUGIN_DIR" "$MODE_STATE"); fi
+  # each package file is recorded too, so that a put-back removes the ones that were absent before the switch
+  if [[ $OPTION == switch ]]; then list+=("$GATEWAY_FILE" "$PLUGIN_DIR" "${PLUGIN_FILES[@]/#/$PLUGIN_DIR/}" "$MODE_STATE"); fi
   for p in "${list[@]}"; do
     if [[ -e $p ]]; then
       cp -a --parents -- "$p" "$BK/files/" || return 1
@@ -380,16 +383,42 @@ make_backup() {
   printf 'backup %s: %s files, sums checked, copies equal the originals\n' "$BK" "$(wc -l <"$BK/SHA256SUMS")"
 }
 
+# put_files_back: put the switch files back from the backup, then compare every one with its backup copy (content,
+# mode and owner; a path absent before must be absent again). Returns 1 on any failed copy or removal or mismatch.
 put_files_back() {
-  local st p
+  local st p f bad=0 dir_absent=0
+  for f in "${SWITCH_FILES[@]}"; do rm -f -- "$f.woow-new" || { echo "put-back: could not remove $f.woow-new"; bad=1; }; done
   while read -r st p; do
-    case $p in "$GATEWAY_FILE" | "$MODE_STATE" | "$PLUGIN_DIR") ;; *) continue ;; esac
+    case $p in "$GATEWAY_FILE" | "$MODE_STATE" | "$PLUGIN_DIR" | "$PLUGIN_DIR"/*) ;; *) continue ;; esac
     if [[ $st == present ]]; then
-      if [[ -d $p ]]; then cp -a -- "$BK/files$p/." "$p/"; else cp -a -- "$BK/files$p" "$p"; fi
+      [[ $p == "$PLUGIN_DIR"/* ]] && continue # put back with the directory
+      if [[ -d $BK/files$p ]]; then
+        cp -a -- "$BK/files$p/." "$p/" || { echo "put-back: copy of $p failed"; bad=1; }
+      else
+        cp -a -- "$BK/files$p" "$p" || { echo "put-back: copy of $p failed"; bad=1; }
+      fi
+    elif [[ $p == "$PLUGIN_DIR" ]]; then
+      dir_absent=1
     else
-      rm -f -- "$p"
+      rm -f -- "$p" || { echo "put-back: could not remove $p"; bad=1; }
     fi
   done <"$BK/MANIFEST"
+  if ((dir_absent)) && [[ -d $PLUGIN_DIR ]]; then rmdir -- "$PLUGIN_DIR" || { echo "put-back: could not remove $PLUGIN_DIR"; bad=1; }; fi
+  while read -r st p; do
+    case $p in "$GATEWAY_FILE" | "$MODE_STATE" | "$PLUGIN_DIR" | "$PLUGIN_DIR"/*) ;; *) continue ;; esac
+    if [[ $st == present ]]; then
+      if [[ -d $BK/files$p ]]; then f=$(diff -r -q -- "$BK/files$p" "$p" 2>&1); else f=$(cmp -- "$BK/files$p" "$p" 2>&1); fi || {
+        echo "put-back: $p differs from its backup copy: $f"; bad=1
+      }
+      if [[ $(stat -c '%a %u %g' -- "$p" 2>&1) == "$(stat -c '%a %u %g' -- "$BK/files$p")" ]]; then :; else
+        echo "put-back: $p mode or owner differs from its backup copy"; bad=1
+      fi
+    elif [[ -e $p || -L $p ]]; then
+      echo "put-back: $p was absent before the switch and still exists"; bad=1
+    fi
+  done <"$BK/MANIFEST"
+  if ((bad)); then echo 'put-back: FAILED or does not match the backup'; else echo 'put-back: every file equals its backup copy'; fi
+  return $bad
 }
 
 wait_public() {
@@ -448,7 +477,7 @@ legacy_retired_ok() {
 }
 
 real_run() {
-  local f before_ts after_ts n
+  local f before_ts after_ts n pb up
   gather
   if [[ $OPTION == switch && ${#FAILS[@]} -eq 0 ]]; then
     switch_checks_common
@@ -487,11 +516,16 @@ real_run() {
     install -d -o root -g root -m 0755 "$(dirname "$MODE_STATE")" "$PLUGIN_DIR"
     for f in "${SWITCH_FILES[@]}"; do
       install -o root -g root -m 0644 -T -- "$RENDER$f" "$f.woow-new" && mv -fT -- "$f.woow-new" "$f" || {
-        put_files_back
-        OUTCOME="FAILED AND PUT BACK: could not write $f; the LAN and VPN units were not touched"
-        CHANGED='nothing in the end (the switch files were put back from the backup)'
+        if put_files_back; then
+          OUTCOME="FAILED AND PUT BACK: could not write $f; the LAN and VPN units were not touched"
+          CHANGED='nothing in the end (the switch files were put back from the backup)'
+          report_units
+          return 4
+        fi
+        OUTCOME="FAILED: could not write $f, and putting the files back failed or does not match the backup; backup $BK"
+        CHANGED='unknown: putting the switch files back failed or does not match the backup (see the put-back lines)'
         report_units
-        return 4
+        return 5
       }
       echo "installed $f"
     done
@@ -501,9 +535,18 @@ real_run() {
       after_ts=$(uprop "$PUBLIC_UNIT" ActiveEnterTimestampMonotonic)
       if wait_public && [[ $after_ts != "$before_ts" ]]; then okay "$PUBLIC_UNIT restarted with the upstream gateway and answers"; else
         echo "$PUBLIC_UNIT did not come back; putting the files back"
-        put_files_back
+        pb=0
+        put_files_back || pb=1
         systemctl restart -- "$PUBLIC_UNIT"
-        if wait_public; then
+        up=0
+        wait_public && up=1
+        if ((pb)); then
+          OUTCOME="FAILED: the new gateway did not answer, and putting the files back failed or does not match the backup; backup $BK"
+          CHANGED="unknown: putting the switch files back failed or does not match the backup (see the put-back lines); public gateway answers: $( ((up)) && echo yes || echo no)"
+          report_units
+          return 5
+        fi
+        if ((up)); then
           OUTCOME='FAILED AND PUT BACK: the new gateway did not answer; the old one runs again; the LAN and VPN units were not touched'
           CHANGED='nothing in the end (the switch files were put back from the backup)'
           report_units
@@ -532,10 +575,28 @@ real_run() {
 }
 
 check_run() {
+  local nc nr=0 x
   gather
+  nc=${#FAILS[@]}
   if [[ $OPTION == check ]]; then
     say 'switch option: upstream files (compared in memory)'
     check_switch_files
+  fi
+  for x in "${NEED[@]}"; do [[ $x == 'retire '* ]] && nr=$((nr + 1)); done
+  say 'verdict per option'
+  if ((nc > 0)); then
+    printf 'retire-only  would REFUSE: %s\n' "${FAILS[0]}"
+  elif ((nr == 0)); then
+    printf 'retire-only  would report ALREADY DONE\n'
+  else
+    printf 'retire-only  would go ahead: %s unit(s) to retire\n' "$nr"
+  fi
+  if ((${#FAILS[@]} > 0)); then
+    printf 'switch       would REFUSE: %s\n' "${FAILS[0]}"
+  elif ((${#NEED[@]} == 0)); then
+    printf 'switch       would report ALREADY DONE\n'
+  else
+    printf 'switch       would go ahead: %s change(s)\n' "${#NEED[@]}"
   fi
   say 'result of the read-only check'
   if [[ ${#FAILS[@]} -gt 0 ]]; then

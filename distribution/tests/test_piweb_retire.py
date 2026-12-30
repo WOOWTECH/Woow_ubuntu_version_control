@@ -33,6 +33,18 @@ class OwnerBlock(unittest.TestCase):
         for name in ('SHA_GATEWAY', 'SHA_PUBLIC_TEMPLATE', 'SHA_DEPLOY'):
             self.assertRegex(self.text, r'(?m)^%s=[0-9a-f]{64}$' % name)
 
+    def test_put_back_checks_every_step(self):
+        body = re.search(r'(?ms)^put_files_back\(\) \{\n(.*?)^\}', self.text).group(1)
+        for line in body.splitlines():
+            if re.search(r'\b(cp -a|rm -f|rmdir) ', line):
+                self.assertIn('|| {', line, line)
+        self.assertIn('diff -r -q', body)
+        self.assertIn('cmp --', body)
+        self.assertIn('return $bad', body)
+        self.assertRegex(self.text, r'"\$\{PLUGIN_FILES\[@\]/#/\$PLUGIN_DIR/\}" "\$MODE_STATE"\); fi')
+        for call in re.findall(r'(?m)^.*put_files_back.*$', self.text.split('put_files_back() {', 1)[1]):
+            self.assertTrue('if put_files_back' in call or 'put_files_back || pb=1' in call, call)
+
     def test_syntax_and_usage(self):
         subprocess.run(['bash', '-n', str(SCRIPT)], check=True)
         for args in ([], ['bogus'], ['check', 'extra']):
