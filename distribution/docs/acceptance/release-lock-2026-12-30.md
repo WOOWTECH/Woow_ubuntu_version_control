@@ -107,7 +107,10 @@ Tests that already passed at the same pins are not run again.
 
 | Run | What | Result |
 | --- | --- | --- |
-| (filled in after the runs) | | |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52702748906> | Reproducible Ubuntu distribution, head `4f55103` (push): 631 unit tests, among them the pinned-source tests on the new commits (component steps on Headscale `de57cc598171`, the Headscale MCP origin against its settings validator, Nextcloud overlay, patch_first_boot), both brand plans | passed |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52703216639> | Reproducible Ubuntu distribution, head `4f55103` (pull request) | passed |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52702768075> | Fresh install, head `4f55103`, manual dispatch with `only=headscale,litellm,n8n`: each package installed at its new commit on a clean runner (LiteLLM and Headscale images built in the job from the same commits) | passed, 3 of 3 (4 of 4 checks each, no problems; n8n in queue mode with the webhook processor) |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52702772479> | Golden image VM end-to-end, head `4f55103`, scope all: harness checks, mutation check, stage 1 and stage 2 (stage 2 builds the image with n8n from the lock and the Headscale ngrok and watchdog components, seals, captures, flashes and boots twice) | passed: mutation check 146 of 146 mutations killed; stage 1 70 pass, 0 fail; stage 2 72 pass, 0 fail (H4 n8n smoke 34 pass, 0 fail on both boots; B12 and H20 watchdog pass; B13 Headscale ngrok gated as required); the rows marked partial or not covered are the CI scope limits, as in 2026.12.29-rc1 |
 
 Earlier green runs at the same pins, not repeated: the packages that did not move keep the fresh-install
 results listed in [release-lock-2026-12-29.md](release-lock-2026-12-29.md) and

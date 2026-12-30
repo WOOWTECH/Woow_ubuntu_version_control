@@ -84,7 +84,10 @@
 
 | 執行 | 內容 | 結果 |
 | --- | --- | --- |
-| （執行後補上） | | |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52702748906> | Reproducible Ubuntu distribution，head `4f55103`（push）：631 項單元測試，包含在新 commit 上跑的固定來源測試（Headscale `de57cc598171` 的元件步驟、Headscale MCP 來源設定檢查、Nextcloud 補丁、patch_first_boot），以及兩個品牌的 plan | 通過 |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52703216639> | Reproducible Ubuntu distribution，head `4f55103`（pull request） | 通過 |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52702768075> | 全新安裝，head `4f55103`，手動執行 `only=headscale,litellm,n8n`：三個套件各在乾淨的執行器上照新 commit 安裝（LiteLLM 和 Headscale 映像在工作中從同樣的 commit 建置） | 通過，3 個都過（各 4 項檢查全過、沒有問題；n8n 用佇列模式加 webhook 程序） |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52702772479> | 母片 VM 端到端，head `4f55103`，scope all：harness 檢查、突變檢查、第 1 和第 2 階段（第 2 階段用清單裡的 n8n、Headscale ngrok 和看門狗元件建母片、封裝、擷取、燒錄、開機兩次） | 通過：突變檢查 146 個全部抓到；第 1 階段 70 項通過、0 項失敗；第 2 階段 72 項通過、0 項失敗（H4 n8n 兩次開機各 34 項通過、0 失敗；B12、H20 看門狗通過；B13 Headscale ngrok 照規定被閘門擋住）；標為部分或未涵蓋的是 CI 範圍限制，和 2026.12.29-rc1 一樣 |
 
 沒有重跑、釘選相同的較早通過結果：沒升級的套件沿用 [release-lock-2026-12-29.zh-TW.md](release-lock-2026-12-29.zh-TW.md)
 和 [fresh-install-2026-12-27.md](fresh-install-2026-12-27.md) 列的全新安裝結果；build-lock 廠商釘選
