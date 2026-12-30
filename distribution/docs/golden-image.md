@@ -469,8 +469,8 @@ its later updates and any account module added to `common-account`. The VM
 end-to-end run tests who the file lets through (row VM-PAM-SCOPE) and its removal
 after a password change (VM-PAM-RESTORED).
 
-The owner reviewed this exception and accepted it on 2026-12-28 (see "Decisions",
-item 1): the file stays as built and is removed by the login check as described.
+On 2026-12-28 this exception was decided on the owner's behalf, as recommended (accept it), with the owner
+able to change it (see "Decisions", item 1): the file stays as built and is removed by the login check as described.
 
 ## When first boot stops
 
@@ -572,11 +572,12 @@ item 1): the file stays as built and is removed by the login check as described.
 - The login-screen banner with the initial password is compiled into a database
   that every local program can read (the login screen must read it) until the
   password is changed; see decision 1.
-- **Accepted on 2026-12-28: the local `/etc/pam.d/systemd-user`** (see "The service
+- **Decided on 2026-12-28 on the owner's behalf (the owner can change it): the local `/etc/pam.d/systemd-user`** (see "The service
   account's user manager and the initial password"). Until the initial password has
   been changed, the service account's user manager starts although its password is
-  expired. The owner's security review of this exception is done: it was decided and
-  accepted on 2026-12-28, so it is no longer an open item; the file stays as built.
+  expired. The owner's security review of this exception is closed: on 2026-12-28 it was
+  decided on the owner's behalf, as recommended, with the owner able to change it, so it
+  is no longer an open item; the file stays as built.
 - Capture (including the started-disk check), flash, the exclusive disk hold and
   growing the root partition were tested on disk image files, not yet on real
   N100 disks.
@@ -596,8 +597,8 @@ Decided 2026-12-27 (design decisions; they change no production machine):
   change, any program on the device can read that password). So that the account
   services start before the change, the image carries a local systemd-user PAM file
   that first boot's login check removes after the change (see "The service account's
-  user manager and the initial password"). The owner reviewed and accepted this PAM
-  first-password exception on 2026-12-28.
+  user manager and the initial password"). The PAM first-password exception was
+  decided on 2026-12-28 on the owner's behalf, as recommended, with the owner able to change it.
 - **(2) SSH:** delivered devices have no SSH (release setting `ssh`, default off;
   see "SSH on delivered devices"). The build machine uses SSH while building; seal
   is the last step over SSH.
