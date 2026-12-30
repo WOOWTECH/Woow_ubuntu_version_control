@@ -79,12 +79,10 @@
      ]
     }
    ],
-   "images": "public release image 4.139.1-15 by digest (extra_images), installed with --no-build",
+   "images": "public release image 4.139.1-15 by digest (extra_images), tagged before the upgrade so install.sh finds the tag and does not build",
    "not_covered": [
     "Tailscale sidecar (needs a tailnet: external authorization)",
-    "Model provider sign-in for the agents (external authorization)",
-    "The two host-local edits of the reference machine (never re-applied)",
-    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+    "Model provider sign-in for the agents (external authorization)"
    ],
    "disk": "large",
    "timeout": 120,
@@ -120,7 +118,10 @@
       "name": "code-server",
       "url": "http://127.0.0.1:18443/healthz"
      }
-    ]
+    ],
+    "pre_upgrade": "odcs/cs-hand-edit.sh",
+    "post_upgrade": "odcs/cs-after-check.sh",
+    "hand_edit": "Before upgrade.sh the lock unit is hand-edited the way a real installation was (Image= pinned to the public 4.139.1-8 digest, one extra Environment=WOOW_CONNECTOR_DATA_DIR line) and made live, and the settings page's extra env block is pre-written with the same variable; after the upgrade the job checks the 'overwriting a locally modified file' backup and that the new container reads the variable from the extra env file."
    }
   },
   "code-server-build-upgrade": {

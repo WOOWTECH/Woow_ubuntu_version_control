@@ -333,6 +333,8 @@ if [[ -n $FROM_SHA ]]; then
   upgrade_cmd=()
   while IFS= read -r word; do upgrade_cmd+=("$word"); done < <(spec upgrade | python3 -I -c 'import json, sys; [print(w) for w in json.load(sys.stdin)]')
   ((${#upgrade_cmd[@]})) || { echo "an upgrade_from entry needs an upgrade command list" >&2; exit 2; }
+  W1_PRE=$(spec wave1.pre_upgrade)  # optional: a hand edit of a real installation, made before the upgrade
+  if [[ -n $W1_PRE ]]; then step wave1-pre-upgrade yes bash "$HERE/$W1_PRE" || exit 1; fi
   [[ -z $W1_APP ]] || wave1_probes_start
   step install-upgrade yes bash "$SRC/${upgrade_cmd[0]}" "${upgrade_cmd[@]:1}"
   [[ -z $W1_APP ]] || wave1_probes_stop
@@ -344,6 +346,8 @@ if [[ -n $FROM_SHA ]]; then
       "$OUT/wave1-render-candidate.json" --lock-tree "$W1_LOCK_TREE" \
       --expect-changed "$(spec wave1.expect_changed | python3 -I -c 'import json, sys; print(",".join(json.load(sys.stdin)))')"
   fi
+  W1_POST=$(spec wave1.post_upgrade)  # optional: checks of that hand edit after the upgrade
+  [[ -z $W1_POST ]] || step wave1-post-upgrade yes bash "$HERE/$W1_POST"
 else
   "recipe_$recipe"
 fi
