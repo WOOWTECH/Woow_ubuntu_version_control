@@ -1,0 +1,180 @@
+{
+ "schema": 1,
+ "release": "2026.12.29-rc1",
+ "lock": "distribution/releases/2026.12.29-rc1/lock.json",
+ "runner_packages": {
+  "netavark": "1.4.0-4",
+  "aardvark-dns": "1.4.0-5",
+  "note": "Installed at exactly these versions by prepare-runner.sh (the job stops on any other). They are the versions the reference machine runs (read-only dpkg-query on 2026-12-27) and the platform finding of the acceptance record depends on them. The lock records only podman under platform_packages; once it records these two, prepare-runner.sh uses the lock's values."
+ },
+ "note": "OpenDesign + code-server rehearsal (2026-12-30): each installed at the release lock commit and upgraded to its default-branch head with the package's own scripts/upgrade.sh, with the 'wave1' block (outage windows of the listed URLs while upgrade.sh runs, data only; the offline host render must reproduce the install manifest before and after, and the files whose render changes must be exactly expect_changed). code-server runs twice: with the public release image 4.139.1-15 tagged before the upgrade (no build) and without it (install.sh builds the image while code-server is stopped), to measure both paths.",
+ "packages": {
+  "opendesign-paseo-upgrade": {
+   "repo": "Woow_podman_opendesign",
+   "commit": {
+    "source": "fixed",
+    "sha": "22518182374c18cd5d743ef258d5d66b4d364c36",
+    "ref": "tag v4.6.1 = main 22518182374c"
+   },
+   "recipe": "opendesign-paseo",
+   "seed": [
+    "open-design-nginx"
+   ],
+   "http": [
+    {
+     "url": "http://127.0.0.1:7456/api/health",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "nginx from the lock by digest; localhost/woow-open-design built in the job by install.sh from Dockerfile.full on the public digest-pinned core ghcr.io/woowtech/open-design-core",
+   "not_covered": [
+    "Model provider sign-in (external authorization)",
+    "Image ID equality with the reference machine for the locally built image",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)",
+    "Agent Connect sign-in of Claude Code or Codex (external authorization); the origin is a documentation name, no browser reaches it"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ],
+   "wave1": {
+    "render": "open-design",
+    "expect_changed": [
+     "config/nginx-paseo.conf",
+     "config/nginx.conf",
+     "config/od-plugins.css",
+     "config/od-plugins.js",
+     "open-design-mcp.container",
+     "open-design-nginx.container",
+     "open-design-terminal.container",
+     "open-design.container"
+    ],
+    "probes": [
+     {
+      "name": "od-front",
+      "url": "http://127.0.0.1:7456/api/health"
+     }
+    ]
+   }
+  },
+  "code-server-upgrade": {
+   "repo": "Woow_podman_code_server_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "23b73a360874ed8b7d333103decc55cbe38b943c",
+    "ref": "main 23b73a360874 (image content = release 4.139.1-15)"
+   },
+   "recipe": "code-server",
+   "http": [
+    {
+     "url": "http://127.0.0.1:18443/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "public release image 4.139.1-15 by digest (extra_images), installed with --no-build",
+   "not_covered": [
+    "Tailscale sidecar (needs a tailnet: external authorization)",
+    "Model provider sign-in for the agents (external authorization)",
+    "The two host-local edits of the reference machine (never re-applied)",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "extra_images": [
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:fe8b6a0f1b90863cb784cc8a4d69ba33783ee7b87d6322bf975a59511905370d",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-8"
+     ],
+     "why": "the locked public image (4.139.1-8), tagged the way the Quadlet of the lock commit pins it"
+    },
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:2d60e0dc02c7e78d1939f4000439f763ba994ddc0c6e7058a4fd1d6bfd595d16",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-15"
+     ],
+     "why": "the public release image 4.139.1-15 (Containerfile, rootfs, patches, extensions and connectors are the same at the candidate commit), tagged the way the candidate Quadlet pins it"
+    }
+   ],
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ],
+   "wave1": {
+    "render": "woow-code-server",
+    "expect_changed": [
+     "code-server.container"
+    ],
+    "probes": [
+     {
+      "name": "code-server",
+      "url": "http://127.0.0.1:18443/healthz"
+     }
+    ]
+   }
+  },
+  "code-server-build-upgrade": {
+   "repo": "Woow_podman_code_server_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "23b73a360874ed8b7d333103decc55cbe38b943c",
+    "ref": "main 23b73a360874 (image content = release 4.139.1-15)"
+   },
+   "recipe": "code-server",
+   "http": [
+    {
+     "url": "http://127.0.0.1:18443/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "the locked public image 4.139.1-8 by digest (extra_images) for the lock install; the upgrade builds localhost/woow-code-server:4.139.1-15 from the Containerfile at the candidate commit (install.sh build path, code-server stopped by the backup)",
+   "not_covered": [
+    "Tailscale sidecar (needs a tailnet: external authorization)",
+    "Model provider sign-in for the agents (external authorization)",
+    "The two host-local edits of the reference machine (never re-applied)",
+    "Hand edits of a real installation (the upgrade starts from a clean install of the lock commit)"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "extra_images": [
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:fe8b6a0f1b90863cb784cc8a4d69ba33783ee7b87d6322bf975a59511905370d",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-8"
+     ],
+     "why": "the locked public image (4.139.1-8), tagged the way the Quadlet of the lock commit pins it"
+    }
+   ],
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ],
+   "wave1": {
+    "render": "woow-code-server",
+    "expect_changed": [
+     "code-server.container"
+    ],
+    "probes": [
+     {
+      "name": "code-server",
+      "url": "http://127.0.0.1:18443/healthz"
+     }
+    ]
+   }
+  }
+ }
+}

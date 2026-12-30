@@ -3,7 +3,7 @@
 
     render-check.py <app> <tree> <checkout-path> <out.json> [--lock-tree DIR --expect-changed a,b,...]
 
-<app> is n8n, litellm or headscale. The render script wave1/render-<app>.sh renders <tree> with
+<app> is n8n, litellm, headscale, open-design or woow-code-server. The render script wave1/render-<app>.sh renders <tree> with
 this machine's settings (the package's own library and render code, no podman, no systemctl, no
 secret reads) and prints sha256 lines; the package's install manifest
 (~/.local/state/woow-quadlet/<app>/manifest) holds the sha256 of every file the install wrote.

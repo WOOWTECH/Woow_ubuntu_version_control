@@ -1,0 +1,102 @@
+name: OpenDesign and code-server rehearsal (upgrade from the lock, outage windows, offline render check)
+# Rehearsal of the OpenDesign (v4.6.1) and code-server (4.139.1-15) updates on clean GitHub-hosted Ubuntu 24.04 runners:
+# each package installed at the release lock commit, then upgraded to its default-branch head with the package's own
+# scripts/upgrade.sh (fresh-install harness, entry list odcs/packages.json), with outage windows of the package URLs and
+# wave1/render-check.py (the offline render reproduces the install manifest; the changed files are exactly the expected ones).
+# Public sources only, throwaway credentials masked by collect.sh, artifacts hold logs and JSON results only (7 days).
+on:
+  push:
+    branches: [odcs-rehearsal-20261230]
+    paths:
+      - '.github/workflows/odcs-rehearsal.yml'
+      - 'distribution/ci/fresh-install/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FRESH_PACKAGES_FILE: distribution/ci/fresh-install/odcs/packages.json
+defaults:
+  run:
+    shell: bash # bash -eo pipefail: a failing command in a pipe fails the step
+concurrency:
+  group: odcs-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      experiments: ${{ steps.plan.outputs.experiments }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Select the packages to run
+        run: python3 distribution/ci/fresh-install/plan.py --only "$(grep -v '^#' distribution/ci/fresh-install/odcs/run.txt | paste -sd, -)" | tee -a "$GITHUB_OUTPUT"
+
+  install:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PKG: ${{ matrix.id }}
+      JOB_NAME: ${{ matrix.name }}
+      DISK: ${{ matrix.disk }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a clean rootless Podman host (linger, systemd --user, Quadlet)
+        run: bash distribution/ci/fresh-install/prepare-runner.sh "$DISK"
+      - name: Install the package at its pinned commit and run its smoke checks
+        run: bash distribution/ci/fresh-install/run-package.sh "$PKG"
+      - name: Minimal real checks (units, containers, image IDs, ports, health URLs)
+        if: always()
+        run: python3 -I distribution/ci/fresh-install/checks.py --package "$PKG"
+      - name: Mask generated credentials, scrub and print the logs
+        if: always()
+        run: bash distribution/ci/fresh-install/collect.sh "$PKG"
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: odcs-${{ matrix.name }}
+          path: ${{ runner.temp }}/fresh-out/
+          retention-days: 7
+          if-no-files-found: warn
+
+  summary:
+    needs: [plan, install]
+    if: always() && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: odcs-*
+          path: ${{ runner.temp }}/results
+      - name: Summary table (fails when a job did not pass or left no result)
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: python3 -I distribution/ci/fresh-install/summarize.py "$RUNNER_TEMP/results" "$RUN_URL" "$MATRIX"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: odcs-summary
+          path: |
+            ${{ runner.temp }}/results/summary.json
+            ${{ runner.temp }}/results/summary.md
+          retention-days: 7

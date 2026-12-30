@@ -1,0 +1,4 @@
+# Entries of odcs/packages.json to run (one per line).
+code-server-build-upgrade
+opendesign-paseo-upgrade
+code-server-upgrade
