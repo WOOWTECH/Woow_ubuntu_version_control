@@ -1,5 +1,5 @@
 name: Fresh-install runs of the locked Podman packages
-# One clean GitHub-hosted Ubuntu 24.04 runner per package of release 2026.12.29-rc1 (plus the
+# One clean GitHub-hosted Ubuntu 24.04 runner per package of release 2026.12.30-rc1 (plus the
 # commits merged on 2026-12-27): rootless Podman + Quadlet under systemd --user with linger, the
 # package installed at its pinned commit through its documented install path, then its own smoke
 # checks and minimal real checks. Public sources only (repos at pinned commits, images by digest);
@@ -14,7 +14,7 @@ on:
     paths:
       - '.github/workflows/fresh-install-e2e.yml'
       - 'distribution/ci/fresh-install/**'
-      - 'distribution/releases/2026.12.29-rc1/**'
+      - 'distribution/releases/2026.12.30-rc1/**'
   workflow_dispatch:
     inputs:
       only:

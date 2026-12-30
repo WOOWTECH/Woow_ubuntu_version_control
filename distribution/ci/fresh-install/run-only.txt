@@ -17,4 +17,7 @@
 # Run 52523284770 (2026-12-29, release 2026.12.29-rc1, a manual dispatch with only=emqx-lock,nextcloud-lock)
 # ran the two packages whose commits moved (EMQX 6daacec498ca, Nextcloud 6fb1ed6f3edd); both passed. The
 # other packages keep the commits of 2026.12.27-rc1 and their earlier results, so nothing runs.
+# Run 52702768075 (2026-12-30, release 2026.12.30-rc1, a manual dispatch with only=headscale,litellm,n8n)
+# ran the three packages whose commits moved (Headscale de57cc598171, LiteLLM 111dc60f6c5f, n8n 5ebe1f07fdd7);
+# all three passed. The other packages keep the commits of 2026.12.29-rc1 and their earlier results, so nothing runs.
 none

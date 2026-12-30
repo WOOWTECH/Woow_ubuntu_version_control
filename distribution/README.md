@@ -2,7 +2,7 @@
 
 這個目錄建立**全新設備**的 Ubuntu＋Podman／Quadlet＋品牌 Cockpit 與應用組合。它不是來源設備的磁碟複製或客戶資料還原，也不使用根目錄舊的 `scripts/restore.sh`。
 
-第一個候選版是 `2026.11.15-rc1`；安裝器目前安裝 `2026.12.29-rc1`（[版本說明](releases/2026.12.29-rc1/README.zh-TW.md)；與上一版 `2026.12.27-rc1` 只差 Cockpit、EMQX、Nextcloud 三個來源），`plan --release 2026.12.27-rc1` 與 `plan --release 2026.11.15-rc1` 仍可檢視舊版鎖。來源為參考機器的正式服務組合，排除 Immich、測試容器、舊回退容器及私人登入。驗收狀態以同版 `releases/` 目錄中的紀錄為準；版本清單本身不是驗收通過的證明。
+第一個候選版是 `2026.11.15-rc1`；安裝器目前安裝 `2026.12.30-rc1`（[版本說明](releases/2026.12.30-rc1/README.zh-TW.md)；與上一版 `2026.12.29-rc1` 只差 Headscale、LiteLLM、n8n 三個來源和 LiteLLM 映像；`2026.12.29-rc1` 與 `2026.12.27-rc1` 只差 Cockpit、EMQX、Nextcloud 三個來源），`plan --release 2026.12.29-rc1`、`plan --release 2026.12.27-rc1` 與 `plan --release 2026.11.15-rc1` 仍可檢視舊版鎖。來源為參考機器的正式服務組合，排除 Immich、測試容器、舊回退容器及私人登入。驗收狀態以同版 `releases/` 目錄中的紀錄為準；版本清單本身不是驗收通過的證明。
 
 既有實體設備的後續 Nextcloud／Immich ML 維護與 Cockpit 備份導覽同步，見[維護收尾紀錄](docs/maintenance-closeout.md)。
 
@@ -10,7 +10,7 @@
 
 新 N100 快速燒錄母片（**只限公司內部**）：[母片說明](docs/golden-image.zh-TW.md)、[驗收清單](docs/golden-image-acceptance.zh-TW.md)；英文版 [golden-image.md](docs/golden-image.md)、[golden-image-acceptance.md](docs/golden-image-acceptance.md)。工具在 `image/`（建置、清場、第一次開機、翻模、檢查、候選版本鎖）。
 
-woowtech／apporo 使用同一個安裝引擎、功能與映像鎖。新增 `plan --brand`、`brand --brand` 與 `apply --brand`；不指定品牌時保留已套用品牌，首次安裝預設 woowtech。新版採用 **base_rc1 + common brand layer**，兩份品牌 profile 預設同一份 [2026.12.29-rc1-dual-brand.json](brand-materials/2026.12.29-rc1-dual-brand.json)，使用相同 Cockpit release commit `6c24bd7`（2026.12.28.1，含 PR16 排程備份、PR17 品牌整合與 PR19 並行入口）；上一版的 [2026.12.27-rc1-dual-brand.json](brand-materials/2026.12.27-rc1-dual-brand.json)（Cockpit `4571115`，2026.12.12.2）只配 `plan --release 2026.12.27-rc1`；舊的 [2026.11.17-dual-brand.json](brand-materials/2026.11.17-dual-brand.json)（Cockpit `13e9539`）只配 `plan --release 2026.11.15-rc1`。開發可明確提供乾淨本機 Cockpit checkout，但不具正式交付資格。介面、timer 安裝語義、receipt 與驗證方式見[品牌材料說明](brand-materials/README.md)。歷史 rc1/tag 不變；重現舊版須使用獨立的 `v2026.11.15-rc1` checkout。重建 `2026.12.27-rc1` 須使用剛好在 `42deff9` 的 checkout（2026.12.29-rc1 合併前 main 的最後一個 commit；更早的部分 commit 也建不出來）：所有版本共用的 Nextcloud 備份補丁，其 `Base:` 行已改為 `6fb1ed6`（[驗收紀錄](docs/acceptance/release-lock-2026-12-29.zh-TW.md)）。
+woowtech／apporo 使用同一個安裝引擎、功能與映像鎖。新增 `plan --brand`、`brand --brand` 與 `apply --brand`；不指定品牌時保留已套用品牌，首次安裝預設 woowtech。新版採用 **base_rc1 + common brand layer**，兩份品牌 profile 預設同一份 [2026.12.30-rc1-dual-brand.json](brand-materials/2026.12.30-rc1-dual-brand.json)，使用相同 Cockpit release commit `6c24bd7`（2026.12.28.1，含 PR16 排程備份、PR17 品牌整合與 PR19 並行入口）；[2026.12.29-rc1-dual-brand.json](brand-materials/2026.12.29-rc1-dual-brand.json)（同一個 Cockpit commit）只配 `plan --release 2026.12.29-rc1`；更早的 [2026.12.27-rc1-dual-brand.json](brand-materials/2026.12.27-rc1-dual-brand.json)（Cockpit `4571115`，2026.12.12.2）只配 `plan --release 2026.12.27-rc1`；舊的 [2026.11.17-dual-brand.json](brand-materials/2026.11.17-dual-brand.json)（Cockpit `13e9539`）只配 `plan --release 2026.11.15-rc1`。開發可明確提供乾淨本機 Cockpit checkout，但不具正式交付資格。介面、timer 安裝語義、receipt 與驗證方式見[品牌材料說明](brand-materials/README.md)。歷史 rc1/tag 不變；重現舊版須使用獨立的 `v2026.11.15-rc1` checkout。重建 `2026.12.27-rc1` 須使用剛好在 `42deff9` 的 checkout（2026.12.29-rc1 合併前 main 的最後一個 commit；更早的部分 commit 也建不出來）：所有版本共用的 Nextcloud 備份補丁，其 `Base:` 行已改為 `6fb1ed6`（[驗收紀錄](docs/acceptance/release-lock-2026-12-29.zh-TW.md)）。
 
 保留原 WOOW 並新增 Apporo 入口，見[並行入口安裝與回退](docs/parallel-brand-ingress.md)。兩入口共用同一台設備的應用與後端，已完成實機 UI／Pi／排程頁、雙品牌主題及入口回退驗收。新外網入口的 DNS／subscription 與外部 OTP 待完成狀態見[驗證範圍與待完成項目](docs/parallel-brand-ingress.md#驗證範圍與待完成項目)。
 
@@ -79,7 +79,7 @@ python3 distribution/installer/woow-release.py verify
 ## 每台設備的帳號與授權
 
 - Cockpit 使用新設備自己的 Linux 帳號；不內建共用帳號密碼。
-- HA 新建立管理員及僅供這台 MCP 使用的權杖；管理員資料保存在 `~/.local/state/woow-release/<版本>/ha-account.json`（目前 `2026.12.29-rc1`），權限 0600。
+- HA 新建立管理員及僅供這台 MCP 使用的權杖；管理員資料保存在 `~/.local/state/woow-release/<版本>/ha-account.json`（目前 `2026.12.30-rc1`），權限 0600。
 - n8n 尚無擁有者時，建立此設備專用的管理員；資料保存在同目錄的 `n8n-account.json`。已完成設定的帳號不會被取代。
 - Pi Web 使用此設備生成的密碼，保存在同一私有目錄的 `piweb-password`。保留 Pi Web 獨立登入。
 - 各資料庫／應用／MCP 密碼由原專案安裝器生成為 Podman secrets，不輸出到公開報告。
@@ -92,9 +92,9 @@ OpenDesign 的 Paseo bridge 程式已包含在相同映像中，但首次安裝�
 
 新設備會以當地生成的 MQTT 密碼把 HA 連上 EMQX，並將本機 HA MCP 加入 Pi／Claude Code／Codex 共用設定。EMQX 的 `woow` 帳號除了原有 `woow/#`，另可使用 HA 探索所需的 `homeassistant/#`；其他使用者主題仍拒絕存取。驗證指令 `python3 distribution/installer/local-smoke.py` 會建立短暫 MQTT 感測器，確認 HA 收到數值後移除測試資料，並驗證 MCP 與三代理設定。
 
-原生 Pi 以新生成的 operator 帳號連到這台設備的 Omnigent，host 由持續運行的 Pi Web 服務管理。`2026.11.15-rc1` 對固定的 Omnigent plugin 0.3.31 加上一項明確覆寫：CLI 版本偵測由 5 秒延長為 30 秒；N100 VM 的 Pi 冷啟動曾實測超過 6 秒。`2026.12.27-rc1` 與 `2026.12.29-rc1` 的 plugin 0.3.51-antigravity.0 上游預設已是 30 秒，安裝器只核對並記錄 `upstream-default`，不改檔；其他版本一律拒絕。兩者都不變更登入、host 身分或模型授權判定。
+原生 Pi 以新生成的 operator 帳號連到這台設備的 Omnigent，host 由持續運行的 Pi Web 服務管理。`2026.11.15-rc1` 對固定的 Omnigent plugin 0.3.31 加上一項明確覆寫：CLI 版本偵測由 5 秒延長為 30 秒；N100 VM 的 Pi 冷啟動曾實測超過 6 秒。`2026.12.27-rc1`、`2026.12.29-rc1` 與 `2026.12.30-rc1` 的 plugin 0.3.51-antigravity.0 上游預設已是 30 秒，安裝器只核對並記錄 `upstream-default`，不改檔；其他版本一律拒絕。兩者都不變更登入、host 身分或模型授權判定。
 
-原生 Pi 安裝器 v0.2.27 自帶 Claude Code 2.1.296 與 Codex 0.162.1 的釘選，沒有正式的覆寫方式。`2026.12.27-rc1` 起在它之後另跑一步：以提交在 `releases/<版本>/native-clis/`（目前 `2026.12.29-rc1`，內容與 `2026.12.27-rc1` 相同）的 npm 檔案執行 `npm ci`，安裝 Claude Code 2.1.346 與 Codex 0.177.4。這些檔案的 SHA-256 記錄在 `provenance.json`，npm 依 lockfile 的 sha512 完整性檢查每個套件；`verify` 與母片的 `verify.py dynamic` 都核對兩個版本（`verify.py dynamic` 以版本的 `provenance.json` 為準，母片沒有記錄就判定失敗）。`install.sh` 照預設步驟執行，所以兩個工具會先裝上它的釘選版、再由 `npm ci` 換掉（下載兩次）；單獨重跑 `install.sh` 會裝回舊版，`verify` 會報出來，重跑 `native` 即可換回。
+原生 Pi 安裝器 v0.2.27 自帶 Claude Code 2.1.296 與 Codex 0.162.1 的釘選，沒有正式的覆寫方式。`2026.12.27-rc1` 起在它之後另跑一步：以提交在 `releases/<版本>/native-clis/`（目前 `2026.12.30-rc1`，內容與 `2026.12.29-rc1`、`2026.12.27-rc1` 相同）的 npm 檔案執行 `npm ci`，安裝 Claude Code 2.1.346 與 Codex 0.177.4。這些檔案的 SHA-256 記錄在 `provenance.json`，npm 依 lockfile 的 sha512 完整性檢查每個套件；`verify` 與母片的 `verify.py dynamic` 都核對兩個版本（`verify.py dynamic` 以版本的 `provenance.json` 為準，母片沒有記錄就判定失敗）。`install.sh` 照預設步驟執行，所以兩個工具會先裝上它的釘選版、再由 `npm ci` 換掉（下載兩次）；單獨重跑 `install.sh` 會裝回舊版，`verify` 會報出來，重跑 `native` 即可換回。
 
 `woow-native-connection.service` 隨 Pi Web 啟動，等本機 Omnigent 的 HTTP 健康檢查可用後，透過插件正式 `boot` 流程恢復已授權連線，並在冷啟動偵測失敗時有限期重試。它保留 host 程序所在的 systemd cgroup；Pi Web 停止時會一同停止。沒有登入紀錄、身分不符或使用者改連其他 server 時，不會偷偷登入或覆寫連線。
 
@@ -108,7 +108,7 @@ python3 distribution/installer/export-materials.py \
   --output /private/woow-materials/images --all
 ```
 
-`--all` 同時封存公開映像；`2026.11.15-rc1` 的完整映像材料為 37 個檔案、約 11.4 GiB；`2026.12.29-rc1` 的材料與 `materials.json` 尚未產生（映像與 `2026.12.27-rc1` 完全相同），安裝器在那之前拒絕載入私有映像。匯出工具依來源格式保留 Docker／OCI 設定，另外讀取封存內的 config JSON，確認其 SHA-256 沒有改變。這個工具只讀取映像並執行 `podman save`，不匯出容器、資料卷、使用者家目錄或 Podman secrets。材料與其索引透過授權管道一起交付，接收方須使用可信的 Git release commit。不要以 `podman commit` 把現用容器轉成發行映像。
+`--all` 同時封存公開映像；`2026.11.15-rc1` 的完整映像材料為 37 個檔案、約 11.4 GiB；`2026.12.30-rc1` 的材料與 `materials.json` 尚未產生（映像與 `2026.12.29-rc1` 相同，只有 LiteLLM 換成 `a1421c9593f1`；`2026.12.29-rc1` 的映像與 `2026.12.27-rc1` 完全相同），安裝器在那之前拒絕載入私有映像。匯出工具依來源格式保留 Docker／OCI 設定，另外讀取封存內的 config JSON，確認其 SHA-256 沒有改變。這個工具只讀取映像並執行 `podman save`，不匯出容器、資料卷、使用者家目錄或 Podman secrets。材料與其索引透過授權管道一起交付，接收方須使用可信的 Git release commit。不要以 `podman commit` 把現用容器轉成發行映像。
 
 重製封存不保證壓縮後逐位元相同；交付 `2026.11.15-rc1` 時應保留已核對的 37 份原材料。若重新匯出的檔案 SHA-256 不同，須審查並發行新的材料索引／版本，不可叫接收方跳過驗證或自行修改可信索引。
 

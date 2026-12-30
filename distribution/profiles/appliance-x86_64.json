@@ -1,6 +1,6 @@
 {
   "id": "appliance-x86_64",
-  "note": "Documentation only, nothing reads this file: the feature profile as validated for release 2026.11.15-rc1 (the release field below). Release 2026.12.29-rc1, the candidate for the first golden image (after 2026.12.27-rc1), is described in distribution/releases/2026.12.29-rc1/README.md. The id was renamed on 2026-12-27; brand_profile.py still accepts the old id.",
+  "note": "Documentation only, nothing reads this file: the feature profile as validated for release 2026.11.15-rc1 (the release field below). Release 2026.12.30-rc1, the candidate for the first golden image (after 2026.12.29-rc1 and 2026.12.27-rc1), is described in distribution/releases/2026.12.30-rc1/README.md. The id was renamed on 2026-12-27; brand_profile.py still accepts the old id.",
   "release": "2026.11.15-rc1",
   "os": "Ubuntu 24.04 LTS",
   "architecture": "x86_64",

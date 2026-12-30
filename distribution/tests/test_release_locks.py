@@ -1,7 +1,7 @@
 """Checks every committed release lock with the rules the installer applies to its own release.
 
-woow-release.py installs 2026.12.29-rc1 (RELEASE); 2026.12.27-rc1 and 2026.11.15-rc1 stay checked as
-earlier releases. Every lock gets the same rules: same shape, immutable
+woow-release.py installs 2026.12.30-rc1 (RELEASE); 2026.12.29-rc1, 2026.12.27-rc1 and 2026.11.15-rc1 stay
+checked as earlier releases. Every lock gets the same rules: same shape, immutable
 references, provenance and brand material bound to the exact lock bytes, the vendor
 package pins, and no host details in the newer release files.
 """
@@ -43,6 +43,7 @@ class ReleaseLocks(unittest.TestCase):
     def test_there_is_more_than_the_first_lock(self):
         self.assertIn('2026.12.27-rc1', locks())
         self.assertIn('2026.12.29-rc1', locks())
+        self.assertIn('2026.12.30-rc1', locks())
 
     def test_the_new_lock_moves_only_the_three_updated_sources(self):
         # 2026.12.29-rc1 records the reference machine after its update of 2026-12-29: Cockpit add-ons 2026.12.28.1,
@@ -67,9 +68,55 @@ class ReleaseLocks(unittest.TestCase):
         self.assertEqual((RELEASES / '2026.12.29-rc1/native-clis/codex/package-lock.json').read_bytes(),
                          (RELEASES / '2026.12.27-rc1/native-clis/codex/package-lock.json').read_bytes())
 
+    def test_the_lock_of_2026_12_30_moves_only_wave_1(self):
+        # 2026.12.30-rc1 records the reference machine after wave 1 of 2026-12-30: Headscale, LiteLLM and n8n moved,
+        # the litellm container runs the image the LiteLLM package built at its new commit, and the health-check
+        # watchdog is now installed from the commit it was already locked at. Everything else is 2026.12.29-rc1.
+        old, new = locks()['2026.12.29-rc1'], locks()['2026.12.30-rc1']
+        moved = {repo for repo in new['sources'] if new['sources'][repo] != old['sources'].get(repo)}
+        self.assertEqual(moved, {'Woow_podman_vpn_headscale_package', 'Woow_podman_litellm', 'Woow_podman_n8n'})
+        self.assertEqual(list(new['sources']), list(old['sources']))
+        self.assertEqual(new['sources']['Woow_podman_vpn_headscale_package'], 'de57cc5981714872ed82b4d3c2119d6b32bb9f74')
+        self.assertEqual(new['sources']['Woow_podman_litellm'], '111dc60f6c5fc38e39710bc0bddec36935867c74')
+        self.assertEqual(new['sources']['Woow_podman_n8n'], '5ebe1f07fdd72701e9c39d7e02d94695a013a77a')
+        self.assertEqual(new['sources']['Woow_podman_hc_watchdog'], 'f232c9fe6d15df524cf4c3e938f4fe393cb36f33')
+        litellm_old = '0ca4e364016e2951ec69e7837fab9610c29f121e79c9117593f964b8183e2ef0'
+        litellm_new = 'a1421c9593f117faebb60452b0371dd943b8d87214edca062ddcf2a686cc9a0c'
+        self.assertEqual(set(old['images']) - set(new['images']), {litellm_old})
+        self.assertEqual(set(new['images']) - set(old['images']), {litellm_new})
+        image = new['images'][litellm_new]
+        self.assertTrue(image['private_material'])
+        self.assertEqual(image['source_reference'], 'localhost/woow-litellm:1.104.0-0.3.22-r1')
+        self.assertEqual(image['deployment_reference'], 'localhost/woow-release/litellm:a1421c9593f1')
+        self.assertEqual(new['containers']['litellm'], {'image_id': litellm_new, 'image': image['deployment_reference']})
+        self.assertEqual({k: v for k, v in new['containers'].items() if k != 'litellm'},
+                         {k: v for k, v in old['containers'].items() if k != 'litellm'})
+        self.assertEqual({k: v for k, v in new['images'].items() if k != litellm_new},
+                         {k: v for k, v in old['images'].items() if k != litellm_old})
+        for key in new:
+            if key not in ('release', 'sources', 'images', 'containers'):
+                with self.subTest(key=key):
+                    self.assertEqual(new[key], old[key])
+        provenance = json.loads((RELEASES / '2026.12.30-rc1/provenance.json').read_text())
+        self.assertEqual(provenance['backports'], [])
+        self.assertEqual(provenance['pending_changes'], [])
+        self.assertEqual(provenance['previous_release']['release'], '2026.12.29-rc1')
+        self.assertEqual(provenance['previous_release']['lock_sha256'], sha256(RELEASES / '2026.12.29-rc1/lock.json'))
+        self.assertNotIn('packaged-from-reference', provenance['sources']['Woow_podman_hc_watchdog']['proof'])
+        self.assertNotIn('Woow_podman_hc_watchdog', {gap['repo'] for gap in provenance['generator']['gaps']})
+        for cli in ('claude', 'codex'):
+            for name in ('package.json', 'package-lock.json'):
+                self.assertEqual((RELEASES / f'2026.12.30-rc1/native-clis/{cli}/{name}').read_bytes(),
+                                 (RELEASES / f'2026.12.29-rc1/native-clis/{cli}/{name}').read_bytes())
+
     def test_pinned_values_are_bare_full_commits(self):
-        # Every commit value in the new provenance is a bare 40-character SHA; explanations go into their own field.
-        provenance = json.loads((RELEASES / '2026.12.29-rc1/provenance.json').read_text())
+        # Every commit value in the new provenances is a bare 40-character SHA; explanations go into their own field.
+        for release in ('2026.12.29-rc1', '2026.12.30-rc1'):
+            with self.subTest(release=release):
+                self.check_pinned_values_are_bare_full_commits(release)
+
+    def check_pinned_values_are_bare_full_commits(self, release):
+        provenance = json.loads((RELEASES / release / 'provenance.json').read_text())
 
         def walk(value, path):
             if isinstance(value, dict):
@@ -179,7 +226,7 @@ class ReleaseLocks(unittest.TestCase):
                     self.assertRegex(cockpit[key], r'^[a-f0-9]{40}$')
 
     def test_new_brand_material_installs_the_locked_cockpit(self):
-        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1', '2026.12.30-rc1'):
             with self.subTest(release=release):
                 material = json.loads((MATERIALS / f'{release}-dual-brand.json').read_text())
                 lock = locks()[release]
@@ -240,7 +287,7 @@ class ReleaseLocks(unittest.TestCase):
         self.assertIn('25a2352d24a7', emqx)
 
     def test_remote_access_packages_are_pinned(self):
-        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1', '2026.12.30-rc1'):
             with self.subTest(release=release):
                 self.check_remote_access_packages_are_pinned(release)
 
@@ -263,7 +310,7 @@ class ReleaseLocks(unittest.TestCase):
                 self.assertNotIn(name, lock['platform_packages'])
 
     def test_nodejs_20_is_pinned_from_its_vendor_signed_index(self):
-        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1', '2026.12.30-rc1'):
             with self.subTest(release=release):
                 self.check_nodejs_20_is_pinned_from_its_vendor_signed_index(release)
 
@@ -298,7 +345,7 @@ class ReleaseLocks(unittest.TestCase):
         self.assertFalse([item for item in provenance['phase_2_blockers'] if 'Node.js 20' in item])
 
     def test_netavark_and_aardvark_dns_are_platform_packages_from_the_ubuntu_signed_index(self):
-        for release in ('2026.12.27-rc1', '2026.12.29-rc1'):
+        for release in ('2026.12.27-rc1', '2026.12.29-rc1', '2026.12.30-rc1'):
             with self.subTest(release=release):
                 self.check_netavark_and_aardvark_dns_are_platform_packages_from_the_ubuntu_signed_index(release)
 
