@@ -11,9 +11,11 @@ each was closed, the CI runs, and what is not covered.
 
 - Tool: the repository's own `distribution/image/lock-from-host.py` at commit
   `42deff96ddab1fa8b630c432077f15848bc8c9f1` (main when the work started), run on the reference machine
-  with `--release 2026.12.29-rc1 --online --previous-lock distribution/releases/2026.12.27-rc1/lock.json`,
-  output into a scratch folder outside the repository. The facts file it can write contains host details
-  and stays on the machine.
+  as `provenance.json` records it in `generator.tool`:
+  `distribution/image/lock-from-host.py --online --previous-lock distribution/releases/2026.12.27-rc1/lock.json`.
+  That field keeps only the flags that shape the result; the run also passed the required release name
+  (`--release 2026.12.29-rc1`) and `--output`, `--report` and `--facts-out` paths into a scratch folder
+  outside the repository. The facts file contains host details and stays on the machine.
 - Read-only: before the run its code was read. It runs only `podman ps -a` and `podman image inspect`,
   `git rev-parse`, `git status` (without optional locks), `git remote get-url` and `git tag --points-at`
   in the package checkouts, `dpkg-query`, `ip -j addr show` (to refuse host addresses in its output),
@@ -62,6 +64,14 @@ Hermes was read as: the package pointer names a clean checkout whose HEAD is `4f
    (working clones of other commits only, or hand-installed before the repository existed). Kept at their
    2026.12.27-rc1 commits: image IDs unchanged and no unit file changed since 2026.12.27-rc1.
 3. **Two MCP admin builds**: unchanged (`mcp_builds`, `second_build`).
+4. **Health-check watchdog (`Woow_podman_hc_watchdog`)**: the lock names `f232c9fe6d15`, but the reference
+   machine does not run that commit. It runs a build installed by hand on 2026-11-16, before the repository
+   existed (the user units and the program carry that date). Checked read-only on 2026-12-30: the timer and
+   path units are byte-identical to `f232c9fe6d15`; the service unit and the program differ (comments, test
+   hooks, and a configurable extra-store list where the hand-installed copy hard-codes one extra store), as
+   `provenance.json` already says. Open until the next lock, which resolves it either way: install the
+   locked commit on the reference machine with the package's own installer, or record in the lock what
+   actually runs there.
 
 Format of the records (the draft's acceptance asked for it): every commit value is a bare 40-character SHA,
 with explanations in separate fields (`ref`, `evidence`, `same_tree_as`, `later_on_branch`); a test checks
@@ -74,6 +84,10 @@ this. No checkout folder names or other host layout are recorded.
 - `pending_changes` empty; Cockpit and EMQX host-local changes resolved upstream.
 - Nextcloud backup overlay rebased onto `6fb1ed6f3edd` (hunk offsets only); its mutation check now
   names the new base.
+- Building an older release: the overlay file is shared by every release, and its `Base:` line now
+  names `6fb1ed6f3edd`. Building or installing 2026.12.27-rc1 (Nextcloud `19a76095e00f`) therefore needs
+  a checkout of this repository at exactly `42deff96ddab`, the last main commit before 2026.12.29-rc1 was
+  merged (some older commits cannot build it either); a newer checkout carries the overlay for 2026.12.29-rc1 only.
 - New brand material lock `2026.12.29-rc1-dual-brand.json`; both brand profiles and the installer
   (`RELEASE`) use 2026.12.29-rc1.
 - Fresh-install CI follows the new lock; `nextcloud-lock` now requires the Office admin console to be
@@ -93,6 +107,18 @@ Tests that already passed at the same pins were not run again.
 | same run, job mutation-check | mutation check of the change steps | failed: one stale mutation (M69, the overlay base line still named the old Nextcloud commit); fixed in the next commit |
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532109914> | Golden image VM end-to-end again, head `d72267c` (the M69 fix): harness checks, mutation check, stage 1 and stage 2 | passed: mutation check 146 of 146 mutations killed (M69 killed); stage 1 and stage 2 passed |
 | <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52532096981> | Reproducible Ubuntu distribution, head `d72267c` | passed |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52540243732> | Reproducible Ubuntu distribution, head `7b03480` (iteration 3, this record only; push) | passed (validate, brand plans woowtech and apporo) |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52540254426> | Reproducible Ubuntu distribution, head `7b03480` (iteration 3, this record only; pull request) | passed (validate, brand plans woowtech and apporo) |
+
+After the merge into main (merge of PR #21 at `7eb2c59`, then PR #20 at `2b2300e`):
+
+| Run | What | Result |
+| --- | --- | --- |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542479968> | Golden image VM end-to-end, `7eb2c59`: harness checks, mutation check, stage 1 and stage 2 | passed: mutation check 146 of 146 mutations killed; stage 1 and stage 2 passed |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542480116> | Reproducible Ubuntu distribution, `7eb2c59` | passed |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542479971> | Build lock vendor pins, `7eb2c59`: platform packages, CLI lockfiles, Node.js 20, vendor update, mutation check | passed (mutation check 146 of 146 killed) |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52542480065> | Fresh-install runs, `7eb2c59` | passed; its plan selected no package for this push (empty matrix), so no install ran |
+| <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52544940266> | Reproducible Ubuntu distribution, `2b2300e` | passed |
 
 Earlier green runs at the same pins, not repeated: build-lock vendor pins
 <https://github.com/WOOWTECH/Woow_ubuntu_version_control/actions/runs/52392670296> (Node.js 20,

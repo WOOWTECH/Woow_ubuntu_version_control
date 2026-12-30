@@ -1651,6 +1651,14 @@ class WorkflowRulesTest(unittest.TestCase):
                          re.escape(PATHS) + r'\n  workflow_dispatch:\n')
         self.assertNotIn('pull_request', self.text)
 
+    def test_manual_scope_defaults_to_everything_and_only_skips_the_vm_stages(self):
+        dispatch = re.search(r'\n  workflow_dispatch:\n((?:    .*\n)+)', self.text)[1]
+        self.assertIn('        type: choice\n        options: [all, checks]\n        default: all\n', dispatch)
+        gates = re.findall(r'^    if: (.+)$', self.text, re.M)
+        self.assertEqual(gates, ["inputs.scope != 'checks'"])
+        vm_job = re.search(r'^  vm-e2e:\n(.*?)^    steps:', self.text, re.M | re.S)[1]
+        self.assertIn("    if: inputs.scope != 'checks'\n", vm_job)
+
     def test_every_job_has_a_time_limit_and_concurrency_cancels(self):
         jobs = re.findall(r'^  ([a-z0-9-]+):\n    (?:needs: [a-z0-9-]+\n    )?runs-on:', self.text, re.M)
         limits = re.findall(r'^    timeout-minutes: (\d+)$', self.text, re.M)
