@@ -234,14 +234,54 @@ odoo_tenant_verify() {
   expect 'ExecStartPre points at the new checkout' grep -q "^ExecStartPre=.*$(basename "$SRC")/scripts/upgrade-gate.sh " "$QDIR/odoo.container" || fail=1
   expect 'package-dir = new checkout' bash -c "[[ \$(cat '$HOME/.config/odoo18/package-dir') == '$SRC' ]]" || fail=1
   expect 'placeholder secret odoo18-smtp-password created' podman secret exists odoo18-smtp-password || fail=1
-  expect 'database manager still closed (list_db False, dbfilter ^odoo$ in env)' bash -c "grep -qx 'WOOW_ODOO_LIST_DB=False' '$HOME/.config/odoo18/odoo18.env' && grep -qx 'WOOW_ODOO_DB_FILTER=^odoo\$' '$HOME/.config/odoo18/odoo18.env'" || fail=1
+  expect 'database manager still closed (list_db False, dbfilter ^odoo$ in env)' bash -c "grep -qxF 'WOOW_ODOO_LIST_DB=False' '$HOME/.config/odoo18/odoo18.env' && grep -qxF 'WOOW_ODOO_DB_FILTER=^odoo\$' '$HOME/.config/odoo18/odoo18.env'" || fail=1
   expect 'no pending restart left' bash -c "[[ ! -s '$HOME/.local/state/woow-quadlet/odoo18/pending-restart' ]]" || fail=1
   for u in odoo-db.service odoo.service odoo-gateway.service; do expect "$u active" unit_active "$u" || fail=1; done
   expect 'Odoo health' http_ok http://127.0.0.1:18069/web/health || fail=1
   expect 'gateway health' http_ok http://127.0.0.1:18080/nginx-health || fail=1
-  expect 'login page through the gateway' bash -c "curl -fsSL --max-time 30 http://127.0.0.1:18080/web/login | grep -q 'name=\"password\"'" || fail=1
+  expect 'login page through the gateway (settles within 90 s)' odoo_tenant_gateway_settle after-upgrade || fail=1
   ls -l "$HOME/.local/share/woow-backups/odoo18/" | tee "$OUT/odoo-backups.txt"
   du -sb "$HOME/.local/share/woow-backups/odoo18" | tee -a "$OUT/odoo-backups.txt"
+  return "$fail"
+}
+odoo_tenant_gateway_settle() { # <label>: poll /web/login through the gateway every 0.5 s (max 90 s) until
+  # 6 answers in a row are the login page; the status sequence goes to odoo-gateway-settle-<label>.json
+  python3 -I - "$OUT/odoo-gateway-settle-$1.json" <<'PY'
+import json, sys, time, urllib.request, urllib.error
+seq, ok_run, t0 = [], 0, time.time()
+while time.time() - t0 < 90 and ok_run < 6:
+    try:
+        with urllib.request.urlopen('http://127.0.0.1:18080/web/login', timeout=5) as r:
+            code, body = r.status, r.read().decode('utf-8', 'replace')
+    except urllib.error.HTTPError as e:
+        code, body = e.code, ''
+    except Exception:
+        code, body = 0, ''
+    good = code == 200 and 'name="password"' in body
+    ok_run = ok_run + 1 if good else 0
+    seq.append([round(time.time() - t0, 1), code])
+    time.sleep(0.5)
+bad = [s for s in seq if s[1] != 200]
+res = {'settled': ok_run >= 6, 'seconds': round(time.time() - t0, 1), 'non_200': bad[:40], 'samples': len(seq)}
+json.dump(res, open(sys.argv[1], 'w'), indent=1)
+print(json.dumps(res)[:400])
+sys.exit(0 if res['settled'] else 1)
+PY
+  podman exec odoo18-gateway nslookup odoo18-web 2>&1 | tail -n 4 || true
+  podman inspect --format '{{.Name}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' odoo18-web
+}
+odoo_tenant_wayback() { # the lead-only way back A: install.sh of the locked checkout, drop package-dir
+  bash "$FROM_SRC/scripts/install.sh" && rm -f "$HOME/.config/odoo18/package-dir"
+}
+odoo_tenant_wayback_verify() {
+  local fail=0
+  odoo_tenant_units_sha >"$OUT/odoo-units-wayback.sha256"
+  expect 'units back to the lock state' cmp -s "$OUT/odoo-units-before.sha256" "$OUT/odoo-units-wayback.sha256" || fail=1
+  expect '200 partners still there' bash -c "[[ \$(podman exec odoo18-db psql -X -U odoo -d odoo -Atqc \"SELECT count(*) FROM res_partner WHERE name LIKE 'wave-partner-%'\") == 200 ]]" || fail=1
+  expect 'gate marker unchanged' bash -c "podman exec odoo18-db psql -X -U odoo -d odoo -Atqc \"SELECT value FROM ir_config_parameter WHERE key='woow_paas_platform.upgrade_done'\" | cmp -s - '$OUT/odoo-gate-marker-before.txt'" || fail=1
+  for u in odoo-db.service odoo.service odoo-gateway.service; do expect "$u active" unit_active "$u" || fail=1; done
+  expect 'Odoo health' http_ok http://127.0.0.1:18069/web/health || fail=1
+  expect 'login page through the gateway (settles within 90 s)' odoo_tenant_gateway_settle after-wayback || fail=1
   return "$fail"
 }
 odoo_tenant_probe2_start() {
@@ -268,8 +308,21 @@ recipe_upgrade-odoo-tenant() {
   step upgrade yes bash "$SRC/scripts/upgrade.sh"
   local rc=$?
   odoo_tenant_probe2_stop
+  cp "$OUT/downtime-odoo-web.json" "$OUT/downtime-upgrade-odoo-web.json"; cp "$OUT/downtime-odoo-gateway-login.json" "$OUT/downtime-upgrade-odoo-gateway-login.json"
   step upgrade-journal no bash -c "journalctl --user -u odoo.service -u odoo-gateway.service --since '-15min' --no-pager | grep -E 'systemd\\[[0-9]+\\]: (Start|Stop)' || true"
   ((rc == 0)) || return
   step render-check-target yes odoo_tenant_render_check "$SRC" target || return
-  step verify-data yes odoo_tenant_verify
+  step verify-data yes odoo_tenant_verify || return
+  # the lead-only way back A, rehearsed on the same runner (outage measured the same way)
+  sleep 5
+  odoo_tenant_probe2_start
+  step wayback yes odoo_tenant_wayback
+  rc=$?
+  touch "$PROBE_STOP"; wait "$PROBE_PID" "$PROBE_PID2"
+  mv "$OUT/downtime-odoo-web.json" "$OUT/downtime-wayback-odoo-web.json"
+  mv "$OUT/downtime-odoo-gateway-login.json" "$OUT/downtime-wayback-odoo-gateway-login.json"
+  cat "$OUT"/downtime-wayback-*.json
+  ((rc == 0)) || return
+  step smoke-wayback yes bash "$FROM_SRC/tests/smoke.sh" || return
+  step verify-wayback yes odoo_tenant_wayback_verify
 }
