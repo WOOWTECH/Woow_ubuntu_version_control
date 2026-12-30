@@ -494,7 +494,7 @@ class Stage2Test(unittest.TestCase):
             self.assertEqual(rows['G5']['result'], 'fail')
 
     def test_coverage_claims_match_the_lock(self):
-        lock = json.loads((ROOT / 'distribution/releases/2026.12.29-rc1/lock.json').read_text())  # images as in 2026.12.27-rc1
+        lock = json.loads((ROOT / 'distribution/releases/2026.12.30-rc1/lock.json').read_text())  # images as in 2026.12.29-rc1 except litellm
 
         def image(container):
             return lock['images'][lock['containers'][container]['image_id']]

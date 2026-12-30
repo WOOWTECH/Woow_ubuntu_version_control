@@ -1,4 +1,4 @@
-"""The release installer builds from the 2026.12.29-rc1 lock: plans, MCP builds, native CLIs; the EMQX backport of 2026.12.27-rc1."""
+"""The release installer builds from the 2026.12.30-rc1 lock: plans, MCP builds, native CLIs; the EMQX backport of 2026.12.27-rc1."""
 import argparse
 import contextlib
 import hashlib
@@ -26,7 +26,7 @@ def load(name, path):
 
 r = load('release_build_lock', DIST / 'installer/woow-release.py')
 PROVENANCE = json.loads((DIST / 'releases' / r.RELEASE / 'provenance.json').read_text())
-# The EMQX backport is recorded in 2026.12.27-rc1 only: 2026.12.29-rc1 locks 6daacec498ca, which carries the line.
+# The EMQX backport is recorded in 2026.12.27-rc1 only: 2026.12.29-rc1 and 2026.12.30-rc1 lock 6daacec498ca, which carries the line.
 RC1_LOCK = json.loads((DIST / 'releases/2026.12.27-rc1/lock.json').read_text())
 RC1_PROVENANCE = json.loads((DIST / 'releases/2026.12.27-rc1/provenance.json').read_text())
 
@@ -44,11 +44,11 @@ def material_for(release):
 
 class ReleaseSelection(unittest.TestCase):
     def test_the_installer_and_both_brand_profiles_use_the_new_lock(self):
-        self.assertEqual(r.RELEASE, '2026.12.29-rc1')
-        material = json.loads((DIST / 'brand-materials/2026.12.29-rc1-dual-brand.json').read_text())
+        self.assertEqual(r.RELEASE, '2026.12.30-rc1')
+        material = json.loads((DIST / 'brand-materials/2026.12.30-rc1-dual-brand.json').read_text())
         self.assertEqual(material['base_release'], r.RELEASE)
         for brand in r.brands.BRANDS:
-            self.assertEqual(r.brands.profile(brand)['material_lock'], '2026.12.29-rc1-dual-brand.json')
+            self.assertEqual(r.brands.profile(brand)['material_lock'], '2026.12.30-rc1-dual-brand.json')
 
     def test_every_committed_lock_plans_for_both_brands_without_commands(self):
         real_run = subprocess.run
@@ -347,7 +347,7 @@ class EmqxBackport(unittest.TestCase):
         self.assertEqual(self.upstream.decode().splitlines().count(r.EMQX_CLEANUP), 1)
 
     def test_the_installed_release_needs_no_backport(self):
-        # 2026.12.29-rc1 locks the EMQX commit the reference machine runs since 2026-12-29; it is past the
+        # 2026.12.30-rc1 (like 2026.12.29-rc1) locks the EMQX commit the reference machine runs since 2026-12-29; it is past the
         # merge of PR #18 (a28604d21cd9), so its unit carries the line and backport_emqx_cleanup leaves it alone
         # (test_pinned_sources checks the real unit of the locked commit).
         self.assertEqual(PROVENANCE['backports'], [])

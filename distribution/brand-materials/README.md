@@ -2,7 +2,7 @@
 
 新版 main 採用 **base_rc1 + common brand layer**。woowtech／apporo 共用同一個整機引擎、硬體方案、同一份版本鎖的全部容器、映像內容鎖、服務 ID、資料路徑及 Secret 名稱，兩份品牌 profile 必須預設同一個新 Cockpit 材料鎖／commit／tree。woowtech 仍是首次安裝預設品牌；兩品牌使用相同 UI engine 與功能提交。此目錄不取代或修改歷史 rc1 的 lock/materials/tag；精確重現舊版請在獨立 checkout 使用 `v2026.11.15-rc1` 及該版文件。
 
-兩份 profile 已共同預設 [2026.12.29-rc1-dual-brand.json](2026.12.29-rc1-dual-brand.json)（版本 `2026.12.29-rc1`），Cockpit 來源為 release 2026.12.28.1 合併到 main 的 commit `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45`（tree `902bcf94deb8a1aa1659a903dbed33319f508887`，與 release 分支 `release/2026.12.28.1` 的 `2987656fe0dd114390d9c3679be267f09bd95625` 相同），也就是參考機器 2026-12-29 起安裝的版本。上一版的 [2026.12.27-rc1-dual-brand.json](2026.12.27-rc1-dual-brand.json)（版本 `2026.12.27-rc1`）Cockpit 來源為 release commit `457111554ef10b6ded26b2e901394637082fb87f`（2026.12.12.2，以同一 tree 合併到 main 的 `6cb2ca08b58e2d4d27f44c7518c0da51796421b4`），只配 `plan --release 2026.12.27-rc1`。之前的 [2026.11.17-dual-brand.json](2026.11.17-dual-brand.json) 只配 `2026.11.15-rc1` 的 plan，其 Cockpit 來源為 `13e95399bbce924cf9e1ed96a92b39a31db51fae`，包含 [PR16 排程備份](https://github.com/WOOWTECH/Woow_cockpit/pull/16)、[PR17 雙品牌](https://github.com/WOOWTECH/Woow_cockpit/pull/17) 與 [PR19 並行入口](https://github.com/WOOWTECH/Woow_cockpit/pull/19)，兩品牌使用同一 renderer、素材介面、備份引擎、PWA 與 Pi gateway。預設 WOOW 與 Apporo 的 plan 都選擇 production 來源。
+兩份 profile 已共同預設 [2026.12.30-rc1-dual-brand.json](2026.12.30-rc1-dual-brand.json)（版本 `2026.12.30-rc1`；Cockpit 來源與上一版 [2026.12.29-rc1-dual-brand.json](2026.12.29-rc1-dual-brand.json) 相同，那一份只配 `plan --release 2026.12.29-rc1`），Cockpit 來源為 release 2026.12.28.1 合併到 main 的 commit `6c24bd78f4abce4fdd062e6e697bec2a6aac3e45`（tree `902bcf94deb8a1aa1659a903dbed33319f508887`，與 release 分支 `release/2026.12.28.1` 的 `2987656fe0dd114390d9c3679be267f09bd95625` 相同），也就是參考機器 2026-12-29 起安裝的版本。上一版的 [2026.12.27-rc1-dual-brand.json](2026.12.27-rc1-dual-brand.json)（版本 `2026.12.27-rc1`）Cockpit 來源為 release commit `457111554ef10b6ded26b2e901394637082fb87f`（2026.12.12.2，以同一 tree 合併到 main 的 `6cb2ca08b58e2d4d27f44c7518c0da51796421b4`），只配 `plan --release 2026.12.27-rc1`。之前的 [2026.11.17-dual-brand.json](2026.11.17-dual-brand.json) 只配 `2026.11.15-rc1` 的 plan，其 Cockpit 來源為 `13e95399bbce924cf9e1ed96a92b39a31db51fae`，包含 [PR16 排程備份](https://github.com/WOOWTECH/Woow_cockpit/pull/16)、[PR17 雙品牌](https://github.com/WOOWTECH/Woow_cockpit/pull/17) 與 [PR19 並行入口](https://github.com/WOOWTECH/Woow_cockpit/pull/19)，兩品牌使用同一 renderer、素材介面、備份引擎、PWA 與 Pi gateway。預設 WOOW 與 Apporo 的 plan 都選擇 production 來源。
 
 可選的[Apporo 並行入口](../docs/parallel-brand-ingress.md)使用獨立 wrapper 與 staging，不更新主要 `brand.json`。共同後端、實機 UI／Pi／排程頁及入口回退已有驗收結果；[新外網入口待完成項目](../docs/parallel-brand-ingress.md#驗證範圍與待完成項目)另列。本材料鎖已固定合併至 main 的 PR19 來源，包含並行入口 installer。
 
@@ -54,14 +54,14 @@ python3 distribution/installer/woow-release.py brand --brand apporo \
 PR19 已合併至上述 main commit／tree，最終 CI 通過 1088 項 Python 測試（含 32 項部署測試）、13 項 Pi 測試、每品牌 79 項備份 UI 情境與兩品牌 PWA fixtures。實機 UI、Pi／SSE、主題及入口安裝／回退已完成驗收；範圍與外網限制見 [Cockpit 驗收紀錄](https://github.com/WOOWTECH/Woow_cockpit/blob/13e95399bbce924cf9e1ed96a92b39a31db51fae/docs/parallel-ingress-validation-20261117.md) 與[並行入口說明](../docs/parallel-brand-ingress.md#驗證範圍與待完成項目)。
 
 ```bash
-sha256sum distribution/releases/2026.12.29-rc1/lock.json
+sha256sum distribution/releases/2026.12.30-rc1/lock.json
 git -C /path/to/cockpit rev-parse HEAD 'HEAD^{tree}'
 
 # 兩品牌 profile 已設定共同預設；亦可明確指定同一份鎖。
 python3 distribution/installer/woow-release.py plan --brand apporo \
-  --brand-lock distribution/brand-materials/2026.12.29-rc1-dual-brand.json
+  --brand-lock distribution/brand-materials/2026.12.30-rc1-dual-brand.json
 python3 distribution/installer/woow-release.py apply --brand apporo \
-  --brand-lock distribution/brand-materials/2026.12.29-rc1-dual-brand.json \
+  --brand-lock distribution/brand-materials/2026.12.30-rc1-dual-brand.json \
   --materials /path/to/authorized-materials/images --address <LAN-IPv4>
 ```
 
@@ -81,7 +81,7 @@ installer 不覆寫既有 `schedule.json`、`retention.json`、排程 state、ar
 
 ```bash
 python3 distribution/installer/woow-release.py brand --brand woowtech \
-  --brand-lock distribution/brand-materials/2026.12.29-rc1-dual-brand.json
+  --brand-lock distribution/brand-materials/2026.12.30-rc1-dual-brand.json
 ```
 
 這會同步 Cockpit、PWA 與 Pi 呈現並重新驗證，保留應用資料與網路設定，timer 依上述 installer 語義處理。Cockpit `scripts/manage.py rollback` 還原其 journal 管理的檔案（包含 brand.json）及該交易涵蓋的 timer 狀態；它不會回復 PWA 產物或 Pi 入口的檔案。單獨使用該低階回退後，仍須依回復品牌 refresh PWA，並用 deploy.py 重新產生 Pi 入口；完整品牌切回請使用上述 distribution 動作。

@@ -19,7 +19,7 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
-RELEASE = '2026.12.29-rc1'
+RELEASE = '2026.12.30-rc1'
 # Every committed release lock; plan --release renders another one, nothing else installs it.
 RELEASES = sorted(path.parent.name for path in (ROOT / 'releases').glob('*/lock.json'))
 LOCK = json.loads((ROOT / 'releases' / RELEASE / 'lock.json').read_text())

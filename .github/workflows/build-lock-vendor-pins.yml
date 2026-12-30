@@ -3,6 +3,8 @@ name: Build lock vendor pins
 # Release 2026.12.29-rc1 keeps these pins unchanged (its vendor_packages.packages, platform_packages, native and
 # native-clis are byte-identical to 2026.12.27-rc1), so the jobs stay on 2026.12.27-rc1 and are not re-run
 # for it (green run 52392670296); its changed sources are fetched at their new commits by mutation-check.
+# Release 2026.12.30-rc1 keeps them unchanged as well (same vendor_packages pins, platform_packages, native and native-clis
+# as 2026.12.29-rc1; only three sources and the LiteLLM image moved), so nothing is re-run for it either.
 # - nodejs-20: the NodeSource pin of provenance.json against the vendor's signed index, then
 #   build.py's own vendor-nodejs step installs it, the apt commands of woow-release.py's platform
 #   step run on top of it as on an image build (no Ubuntu nodejs or npm, every lock pin in one run,

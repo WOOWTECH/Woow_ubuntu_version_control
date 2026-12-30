@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "release": "2026.12.29-rc1",
-  "lock": "distribution/releases/2026.12.29-rc1/lock.json",
+  "release": "2026.12.30-rc1",
+  "lock": "distribution/releases/2026.12.30-rc1/lock.json",
   "note": "One GitHub-hosted runner per entry. commit.source: lock = the commit lock.json records for the repo; fixed = the sha given; branch-head = the branch head, resolved when the job starts and recorded in the result. seed = lock containers whose public images are pulled by the digest the lock records (image ID checked against the lock) before the package installs. backport = a recorded backport added to the pinned template before the installer renders it (apply-backport.py), as the image build applies it.",
   "runner_packages": {
     "netavark": "1.4.0-4",

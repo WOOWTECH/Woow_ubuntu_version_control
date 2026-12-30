@@ -1,0 +1,810 @@
+{
+  "schema_version": 1,
+  "release": "2026.12.30-rc1",
+  "architecture": "x86_64",
+  "native_pi_version": "1.11.0",
+  "os": {
+    "id": "ubuntu",
+    "version": "24.04"
+  },
+  "sources": {
+    "Woow_cockpit": "6c24bd78f4abce4fdd062e6e697bec2a6aac3e45",
+    "Woow_native_os_pi_agent": "0dc491446c116898696684cdb551e685ff593a45",
+    "Woow_podman_homeassistant": "b0de2182682763294f1f3cf90165c667c68751cf",
+    "Woow_podman_emqx": "6daacec498ca691c5e672c96cfc531ff158d27c0",
+    "Woow_podman_litellm": "111dc60f6c5fc38e39710bc0bddec36935867c74",
+    "Woow_podman_hermes": "4fb676c932853d44f76bc1ec671dc0c16ac3901a",
+    "Woow_podman_n8n": "5ebe1f07fdd72701e9c39d7e02d94695a013a77a",
+    "Woow_podman_nextcloud": "6fb1ed6f3edd8e6bbc292071972f47494881289b",
+    "Woow_podman_odoo": "c578b8ab9d7d16652e8b20637f012842e8e1cc90",
+    "Woow_podman_omnigent_package": "fa10bbb585e2150f9758fd20a884e579e27df017",
+    "Woow_podman_opendesign": "ba19a59e73a866f7a4d13bc7f1eb3216009f8e3f",
+    "Woow_podman_vpn_headscale_package": "de57cc5981714872ed82b4d3c2119d6b32bb9f74",
+    "Woow_podman_code_server_package": "e7dbbea1a184dc61289f89af29d3228d3dae9fe1",
+    "Woow_cloudflare_tunnel_webgui": "e6226c53db2c3684a9cfd39efb1aa7d45f75faf9",
+    "Woow_podman__mcp_server": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e",
+    "Woow_podman_woowtechbot": "74aea20ac0301042566ccd0ebc314510711fe0ad",
+    "Woow_podman_mcp_edge": "988662a51e66468558e99a7db1b56c87d23cdb0a",
+    "Woow_podman_hc_watchdog": "f232c9fe6d15df524cf4c3e938f4fe393cb36f33"
+  },
+  "images": {
+    "696695300a3c18a324c07ecb41f220e8c470302148b0378770cf5c70e6458ea0": {
+      "id": "sha256:696695300a3c18a324c07ecb41f220e8c470302148b0378770cf5c70e6458ea0",
+      "manifest_digest": "sha256:5aea7cc516b419e3526f47dd1531be31a56a046cfe44754d94f9383e13e2ee99",
+      "source_reference": "docker.io/nginxinc/nginx-unprivileged@sha256:5aea7cc516b419e3526f47dd1531be31a56a046cfe44754d94f9383e13e2ee99",
+      "tags": [
+        "docker.io/nginxinc/nginx-unprivileged:1.29.3-alpine"
+      ],
+      "reference": "docker.io/nginxinc/nginx-unprivileged@sha256:f7d0d0f2ebc0486dc110278672b9073f7fd641e58376b112b0c8865cf36d2e36",
+      "private_material": false,
+      "size": 54273323,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/nextcloud-gateway:696695300a3c"
+    },
+    "d01b1c14c9b18f78ee1c681fcdde44f47d1eaa359c304fda003832f7ea5295bf": {
+      "id": "sha256:d01b1c14c9b18f78ee1c681fcdde44f47d1eaa359c304fda003832f7ea5295bf",
+      "manifest_digest": "sha256:a934b44fa43bd4bafbb395ff73663b3d9ad872bcca84979887a2dba251c5f5ea",
+      "source_reference": "localhost/woow-cf-tunnel:1.2.1-e6226c53db2c",
+      "tags": [
+        "localhost/woow-cf-tunnel:1.2.1-e6226c53db2c"
+      ],
+      "reference": "localhost/woow-release/woow-cf-tunnel:d01b1c14c9b1",
+      "private_material": true,
+      "size": 238143332,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/woow-cf-tunnel:d01b1c14c9b1"
+    },
+    "7999790230ec6267ae55b82ab0e8d725add734658d15a8ec7a139a6d4087b0a1": {
+      "id": "sha256:7999790230ec6267ae55b82ab0e8d725add734658d15a8ec7a139a6d4087b0a1",
+      "manifest_digest": "sha256:fe8b6a0f1b90863cb784cc8a4d69ba33783ee7b87d6322bf975a59511905370d",
+      "source_reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:fe8b6a0f1b90863cb784cc8a4d69ba33783ee7b87d6322bf975a59511905370d",
+      "tags": [],
+      "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:6767978e529235af52bdac11c85588176e1f52edda2f9876a65f5ded4cb735e3",
+      "private_material": false,
+      "size": 5622535626,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/code-server:7999790230ec"
+    },
+    "f2417c4508bcc2db5c8d184dc46760a81c36652f1cbb74f06a6da898b706f0ce": {
+      "id": "sha256:f2417c4508bcc2db5c8d184dc46760a81c36652f1cbb74f06a6da898b706f0ce",
+      "manifest_digest": "sha256:8f0e2200f999ee60ca485e6c0901f9d480062578bde5eee37faeb0237df101aa",
+      "source_reference": "sha256:f2417c4508bcc2db5c8d184dc46760a81c36652f1cbb74f06a6da898b706f0ce",
+      "tags": [
+        "localhost/woow-emqx-mcp-admin:paas-48f394d-podman.3"
+      ],
+      "reference": "localhost/woow-release/emqx-mcp-admin:f2417c4508bc",
+      "private_material": true,
+      "size": 286753754,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/emqx-mcp-admin:f2417c4508bc"
+    },
+    "0b4481f9ad05b6c6632825f093988d120006d61cb300001753cd8e27c41a0a7f": {
+      "id": "sha256:0b4481f9ad05b6c6632825f093988d120006d61cb300001753cd8e27c41a0a7f",
+      "manifest_digest": "sha256:efb2951fc20cbd3468d6a83c8149665804aecce810db658bc471a781799828c9",
+      "source_reference": "localhost/woow-headplane:0.7.1-woow2",
+      "tags": [
+        "localhost/woow-headplane:0.7.1-woow2"
+      ],
+      "reference": "localhost/woow-release/headplane:0b4481f9ad05",
+      "private_material": true,
+      "size": 353883373,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/headplane:0b4481f9ad05"
+    },
+    "a5f7b9715dea9116f435ff7892e6925895d1c92d4a265cc02eff1a2abadb227d": {
+      "id": "sha256:a5f7b9715dea9116f435ff7892e6925895d1c92d4a265cc02eff1a2abadb227d",
+      "manifest_digest": "sha256:96eff74b1ee96b0d0e3064cd55ba4ba7e546128026643d1a4fe2bdf98c20d806",
+      "source_reference": "localhost/woow-headscale:0.29.4-r1",
+      "tags": [
+        "localhost/woow-headscale:0.29.4-r1"
+      ],
+      "reference": "localhost/woow-release/headscale:a5f7b9715dea",
+      "private_material": true,
+      "size": 130568818,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/headscale:a5f7b9715dea"
+    },
+    "47ce8258a10e28ce4b4498588c25ef77ae328f4c56cbe3e8d5dcf4f6d8019997": {
+      "id": "sha256:47ce8258a10e28ce4b4498588c25ef77ae328f4c56cbe3e8d5dcf4f6d8019997",
+      "manifest_digest": "sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0",
+      "source_reference": "docker.io/nginxinc/nginx-unprivileged@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0",
+      "tags": [],
+      "reference": "docker.io/nginxinc/nginx-unprivileged@sha256:28d91bdce70ad09025ea901458fdd149259d8e05982ade79d4ef2c0d9470eb48",
+      "private_material": false,
+      "size": 49679675,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/woow-emqx-entrance:47ce8258a10e"
+    },
+    "a9137408e116a5d04e2125cec52ae9281ad80d9f46c18c88e1d19a0dadee7fd1": {
+      "id": "sha256:a9137408e116a5d04e2125cec52ae9281ad80d9f46c18c88e1d19a0dadee7fd1",
+      "manifest_digest": "sha256:785301afa18b0d20c133fd88081f081dbf2e2be63cff1eb55eda6c4c038ec307",
+      "source_reference": "sha256:a9137408e116a5d04e2125cec52ae9281ad80d9f46c18c88e1d19a0dadee7fd1",
+      "tags": [
+        "localhost/woow-headscale-mcp-admin:0.1.7-podman.2"
+      ],
+      "reference": "localhost/woow-release/headscale-mcp-admin:a9137408e116",
+      "private_material": true,
+      "size": 305003114,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/headscale-mcp-admin:a9137408e116"
+    },
+    "206ed87b377f66687e39c659957efd85a5c99c2e60b58af7ecb313e8792b2aff": {
+      "id": "sha256:206ed87b377f66687e39c659957efd85a5c99c2e60b58af7ecb313e8792b2aff",
+      "manifest_digest": "sha256:187e588f6c4efe3b29cd3eea9fcd768a1afa7342319e3cee9aeb5af6a9cf64fd",
+      "source_reference": "docker.io/ngrok/ngrok@sha256:4147f33ead67712d642fde29af4a9e258d7a937ef97be146397b7e2a2e8e8dd1",
+      "tags": [
+        "docker.io/ngrok/ngrok:3.39.11-alpine"
+      ],
+      "reference": "docker.io/ngrok/ngrok@sha256:4147f33ead67712d642fde29af4a9e258d7a937ef97be146397b7e2a2e8e8dd1",
+      "private_material": false,
+      "size": 41723117,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/headscale-ngrok:206ed87b377f"
+    },
+    "16e26f58248cd7efd9b27d80afaabaaaf513ca1ed1489e15084a9609eeafe252": {
+      "id": "sha256:16e26f58248cd7efd9b27d80afaabaaaf513ca1ed1489e15084a9609eeafe252",
+      "manifest_digest": "sha256:7bd5c5a21c0b8e04c63cf94228ce687132b3258983aee379c1fff19dc4b4d634",
+      "source_reference": "localhost/woow-hermes-agent:v0.23.6-woow2",
+      "tags": [
+        "localhost/woow-hermes-agent:v0.23.6-woow2"
+      ],
+      "reference": "localhost/woow-release/hermes-agent:16e26f58248c",
+      "private_material": true,
+      "size": 3390295994,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/hermes-agent:16e26f58248c"
+    },
+    "3c7423a94aa04f6ac5b2ccb1c691bef376571aac04c22f41ab3ddd77bfcb8bd9": {
+      "id": "sha256:3c7423a94aa04f6ac5b2ccb1c691bef376571aac04c22f41ab3ddd77bfcb8bd9",
+      "manifest_digest": "sha256:f0d5243b5252a827bcffdb2c79e2f80d7a380d3e474da567334d4048f2868876",
+      "source_reference": "sha256:3c7423a94aa04f6ac5b2ccb1c691bef376571aac04c22f41ab3ddd77bfcb8bd9",
+      "tags": [
+        "localhost/woow-hermes-mcp-admin:paas-48f394d-podman.3"
+      ],
+      "reference": "localhost/woow-release/hermes-mcp-admin:3c7423a94aa0",
+      "private_material": true,
+      "size": 240074835,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/hermes-mcp-admin:3c7423a94aa0"
+    },
+    "40710ae201396ad27dfd01526815d5ad83c83850e7cb16dce9f0012da66f4689": {
+      "id": "sha256:40710ae201396ad27dfd01526815d5ad83c83850e7cb16dce9f0012da66f4689",
+      "manifest_digest": "sha256:9b1d34adbce1dd07ee6e94b4a2cf698884b89bd44a6c9c12f5da8f3acbfe4957",
+      "source_reference": "docker.io/library/postgres@sha256:9b1d34adbce1dd07ee6e94b4a2cf698884b89bd44a6c9c12f5da8f3acbfe4957",
+      "tags": [],
+      "reference": "docker.io/library/postgres@sha256:c9d304da25223a60a3b3c5ec77b599c59f4a6088950ee612fdb5115d713d100d",
+      "private_material": false,
+      "size": 451847664,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/hermes-postgresql:40710ae20139"
+    },
+    "5509c0097c6064aa8a3b1df58f1d950e67090fffa6678ae8f3f1dc2385f12deb": {
+      "id": "sha256:5509c0097c6064aa8a3b1df58f1d950e67090fffa6678ae8f3f1dc2385f12deb",
+      "manifest_digest": "sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf",
+      "source_reference": "docker.io/library/redis@sha256:ff02b58f971e7d7d156a1267e283fcbbeee91773b6aa36c49dac28ecfe28eadf",
+      "tags": [],
+      "reference": "docker.io/library/redis@sha256:1db42ccef14898aa29bae778452d567534b59c107129cbc1163fb552de184d3c",
+      "private_material": false,
+      "size": 39903584,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/hermes-redis:5509c0097c60"
+    },
+    "44655d1475918e2fcc8733eb23f9e0e9bee0e5aba51c3c1bd068bc33436dc04f": {
+      "id": "sha256:44655d1475918e2fcc8733eb23f9e0e9bee0e5aba51c3c1bd068bc33436dc04f",
+      "manifest_digest": "sha256:24ab8d734ae825e18a3ae991efad787e0448c49bdcffb3d0159de28866d6d94d",
+      "source_reference": "localhost/woowtech/ha-preinstalled:2026.9.1-r7",
+      "tags": [
+        "localhost/woowtech/ha-preinstalled:2026.9.1-r7"
+      ],
+      "reference": "localhost/woow-release/homeassistant:44655d147591",
+      "private_material": true,
+      "size": 2791259894,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/homeassistant:44655d147591"
+    },
+    "a0e4feb33520b3ea1924c246914c84edcce3cf5bebb31855bc8dfff4aad451bc": {
+      "id": "sha256:a0e4feb33520b3ea1924c246914c84edcce3cf5bebb31855bc8dfff4aad451bc",
+      "manifest_digest": "sha256:54232d0d3e7dff5a54759469d2753399270412b4c30c55b31750a4595e4cb236",
+      "source_reference": "ghcr.io/matter-js/matterjs-server:1.4.0",
+      "tags": [
+        "ghcr.io/matter-js/matterjs-server:1.4.0"
+      ],
+      "reference": "ghcr.io/matter-js/matterjs-server@sha256:1b8e824d9b6c8afed012fd7047ece1f924778c257afc2e5e56435a51a914664a",
+      "private_material": false,
+      "size": 530392106,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/homeassistant-matter:a0e4feb33520"
+    },
+    "4e0c053e23a218a0050dc3116cb846c42646242fef8215ef3bad868b60855d9a": {
+      "id": "sha256:4e0c053e23a218a0050dc3116cb846c42646242fef8215ef3bad868b60855d9a",
+      "manifest_digest": "sha256:4a62769399d210cf601fc199fc8424084f148b2a377d233ad7b642a0af119618",
+      "source_reference": "sha256:4e0c053e23a218a0050dc3116cb846c42646242fef8215ef3bad868b60855d9a",
+      "tags": [
+        "localhost/woow-k8s-mcp-admin:paas-48f394d-podman.3"
+      ],
+      "reference": "localhost/woow-release/k8s-mcp-admin:4e0c053e23a2",
+      "private_material": true,
+      "size": 285610732,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/k8s-mcp-admin:4e0c053e23a2"
+    },
+    "a1421c9593f117faebb60452b0371dd943b8d87214edca062ddcf2a686cc9a0c": {
+      "id": "sha256:a1421c9593f117faebb60452b0371dd943b8d87214edca062ddcf2a686cc9a0c",
+      "manifest_digest": "sha256:69eed1313b7e6ac86a8a975408dc48df0c64e51720f01fcf7baf996dd538f2ef",
+      "source_reference": "localhost/woow-litellm:1.104.0-0.3.22-r1",
+      "tags": [
+        "localhost/woow-litellm:1.104.0-0.3.22-r1"
+      ],
+      "reference": "localhost/woow-release/litellm:a1421c9593f1",
+      "private_material": true,
+      "size": 2083571795,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/litellm:a1421c9593f1"
+    },
+    "0e54c6c21b261a815252bc5053537382dcabe4d40eafc18de58e4cba0dbfd43a": {
+      "id": "sha256:0e54c6c21b261a815252bc5053537382dcabe4d40eafc18de58e4cba0dbfd43a",
+      "manifest_digest": "sha256:a1aeff1a520dfae6ee3b341c4d274f63574849d0e6829464ac833e66af56e3b5",
+      "source_reference": "sha256:0e54c6c21b261a815252bc5053537382dcabe4d40eafc18de58e4cba0dbfd43a",
+      "tags": [
+        "localhost/woow-litellm-mcp-admin:paas-48f394d-podman.3"
+      ],
+      "reference": "localhost/woow-release/litellm-mcp-admin:0e54c6c21b26",
+      "private_material": true,
+      "size": 286723588,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/litellm-mcp-admin:0e54c6c21b26"
+    },
+    "094ecc9ca4ea66931822a93f1d814e059deda57f355d9416fa72f85170871cb7": {
+      "id": "sha256:094ecc9ca4ea66931822a93f1d814e059deda57f355d9416fa72f85170871cb7",
+      "manifest_digest": "sha256:bc2701f9a79f9248bcb18743bc9b2c732d9a1d16737ca44a8f577752fc43b61f",
+      "source_reference": "docker.io/library/postgres@sha256:bc2701f9a79f9248bcb18743bc9b2c732d9a1d16737ca44a8f577752fc43b61f",
+      "tags": [],
+      "reference": "docker.io/library/postgres@sha256:d680ba94a0b8e53652a59432dd9af9a84cf5029b4c8501f509bcd1e8f4587f6c",
+      "private_material": false,
+      "size": 298672308,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/litellm-postgres:094ecc9ca4ea"
+    },
+    "c8d7cd6bf08e1837180b767d77903889e0f3f022accda90579f5e99ca2a2bdfb": {
+      "id": "sha256:c8d7cd6bf08e1837180b767d77903889e0f3f022accda90579f5e99ca2a2bdfb",
+      "manifest_digest": "sha256:dd580fe1ab6e99e85bc66f2acf8bc8c5e9409fbe61b2e2803c5024403ef52833",
+      "source_reference": "docker.io/n8nio/n8n:2.43.6",
+      "tags": [
+        "docker.io/n8nio/n8n:2.43.6"
+      ],
+      "reference": "docker.io/n8nio/n8n@sha256:371dd463f02e8c35a4bc5aaf9855fc4cfec1babab97e5a02a1e31923a2ec8f5a",
+      "private_material": false,
+      "size": 1196313626,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/n8n:c8d7cd6bf08e"
+    },
+    "8c665b8366e16e6dd1cc7b78283630f3eb96d288af7c5ec5ccd4ed5015f10517": {
+      "id": "sha256:8c665b8366e16e6dd1cc7b78283630f3eb96d288af7c5ec5ccd4ed5015f10517",
+      "manifest_digest": "sha256:d7f1f940f3000768331b97ca0d38713724d21b9ad87e4086490296ee73132afd",
+      "source_reference": "sha256:8c665b8366e16e6dd1cc7b78283630f3eb96d288af7c5ec5ccd4ed5015f10517",
+      "tags": [
+        "localhost/woow-n8n-mcp-admin:paas-48f394d-podman.3"
+      ],
+      "reference": "localhost/woow-release/n8n-mcp-admin:8c665b8366e1",
+      "private_material": true,
+      "size": 534169099,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/n8n-mcp-admin:8c665b8366e1"
+    },
+    "4278d7b1e3deb3193ddc803158f6532963f059fc25a2eefaee4b5a9e71741873": {
+      "id": "sha256:4278d7b1e3deb3193ddc803158f6532963f059fc25a2eefaee4b5a9e71741873",
+      "manifest_digest": "sha256:aa6cb33cf4c19c765cefcf48d96176258800870a9a1e930ad126200f9d825139",
+      "source_reference": "docker.io/library/postgres:16.15-alpine",
+      "tags": [
+        "docker.io/library/postgres:16.15-alpine",
+        "docker.io/library/postgres:16.15-alpine3.24"
+      ],
+      "reference": "docker.io/library/postgres@sha256:ac838714b7d794185a866e5a6b479b954e7d8a070568aa0acac6fe07c3070bf5",
+      "private_material": false,
+      "size": 297148291,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/n8n-postgres:4278d7b1e3de"
+    },
+    "28c5a510d7624e5ce079d2204e4d8421bc96ced83ebc2e1717d6ee33a0ccc1bb": {
+      "id": "sha256:28c5a510d7624e5ce079d2204e4d8421bc96ced83ebc2e1717d6ee33a0ccc1bb",
+      "manifest_digest": "sha256:3168a82b29b3a8ec9acbe876d9e654b3333dfd630b257f6cc2bc81fc5f93b2bf",
+      "source_reference": "docker.io/n8nio/runners:2.43.6",
+      "tags": [
+        "docker.io/n8nio/runners:2.43.6"
+      ],
+      "reference": "docker.io/n8nio/runners@sha256:f9e0b2826586dcb2c56ebf4ab437b0636aef829c5d161091e86618a0ff61dc45",
+      "private_material": false,
+      "size": 606346427,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/n8n-runners:28c5a510d762"
+    },
+    "650ff8153447d257696648bc63a77522cf6e760145be45ce65a408a918229915": {
+      "id": "sha256:650ff8153447d257696648bc63a77522cf6e760145be45ce65a408a918229915",
+      "manifest_digest": "sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a",
+      "source_reference": "docker.io/valkey/valkey:8.1.11-alpine",
+      "tags": [
+        "docker.io/valkey/valkey:8.1.11-alpine"
+      ],
+      "reference": "docker.io/valkey/valkey@sha256:ac81eb0a7b37e054000af8fdd5e6c3eb17249caa71eba79c003a145e518415e5",
+      "private_material": false,
+      "size": 42874374,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/n8n-valkey:650ff8153447"
+    },
+    "e80170f48ac2534abd0960be4838dbe9fcdc498da924a62f2436cd470dab4165": {
+      "id": "sha256:e80170f48ac2534abd0960be4838dbe9fcdc498da924a62f2436cd470dab4165",
+      "manifest_digest": "sha256:7036ec01d8e3792977ccd9eec3ee10e03e17f9154e5a350aa17999381b6f02c0",
+      "source_reference": "localhost/woow-nextcloud:35.0.1-office2",
+      "tags": [
+        "localhost/woow-nextcloud:35.0.1-office2"
+      ],
+      "reference": "localhost/woow-release/nextcloud-app:e80170f48ac2",
+      "private_material": true,
+      "size": 1969012061,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/nextcloud-app:e80170f48ac2"
+    },
+    "9b05db12a35460fff0587e009f9326e414a53e9484555547f96d214a2ba98ef7": {
+      "id": "sha256:9b05db12a35460fff0587e009f9326e414a53e9484555547f96d214a2ba98ef7",
+      "manifest_digest": "sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b",
+      "source_reference": "docker.io/pgvector/pgvector:0.8.6-pg16",
+      "tags": [
+        "docker.io/pgvector/pgvector:0.8.6-pg16"
+      ],
+      "reference": "docker.io/pgvector/pgvector@sha256:eac621400b7b7ff52493883e41e930e3d104695fea5b68cc0c42370cf7880067",
+      "private_material": false,
+      "size": 446255297,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/nextcloud-db:9b05db12a354"
+    },
+    "dc65820917e80dafed6cdf523ad49cb41af3c96cb91aae2b60d792b0636bd0b5": {
+      "id": "sha256:dc65820917e80dafed6cdf523ad49cb41af3c96cb91aae2b60d792b0636bd0b5",
+      "manifest_digest": "sha256:40b0ec328079f6012ca50280999d0fdb3e77ffe3e4865d24fed55df3dd135e5e",
+      "source_reference": "sha256:dc65820917e80dafed6cdf523ad49cb41af3c96cb91aae2b60d792b0636bd0b5",
+      "tags": [
+        "localhost/woow-nextcloud-mcp-admin:paas-48f394d-podman.3"
+      ],
+      "reference": "localhost/woow-release/nextcloud-mcp-admin:dc65820917e8",
+      "private_material": true,
+      "size": 288493078,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/nextcloud-mcp-admin:dc65820917e8"
+    },
+    "a35ff1de149aeae0b1c9ecc83ab9406bd14a788cd61284e95b88b602df4a6ba3": {
+      "id": "sha256:a35ff1de149aeae0b1c9ecc83ab9406bd14a788cd61284e95b88b602df4a6ba3",
+      "manifest_digest": "sha256:4e983196eb9878f339cc506c38c21f1cc3473bca3d6de883c5de08f9c0cc3a6c",
+      "source_reference": "docker.io/collabora/code:26.04.4.2.1",
+      "tags": [
+        "docker.io/collabora/code:26.04.4.2.1"
+      ],
+      "reference": "docker.io/collabora/code@sha256:b1845bd69719363b8cb9e93c71b1b22baaceacb45bcdd83b130e31ee6edaf6f0",
+      "private_material": false,
+      "size": 1329397778,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/nextcloud-office:a35ff1de149a"
+    },
+    "d1e21a26915a35a6eb5d820018cd55adfcda02e02f7d629e1f42df397d5494ad": {
+      "id": "sha256:d1e21a26915a35a6eb5d820018cd55adfcda02e02f7d629e1f42df397d5494ad",
+      "manifest_digest": "sha256:ef216d85ec44f4fdf7c0e6df2d1757a4734ed32fbb278cabd3181b5a27353b79",
+      "source_reference": "docker.io/library/redis:8.10.1-alpine",
+      "tags": [
+        "docker.io/library/redis:8.10.1-alpine"
+      ],
+      "reference": "docker.io/library/redis@sha256:de4d18872bf67ad0bd62224a712263975ca1d53b9b1d0d5d076082e7fa887890",
+      "private_material": false,
+      "size": 119464062,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/nextcloud-redis:d1e21a26915a"
+    },
+    "f7abef8104b3dc31f5d97c19c645c0470970ad939fba8de7f2c7a4ab7d4a3dd2": {
+      "id": "sha256:f7abef8104b3dc31f5d97c19c645c0470970ad939fba8de7f2c7a4ab7d4a3dd2",
+      "manifest_digest": "sha256:e9506233a6cd3ea4af9535bf0f85486b817b51c751fdb5da61615f18bc57b64a",
+      "source_reference": "sha256:f7abef8104b3dc31f5d97c19c645c0470970ad939fba8de7f2c7a4ab7d4a3dd2",
+      "tags": [
+        "localhost/woow-odoo-mcp-admin:paas-48f394d-podman.5"
+      ],
+      "reference": "localhost/woow-release/odoo-mcp-admin:f7abef8104b3",
+      "private_material": true,
+      "size": 256047046,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/odoo-mcp-admin:f7abef8104b3"
+    },
+    "f4fb9dc1e3414351413f12e560cf47fecd19f17fba5392edff7e941b7c025fc1": {
+      "id": "sha256:f4fb9dc1e3414351413f12e560cf47fecd19f17fba5392edff7e941b7c025fc1",
+      "manifest_digest": "sha256:dbd1fed8882043f45bf759e8f7c73092505ef0afef7a23a93b177e6f7c2c840f",
+      "source_reference": "jcr-prod.woowtech.io/woow-paas-docker-local/paas-postgres@sha256:dbd1fed8882043f45bf759e8f7c73092505ef0afef7a23a93b177e6f7c2c840f",
+      "tags": [
+        "jcr-prod.woowtech.io/woow-paas-docker-local/paas-postgres:17.11-20260928.1549"
+      ],
+      "reference": "localhost/woow-release/odoo18-db:f4fb9dc1e341",
+      "private_material": true,
+      "size": 449342302,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/odoo18-db:f4fb9dc1e341"
+    },
+    "dd0982f37ae8628bbe146004058c6e7fcb5ed54c5cefe0a0901bab79a703c0fe": {
+      "id": "sha256:dd0982f37ae8628bbe146004058c6e7fcb5ed54c5cefe0a0901bab79a703c0fe",
+      "manifest_digest": "sha256:f259166adad7e28138fb1a5fccb993cd6831b110ae316424162e5baf5227b5a1",
+      "source_reference": "localhost/woow-odoo-tenant-ha@sha256:f259166adad7e28138fb1a5fccb993cd6831b110ae316424162e5baf5227b5a1",
+      "tags": [
+        "localhost/woow-odoo-tenant-ha:20261101.1152-51856b0"
+      ],
+      "reference": "localhost/woow-release/odoo18-web:dd0982f37ae8",
+      "private_material": true,
+      "size": 2220085953,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/odoo18-web:dd0982f37ae8"
+    },
+    "68794c7302df51c24539009635483e9300ff00e353192d7b7bb656ddf1eef373": {
+      "id": "sha256:68794c7302df51c24539009635483e9300ff00e353192d7b7bb656ddf1eef373",
+      "manifest_digest": "sha256:3527326c9d59db10a55488dd406570163892150f7e34a1ce32266f652d33ea47",
+      "source_reference": "localhost/woow-omnigent-runner:0.21.0-5",
+      "tags": [
+        "localhost/woow-omnigent-runner:0.21.0-2",
+        "localhost/woow-omnigent-runner:0.21.0-5"
+      ],
+      "reference": "localhost/woow-release/omnigent-runner:68794c7302df",
+      "private_material": true,
+      "size": 1294341817,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/omnigent-runner:68794c7302df"
+    },
+    "3d27c7778f148460928e4781ad3dae68027e4feaff80e6bcf99103e5652d702e": {
+      "id": "sha256:3d27c7778f148460928e4781ad3dae68027e4feaff80e6bcf99103e5652d702e",
+      "manifest_digest": "sha256:7627b7a4dff2c16cbec16e8b0198b04078cbc0c4f102e44fcdd1b6e77d919f8e",
+      "source_reference": "ghcr.io/woowtech/omnigent-server-kubernetes@sha256:7627b7a4dff2c16cbec16e8b0198b04078cbc0c4f102e44fcdd1b6e77d919f8e",
+      "tags": [],
+      "reference": "ghcr.io/woowtech/omnigent-server-kubernetes@sha256:9e0d67b47e46569cb2ad908536fba0ee7e69c825deabae69cc2aa2b3d369bd97",
+      "private_material": false,
+      "size": 851912363,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/omnigent-server:3d27c7778f14"
+    },
+    "67752f3fadde2d9bfb702a1ed8e4e2a265a95d497415d53deed554119f65ade7": {
+      "id": "sha256:67752f3fadde2d9bfb702a1ed8e4e2a265a95d497415d53deed554119f65ade7",
+      "manifest_digest": "sha256:3ca4521fe5cb2a29eb894abc4651b0eddaa40935ffa803144ce63f472b56458d",
+      "source_reference": "localhost/woow-open-design:4.3.1",
+      "tags": [
+        "localhost/woow-open-design:4.3.1"
+      ],
+      "reference": "localhost/woow-release/open-design:67752f3fadde",
+      "private_material": true,
+      "size": 6924332416,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/open-design:67752f3fadde"
+    },
+    "1ae82dcc4a34bcd976195b3c4c5a6b7e569505527a1e2a28c2101e032159a5c7": {
+      "id": "sha256:1ae82dcc4a34bcd976195b3c4c5a6b7e569505527a1e2a28c2101e032159a5c7",
+      "manifest_digest": "sha256:dc5069ad14f19660b141b21236140b91656bf89bbc3e2417c70ae650cd66104c",
+      "source_reference": "docker.io/library/nginx@sha256:dc5069ad14f19660b141b21236140b91656bf89bbc3e2417c70ae650cd66104c",
+      "tags": [],
+      "reference": "docker.io/library/nginx@sha256:862dc06c359bfe5d3211e4106269f040d261e269e58ebf17060d8328c45067c0",
+      "private_material": false,
+      "size": 69816873,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/open-design-nginx:1ae82dcc4a34"
+    },
+    "3a5033503e4b7a364477b9f897f59497f6ee23bb71d4376b8c8743e079e25207": {
+      "id": "sha256:3a5033503e4b7a364477b9f897f59497f6ee23bb71d4376b8c8743e079e25207",
+      "manifest_digest": "sha256:2b15bad053397e5bcf67b18943d669aecb932785e0520dd8394e2a974e1de4d9",
+      "source_reference": "sha256:3a5033503e4b7a364477b9f897f59497f6ee23bb71d4376b8c8743e079e25207",
+      "tags": [
+        "localhost/woow-opendesign-mcp-admin:paas-48f394d-podman.3"
+      ],
+      "reference": "localhost/woow-release/opendesign-mcp-admin:3a5033503e4b",
+      "private_material": true,
+      "size": 425683640,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/opendesign-mcp-admin:3a5033503e4b"
+    },
+    "3f60addfad2bfc6c09400aa48cfbc1b2b2aab04fb6a64d6392c016e02d7fb57b": {
+      "id": "sha256:3f60addfad2bfc6c09400aa48cfbc1b2b2aab04fb6a64d6392c016e02d7fb57b",
+      "manifest_digest": "sha256:35b46f7aa7a0d51f3959e4344221ac5ec7f948b03e43099286b6c40a07bb393b",
+      "source_reference": "docker.io/emqx/emqx@sha256:35b46f7aa7a0d51f3959e4344221ac5ec7f948b03e43099286b6c40a07bb393b",
+      "tags": [],
+      "reference": "docker.io/emqx/emqx@sha256:8b92a101d1a1642a191507b9133c46aad095bb64300dba1770108a2c7261b11a",
+      "private_material": false,
+      "size": 244323323,
+      "archive_format": "docker-archive",
+      "deployment_reference": "localhost/woow-release/woow-emqx:3f60addfad2b"
+    },
+    "d7a4b1a4ed6d63beaa548cc964177e428f3d2bc80dac7ff06feadc8060a02a1d": {
+      "id": "sha256:d7a4b1a4ed6d63beaa548cc964177e428f3d2bc80dac7ff06feadc8060a02a1d",
+      "manifest_digest": "sha256:b6b190fcb1d36c082e99f74b91cb5cc33f9b9fc007773501900d18a7ee88f1eb",
+      "source_reference": "sha256:d7a4b1a4ed6d63beaa548cc964177e428f3d2bc80dac7ff06feadc8060a02a1d",
+      "tags": [
+        "localhost/woowtechbot-podman:0.1.7-rc.31-2"
+      ],
+      "reference": "localhost/woow-release/woowtechbot:d7a4b1a4ed6d",
+      "private_material": true,
+      "size": 8696844198,
+      "archive_format": "oci-archive",
+      "deployment_reference": "localhost/woow-release/woowtechbot:d7a4b1a4ed6d"
+    }
+  },
+  "containers": {
+    "apporo-cockpit-pwa": {
+      "image_id": "696695300a3c18a324c07ecb41f220e8c470302148b0378770cf5c70e6458ea0",
+      "image": "localhost/woow-release/nextcloud-gateway:696695300a3c"
+    },
+    "apporo-cockpit-tunnel": {
+      "image_id": "d01b1c14c9b18f78ee1c681fcdde44f47d1eaa359c304fda003832f7ea5295bf",
+      "image": "localhost/woow-release/woow-cf-tunnel:d01b1c14c9b1"
+    },
+    "code-server": {
+      "image_id": "7999790230ec6267ae55b82ab0e8d725add734658d15a8ec7a139a6d4087b0a1",
+      "image": "localhost/woow-release/code-server:7999790230ec"
+    },
+    "emqx-mcp-admin": {
+      "image_id": "f2417c4508bcc2db5c8d184dc46760a81c36652f1cbb74f06a6da898b706f0ce",
+      "image": "localhost/woow-release/emqx-mcp-admin:f2417c4508bc"
+    },
+    "headplane": {
+      "image_id": "0b4481f9ad05b6c6632825f093988d120006d61cb300001753cd8e27c41a0a7f",
+      "image": "localhost/woow-release/headplane:0b4481f9ad05"
+    },
+    "headscale": {
+      "image_id": "a5f7b9715dea9116f435ff7892e6925895d1c92d4a265cc02eff1a2abadb227d",
+      "image": "localhost/woow-release/headscale:a5f7b9715dea"
+    },
+    "headscale-entrance": {
+      "image_id": "47ce8258a10e28ce4b4498588c25ef77ae328f4c56cbe3e8d5dcf4f6d8019997",
+      "image": "localhost/woow-release/woow-emqx-entrance:47ce8258a10e"
+    },
+    "headscale-mcp-admin": {
+      "image_id": "a9137408e116a5d04e2125cec52ae9281ad80d9f46c18c88e1d19a0dadee7fd1",
+      "image": "localhost/woow-release/headscale-mcp-admin:a9137408e116"
+    },
+    "headscale-ngrok": {
+      "image_id": "206ed87b377f66687e39c659957efd85a5c99c2e60b58af7ecb313e8792b2aff",
+      "image": "localhost/woow-release/headscale-ngrok:206ed87b377f"
+    },
+    "hermes-agent": {
+      "image_id": "16e26f58248cd7efd9b27d80afaabaaaf513ca1ed1489e15084a9609eeafe252",
+      "image": "localhost/woow-release/hermes-agent:16e26f58248c"
+    },
+    "hermes-mcp-admin": {
+      "image_id": "3c7423a94aa04f6ac5b2ccb1c691bef376571aac04c22f41ab3ddd77bfcb8bd9",
+      "image": "localhost/woow-release/hermes-mcp-admin:3c7423a94aa0"
+    },
+    "hermes-postgresql": {
+      "image_id": "40710ae201396ad27dfd01526815d5ad83c83850e7cb16dce9f0012da66f4689",
+      "image": "localhost/woow-release/hermes-postgresql:40710ae20139"
+    },
+    "hermes-redis": {
+      "image_id": "5509c0097c6064aa8a3b1df58f1d950e67090fffa6678ae8f3f1dc2385f12deb",
+      "image": "localhost/woow-release/hermes-redis:5509c0097c60"
+    },
+    "homeassistant": {
+      "image_id": "44655d1475918e2fcc8733eb23f9e0e9bee0e5aba51c3c1bd068bc33436dc04f",
+      "image": "localhost/woow-release/homeassistant:44655d147591"
+    },
+    "homeassistant-matter": {
+      "image_id": "a0e4feb33520b3ea1924c246914c84edcce3cf5bebb31855bc8dfff4aad451bc",
+      "image": "localhost/woow-release/homeassistant-matter:a0e4feb33520"
+    },
+    "homeassistant-mcp": {
+      "image_id": "44655d1475918e2fcc8733eb23f9e0e9bee0e5aba51c3c1bd068bc33436dc04f",
+      "image": "localhost/woow-release/homeassistant:44655d147591"
+    },
+    "k8s-mcp-admin": {
+      "image_id": "4e0c053e23a218a0050dc3116cb846c42646242fef8215ef3bad868b60855d9a",
+      "image": "localhost/woow-release/k8s-mcp-admin:4e0c053e23a2"
+    },
+    "litellm": {
+      "image_id": "a1421c9593f117faebb60452b0371dd943b8d87214edca062ddcf2a686cc9a0c",
+      "image": "localhost/woow-release/litellm:a1421c9593f1"
+    },
+    "litellm-mcp-admin": {
+      "image_id": "0e54c6c21b261a815252bc5053537382dcabe4d40eafc18de58e4cba0dbfd43a",
+      "image": "localhost/woow-release/litellm-mcp-admin:0e54c6c21b26"
+    },
+    "litellm-postgres": {
+      "image_id": "094ecc9ca4ea66931822a93f1d814e059deda57f355d9416fa72f85170871cb7",
+      "image": "localhost/woow-release/litellm-postgres:094ecc9ca4ea"
+    },
+    "n8n": {
+      "image_id": "c8d7cd6bf08e1837180b767d77903889e0f3f022accda90579f5e99ca2a2bdfb",
+      "image": "localhost/woow-release/n8n:c8d7cd6bf08e"
+    },
+    "n8n-mcp-admin": {
+      "image_id": "8c665b8366e16e6dd1cc7b78283630f3eb96d288af7c5ec5ccd4ed5015f10517",
+      "image": "localhost/woow-release/n8n-mcp-admin:8c665b8366e1"
+    },
+    "n8n-postgres": {
+      "image_id": "4278d7b1e3deb3193ddc803158f6532963f059fc25a2eefaee4b5a9e71741873",
+      "image": "localhost/woow-release/n8n-postgres:4278d7b1e3de"
+    },
+    "n8n-runners": {
+      "image_id": "28c5a510d7624e5ce079d2204e4d8421bc96ced83ebc2e1717d6ee33a0ccc1bb",
+      "image": "localhost/woow-release/n8n-runners:28c5a510d762"
+    },
+    "n8n-valkey": {
+      "image_id": "650ff8153447d257696648bc63a77522cf6e760145be45ce65a408a918229915",
+      "image": "localhost/woow-release/n8n-valkey:650ff8153447"
+    },
+    "n8n-webhook": {
+      "image_id": "c8d7cd6bf08e1837180b767d77903889e0f3f022accda90579f5e99ca2a2bdfb",
+      "image": "localhost/woow-release/n8n:c8d7cd6bf08e"
+    },
+    "n8n-worker": {
+      "image_id": "c8d7cd6bf08e1837180b767d77903889e0f3f022accda90579f5e99ca2a2bdfb",
+      "image": "localhost/woow-release/n8n:c8d7cd6bf08e"
+    },
+    "n8n-worker-runners": {
+      "image_id": "28c5a510d7624e5ce079d2204e4d8421bc96ced83ebc2e1717d6ee33a0ccc1bb",
+      "image": "localhost/woow-release/n8n-runners:28c5a510d762"
+    },
+    "nextcloud-app": {
+      "image_id": "e80170f48ac2534abd0960be4838dbe9fcdc498da924a62f2436cd470dab4165",
+      "image": "localhost/woow-release/nextcloud-app:e80170f48ac2"
+    },
+    "nextcloud-db": {
+      "image_id": "9b05db12a35460fff0587e009f9326e414a53e9484555547f96d214a2ba98ef7",
+      "image": "localhost/woow-release/nextcloud-db:9b05db12a354"
+    },
+    "nextcloud-gateway": {
+      "image_id": "696695300a3c18a324c07ecb41f220e8c470302148b0378770cf5c70e6458ea0",
+      "image": "localhost/woow-release/nextcloud-gateway:696695300a3c"
+    },
+    "nextcloud-mcp-admin": {
+      "image_id": "dc65820917e80dafed6cdf523ad49cb41af3c96cb91aae2b60d792b0636bd0b5",
+      "image": "localhost/woow-release/nextcloud-mcp-admin:dc65820917e8"
+    },
+    "nextcloud-office": {
+      "image_id": "a35ff1de149aeae0b1c9ecc83ab9406bd14a788cd61284e95b88b602df4a6ba3",
+      "image": "localhost/woow-release/nextcloud-office:a35ff1de149a"
+    },
+    "nextcloud-redis": {
+      "image_id": "d1e21a26915a35a6eb5d820018cd55adfcda02e02f7d629e1f42df397d5494ad",
+      "image": "localhost/woow-release/nextcloud-redis:d1e21a26915a"
+    },
+    "odoo-mcp-admin": {
+      "image_id": "f7abef8104b3dc31f5d97c19c645c0470970ad939fba8de7f2c7a4ab7d4a3dd2",
+      "image": "localhost/woow-release/odoo-mcp-admin:f7abef8104b3"
+    },
+    "odoo18-db": {
+      "image_id": "f4fb9dc1e3414351413f12e560cf47fecd19f17fba5392edff7e941b7c025fc1",
+      "image": "localhost/woow-release/odoo18-db:f4fb9dc1e341"
+    },
+    "odoo18-gateway": {
+      "image_id": "47ce8258a10e28ce4b4498588c25ef77ae328f4c56cbe3e8d5dcf4f6d8019997",
+      "image": "localhost/woow-release/woow-emqx-entrance:47ce8258a10e"
+    },
+    "odoo18-web": {
+      "image_id": "dd0982f37ae8628bbe146004058c6e7fcb5ed54c5cefe0a0901bab79a703c0fe",
+      "image": "localhost/woow-release/odoo18-web:dd0982f37ae8"
+    },
+    "omnigent-postgres": {
+      "image_id": "4278d7b1e3deb3193ddc803158f6532963f059fc25a2eefaee4b5a9e71741873",
+      "image": "localhost/woow-release/n8n-postgres:4278d7b1e3de"
+    },
+    "omnigent-runner": {
+      "image_id": "68794c7302df51c24539009635483e9300ff00e353192d7b7bb656ddf1eef373",
+      "image": "localhost/woow-release/omnigent-runner:68794c7302df"
+    },
+    "omnigent-server": {
+      "image_id": "3d27c7778f148460928e4781ad3dae68027e4feaff80e6bcf99103e5652d702e",
+      "image": "localhost/woow-release/omnigent-server:3d27c7778f14"
+    },
+    "open-design": {
+      "image_id": "67752f3fadde2d9bfb702a1ed8e4e2a265a95d497415d53deed554119f65ade7",
+      "image": "localhost/woow-release/open-design:67752f3fadde"
+    },
+    "open-design-mcp": {
+      "image_id": "67752f3fadde2d9bfb702a1ed8e4e2a265a95d497415d53deed554119f65ade7",
+      "image": "localhost/woow-release/open-design:67752f3fadde"
+    },
+    "open-design-nginx": {
+      "image_id": "1ae82dcc4a34bcd976195b3c4c5a6b7e569505527a1e2a28c2101e032159a5c7",
+      "image": "localhost/woow-release/open-design-nginx:1ae82dcc4a34"
+    },
+    "open-design-terminal": {
+      "image_id": "67752f3fadde2d9bfb702a1ed8e4e2a265a95d497415d53deed554119f65ade7",
+      "image": "localhost/woow-release/open-design:67752f3fadde"
+    },
+    "opendesign-mcp-admin": {
+      "image_id": "3a5033503e4b7a364477b9f897f59497f6ee23bb71d4376b8c8743e079e25207",
+      "image": "localhost/woow-release/opendesign-mcp-admin:3a5033503e4b"
+    },
+    "woow-cf-tunnel": {
+      "image_id": "d01b1c14c9b18f78ee1c681fcdde44f47d1eaa359c304fda003832f7ea5295bf",
+      "image": "localhost/woow-release/woow-cf-tunnel:d01b1c14c9b1"
+    },
+    "woow-cockpit-pwa": {
+      "image_id": "696695300a3c18a324c07ecb41f220e8c470302148b0378770cf5c70e6458ea0",
+      "image": "localhost/woow-release/nextcloud-gateway:696695300a3c"
+    },
+    "woow-emqx": {
+      "image_id": "3f60addfad2bfc6c09400aa48cfbc1b2b2aab04fb6a64d6392c016e02d7fb57b",
+      "image": "localhost/woow-release/woow-emqx:3f60addfad2b"
+    },
+    "woow-emqx-entrance": {
+      "image_id": "47ce8258a10e28ce4b4498588c25ef77ae328f4c56cbe3e8d5dcf4f6d8019997",
+      "image": "localhost/woow-release/woow-emqx-entrance:47ce8258a10e"
+    },
+    "woow-mcp-edge": {
+      "image_id": "696695300a3c18a324c07ecb41f220e8c470302148b0378770cf5c70e6458ea0",
+      "image": "localhost/woow-release/nextcloud-gateway:696695300a3c"
+    },
+    "woowtechbot": {
+      "image_id": "d7a4b1a4ed6d63beaa548cc964177e428f3d2bc80dac7ff06feadc8060a02a1d",
+      "image": "localhost/woow-release/woowtechbot:d7a4b1a4ed6d"
+    }
+  },
+  "external_authorizations": [
+    "model-providers",
+    "cloudflare-paas",
+    "ngrok",
+    "vpn-node-enrollment",
+    "external-kubernetes",
+    "google-antigravity",
+    "woowtechbot-internal-only"
+  ],
+  "platform_packages": {
+    "aardvark-dns": "1.4.0-5",
+    "cockpit": "362-1~bpo24.04.1",
+    "cockpit-bridge": "362-1~bpo24.04.1",
+    "cockpit-networkmanager": "362-1~bpo24.04.1",
+    "cockpit-packagekit": "362-1~bpo24.04.1",
+    "cockpit-podman": "124-1~bpo24.04.1",
+    "cockpit-storaged": "362-1~bpo24.04.1",
+    "cockpit-system": "362-1~bpo24.04.1",
+    "cockpit-ws": "362-1~bpo24.04.1",
+    "netavark": "1.4.0-4",
+    "podman": "4.9.3+ds1-1ubuntu0.2"
+  },
+  "mcp_provenance": {
+    "emqx-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T041007Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    },
+    "headscale-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T040948Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    },
+    "hermes-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T041025Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    },
+    "k8s-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T041306Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    },
+    "litellm-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T041154Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    },
+    "n8n-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T041041Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    },
+    "nextcloud-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T041214Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    },
+    "odoo-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-b17fa3d7e4b4-20261203T021506Z",
+      "org.opencontainers.image.revision": "b17fa3d7e4b4695bc72a2303e959de62b1142411"
+    },
+    "opendesign-mcp-admin": {
+      "io.woowtech.canonical-source": "48f394d6fbce3c38a22b75f06e51ec208f230d91",
+      "io.woowtech.release-build": "local-a63ba8574a8d-20261118T041243Z",
+      "org.opencontainers.image.revision": "a63ba8574a8d329877fc0c68bc1c19f2330ce62e"
+    }
+  },
+  "native_assets": {
+    "piweb": {
+      "url": "https://github.com/WOOWTECH/Woow_native_os_pi_agent/releases/download/v0.2.27/piweb-0.25.0-linux-x64.tar.gz",
+      "sha256": "7deeedcded8191584122eb9f3c759b986425c94b30cab0a23775b4d02559f264"
+    }
+  }
+}

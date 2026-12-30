@@ -31,7 +31,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
-LOCK=$ROOT/distribution/releases/2026.12.29-rc1/lock.json
+LOCK=$ROOT/distribution/releases/2026.12.30-rc1/lock.json
 OUT=${RUNNER_TEMP:?}/fresh-out
 WORK=$RUNNER_TEMP/mask-check # generated values and the inner collect run: private, never uploaded
 mkdir -p "$OUT/logs" "$WORK/expected" "$WORK/inner"

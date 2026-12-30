@@ -101,9 +101,10 @@ output if it is found; `capture.py verify` searches again on the finished file.
 | 3 | Split the install into image build and first boot | Tools in this directory; to be proven on the build machine |
 | 4 | Produce the image and flash a second N100 | Waiting for phases 2 and 3; follow the acceptance checklist |
 
-`woow-release.py` installs release `2026.12.29-rc1`
-([its README](../releases/2026.12.29-rc1/README.md); it differs from `2026.12.27-rc1` only in the
-Cockpit, EMQX and Nextcloud commits). Tailscale, RustDesk and
+`woow-release.py` installs release `2026.12.30-rc1`
+([its README](../releases/2026.12.30-rc1/README.md); it differs from `2026.12.29-rc1` only in the
+Headscale, LiteLLM and n8n commits and the LiteLLM image, and `2026.12.29-rc1` differs from
+`2026.12.27-rc1` only in the Cockpit, EMQX and Nextcloud commits). Tailscale, RustDesk and
 Node.js 20 are vendor packages pinned in that release's `provenance.json`
 (steps `remote-tailscale`, `remote-rustdesk`, `vendor-nodejs`). `build.py`
 refuses a release build while any step is still marked `pending-new-lock`;
@@ -257,9 +258,10 @@ Replace the values in angle brackets. The service account in the examples is `wo
 ## Image materials on build day
 
 The build loads the private images of the release from authorized archives (`--materials`, default
-`/mnt/materials/images`). For lock 2026.12.29-rc1 that is 21 images: 33.45 GB (31.2 GiB)
-uncompressed, measured on the reference machine on 2026-12-30 (the sum of the image sizes; every
-archive carries all layers of its image). The archives are zstd level 3; two sample images compressed
+`/mnt/materials/images`). For lock 2026.12.30-rc1 that is 21 images: 33.45 GB (31.2 GiB)
+uncompressed, measured on the reference machine on 2026-12-30 for lock 2026.12.29-rc1 (the sum of the
+image sizes; every archive carries all layers of its image; 2026.12.30-rc1 replaces only the LiteLLM
+image, 1,535 bytes larger). The archives are zstd level 3; two sample images compressed
 to 31 to 33 percent, so expect roughly 10 to 15 GB of archives. The reference machine has about 18 GB
 free and must keep 12 GB, so it can never stage the set on its own disk: use one of the two streaming
 modes of `distribution/installer/export-materials.py`. Both stream `podman save | zstd` straight to the
