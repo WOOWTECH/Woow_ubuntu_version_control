@@ -1,0 +1,52 @@
+name: Headscale update rehearsal (de57cc5 -> 34b3f55, way back, half-way failure)
+# On a clean GitHub-hosted Ubuntu 24.04 runner: install Woow_podman_vpn_headscale_package at
+# de57cc598171, write data, upgrade to main 34b3f5503d9f with the package's own scripts/upgrade.sh
+# (pinned DERP map, package-dir rollback), the nightly cold backup with DNS blocked, the way back
+# with the old checkout's scripts/install.sh, and a half-way failure with the automatic rollback.
+# Public sources only, throwaway credentials masked, artifacts hold logs and JSON only (7 days).
+on:
+  push:
+    branches: [hs46-rehearsal-20261231]
+    paths:
+      - '.github/workflows/hs46.yml'
+      - 'distribution/ci/hs46/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: hs46-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  headscale:
+    name: headscale-upgrade
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      max-parallel: 2
+      matrix:
+        pkg: [headscale-upgrade]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a clean rootless Podman host (linger, systemd --user, Quadlet)
+        run: bash distribution/ci/fresh-install/prepare-runner.sh normal
+      - name: Install de57cc5, data, upgrade, nightly backup with DNS down, way back, half-way failure
+        run: bash distribution/ci/hs46/run.sh
+      - name: Mask generated credentials, scrub and print the logs
+        if: always()
+        run: bash distribution/ci/fresh-install/collect.sh headscale-upgrade
+      - name: Result
+        if: always()
+        run: python3 -I -c 'import json, os; print(json.dumps(json.load(open(os.environ["RUNNER_TEMP"] + "/fresh-out/result.json")), indent=1))' || true
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hs46-headscale-upgrade
+          path: ${{ runner.temp }}/fresh-out/
+          retention-days: 7
+          if-no-files-found: warn

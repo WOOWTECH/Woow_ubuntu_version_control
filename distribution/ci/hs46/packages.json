@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "release": "2026.12.29-rc1",
+  "lock": "distribution/releases/2026.12.29-rc1/lock.json",
+  "runner_packages": {
+    "netavark": "1.4.0-4",
+    "aardvark-dns": "1.4.0-5",
+    "note": "Same as fresh-install/wave1/packages.json."
+  },
+  "note": "Headscale update rehearsal (2026-12-31): from de57cc598171 (what the reference machine runs, release lock 2026.12.30-rc1) to main 34b3f5503d9f (PR #20 rollback puts package-dir back, PR #21 pinned DERP map). The 2026.12.29-rc1 lock is used only to seed the entrance image by digest (same pin in both commits).",
+  "packages": {
+    "headscale-upgrade": {
+      "repo": "Woow_podman_vpn_headscale_package",
+      "from": "de57cc5981714872ed82b4d3c2119d6b32bb9f74",
+      "commit": {"source": "fixed", "sha": "34b3f5503d9f16797bf9bafca5dac6ba7201dd73", "ref": "main 34b3f5503d9f (PR #21 merge)"},
+      "recipe": "headscale",
+      "seed": ["headscale-entrance"],
+      "upgrade": ["scripts/upgrade.sh"],
+      "expect_changed": ["config/headscale/config.yaml", "config/headscale/derp.yaml"],
+      "wave1": {
+        "render": "headscale",
+        "probes": [
+          {"name": "headscale", "url": "http://127.0.0.1:28080/health"},
+          {"name": "headplane-entrance", "url": "http://127.0.0.1:23000/healthz-upstream"}
+        ]
+      }
+    }
+  }
+}
