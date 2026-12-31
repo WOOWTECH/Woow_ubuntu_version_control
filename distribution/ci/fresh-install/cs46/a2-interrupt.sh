@@ -78,8 +78,18 @@ podman images -a --format '{{.ID}}' | sort -u >"$RUNNER_TEMP/cs46-images-after.t
 used=$(podman ps -a --format '{{.ImageID}}' | cut -c1-12 | sort -u)
 mapfile -t new < <(comm -13 "$OUT/cs46-images-before.txt" "$RUNNER_TEMP/cs46-images-after.txt")
 echo "new image IDs: ${#new[@]}"
-podman images -a --filter dangling=true --format '{{.ID}} {{.CreatedAt}}'
-for pass in 1 2 3; do # children first: an image with dependent children is refused, try again
+# An interrupted podman build leaves its working containers (status "Storage", podman ps --external);
+# they hold the half-built images. Remove the ones that did not exist before the upgrade first.
+podman ps -a --external --format '{{.ID}} {{.Status}}' | awk '$2 == "Storage" {print $1}' | sort -u >"$RUNNER_TEMP/cs46-ext-after.txt"
+mapfile -t ext < <(comm -13 "$OUT/cs46-ext-before.txt" "$RUNNER_TEMP/cs46-ext-after.txt")
+echo "build working containers left by the interrupted build: ${#ext[@]} (before the upgrade: $(grep -c . "$OUT/cs46-ext-before.txt" || true))"
+for id in "${ext[@]}"; do
+  if podman rm "$id" >/dev/null 2>&1; then echo "podman rm $id: ok"
+  elif podman rm -f "$id" >/dev/null 2>&1; then echo "podman rm $id failed; podman rm -f $id: ok"
+  else echo "could not remove build container $id"; fi
+done
+mark after-a2-5-containers
+for pass in 1 2 3 4 5; do # children first: an image with dependent children is refused, try again
   for id in "${new[@]}"; do
     podman image exists "$id" || continue
     if grep -qx "${id:0:12}" <<<"$used"; then echo "keep $id (in use)"; continue; fi
@@ -89,8 +99,7 @@ done
 left=0
 for id in "${new[@]}"; do podman image exists "$id" && left=$((left + 1)); done
 echo "new image IDs left: $left"
-echo "build containers (podman ps -a --external) after: $(podman ps -a --external --format '{{.ID}} {{.Image}} {{.Status}}' | grep -cv '^$' || true)"
-podman ps -a --external --format '{{.ID}} {{.Names}} {{.Status}}' | head -n 5
+podman ps -a --external --format '{{.ID}} {{.Status}}' | awk '$2 == "Storage"' | wc -l | sed 's/^/build working containers left: /'
 mark after-a2-5
 echo "failed user units after 35 s: $(failed_units)"
 python3 -I "$H/cs46/store-facts.py" >"$OUT/cs46-store-end.json"

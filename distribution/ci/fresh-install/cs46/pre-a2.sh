@@ -15,4 +15,5 @@ image_of >"$OUT/cs46-old-image.txt"
 echo "old image in use: $(cat "$OUT/cs46-old-image.txt")"
 if podman image exists localhost/woow-code-server:4.139.1-15; then echo 'the release tag must be missing here' >&2; exit 1; fi
 podman images -a --format '{{.ID}}' | sort -u >"$OUT/cs46-images-before.txt"
+podman ps -a --external --format '{{.ID}} {{.Status}}' | awk '$2 == "Storage" {print $1}' | sort -u >"$OUT/cs46-ext-before.txt"
 mark before-upgrade
