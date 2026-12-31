@@ -222,7 +222,9 @@ probes_start upgrade
 step upgrade yes bash -c 'cd "$1" && exec bash scripts/upgrade.sh' _ "$B"
 probes_stop upgrade
 disk after-upgrade
-step upgrade-restart-count yes bash -c 'echo "NRestarts delta during upgrade: $(($2 - $1))"; (($2 - $1 == 0))' _ "$r0" "$(nrestarts)"
+# the cold backup stops the unit, which resets systemd's NRestarts: after the upgrade it must be 0
+# (an exit loop after the restart would count up from there)
+step upgrade-restart-count yes bash -c 'echo "NRestarts before $1, after the upgrade $2"; (($2 == 0))' _ "$r0" "$(nrestarts)"
 step upgrade-writes no bash -c 'du -sk "$1" "$HOME/.local/share/woow-backups/headscale" "$HOME/.local/state/woow-quadlet/headscale" 2>/dev/null | sed "s#$HOME#~#"' _ "$B"
 step upgrade-changed-line yes grep -E 'changed: ' "$LOGS/upgrade.log"
 step upgrade-smoke yes bash "$B/tests/smoke.sh"
@@ -250,8 +252,8 @@ night() {
   wait_health 60 || rc=1
   sleep 25
   curl -fsS -m 2 -o /dev/null http://127.0.0.1:28080/health && echo "still healthy 25 s later" || rc=1
-  echo "NRestarts delta with DNS blocked: $(($(nrestarts) - before))"
-  (($(nrestarts) - before == 0)) || rc=1
+  echo "NRestarts before $before, after the backup with DNS blocked: $(nrestarts) (reset by the stop; must be 0)"
+  (($(nrestarts) == 0)) || rc=1
   if journalctl --user -u headscale.service --since '-90s' --no-pager -o cat | grep -q 'getting DERPMap'; then echo "getting DERPMap error seen"; rc=1; fi
   dns_block off
   return "$rc"
