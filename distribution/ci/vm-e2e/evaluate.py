@@ -673,7 +673,7 @@ def evaluate(folder, commit=None, stage=1):
         down = [n for n in wanted if n not in containers2 or not container_healthy(containers2[n])]
         c.ok('I1', 'Services return', http2.get('cockpit') == 200 and http2.get('pi-web') == 200 and
              http2.get('cockpit-pwa') == 200 and not down, 'device',
-             f"http {http2}; user units {users2}; containers not up and healthy: {down or 'none'} of {len(wanted)}; "
+             f"http {http2}; user units {users2}; {containers_summary(down, len(wanted))}; "
              f"settled {boot2.get('settled')}")
         fb2 = boot2.get('first_boot') or {}
         unit2 = fb2.get('woow-first-boot.service') or {}
@@ -1138,6 +1138,23 @@ def container_healthy(container):
     return container.get('state') == 'running' and '(unhealthy)' not in status and '(starting)' not in status
 
 
+def containers_summary(down, total, where=''):
+    """Container part of a row detail, worded so it cannot be read the wrong way round: either all of them are up
+    and healthy, or the ones that are not are named. down is a list of names (one boot) or a mapping from a boot
+    label to its list of names; the count is of distinct containers, never of per-boot entries, so it never exceeds
+    total."""
+    noun = 'container' if total == 1 else 'containers'
+    per_boot = isinstance(down, dict)
+    groups = [(label, list(names)) for label, names in down.items() if names] if per_boot else (
+        [('', list(down))] if down else [])
+    if not groups:
+        return f"{'the 1 container' if total == 1 else f'all {total} containers'} up and healthy{where}"
+    distinct = len(dict.fromkeys(n for _, names in groups for n in names))
+    listed = '; '.join(f"{label}: {', '.join(names)}" if label else ', '.join(names) for label, names in groups)
+    return (f"containers not up and healthy: {listed} ({distinct} of {total} {noun} down"
+            f"{' on at least one boot' if per_boot else ''})")
+
+
 def package_row(c, ident, title, app, spec, boot1, boot2):
     """H3, H4, H13 in stage 2: the package's own smoke test on the device, and its containers on both boots."""
     _, _, names, browser = spec
@@ -1149,15 +1166,16 @@ def package_row(c, ident, title, app, spec, boot1, boot2):
     lines = ((smoke.get('checks') or {}).get(app) or '').splitlines()
     fails = [line for line in lines if re.match(r'(FAIL|not ok)\b', line)]
     warnings = [line for line in lines if line.startswith('WARN')]
-    down = []
+    down = {}
     for boot, report in (('boot 1', boot1), ('boot 2', boot2)):
         containers = {x['name']: x for x in ((report or {}).get('facts') or {}).get('containers') or []}
-        down += [f'{n} ({boot})' for n in names if n not in containers or not container_healthy(containers[n])]
-    good = code == 0 and not down
+        down[boot] = [n for n in names if n not in containers or not container_healthy(containers[n])]
+    good = code == 0 and not any(down.values())
     c.add(ident, title, 'partial' if good else 'fail', 'device',
           f"smoke.py --apps {app}: exit {code}, {len(lines) - len(fails) - len(warnings)} PASS, {len(fails)} FAIL, "
           f"{len(warnings)} WARN" + (f" ({'; '.join((fails + warnings)[:5])})" if fails or warnings else '')
-          + f"; containers not up and healthy: {', '.join(down) or 'none'} of {len(names)} on two boots; {browser}")
+          + f"; {containers_summary(down, len(names), ' on both boots')}; still needs a person (why the row is partial, "
+          f"not pass): {browser}")
 
 
 def remote_access(c, boot1, build, dyn1, release):
