@@ -388,7 +388,8 @@ class Stage2Test(unittest.TestCase):
             self.assertIn('need a browser', rows['H4']['detail'])
             self.assertIn('all 7 containers up and healthy on both boots', rows['H4']['detail'])
             self.assertIn('still needs a person', rows['H4']['detail'])
-            self.assertIn('all 1 containers up and healthy on both boots', rows['H13']['detail'])
+            self.assertIn('the 1 container up and healthy on both boots', rows['H13']['detail'])
+            self.assertNotIn('all 1 containers', rows['H13']['detail'])
             self.assertEqual(rows['G5']['result'], 'partial')
             self.assertEqual(rows['F7']['result'], 'partial')  # the entry points of private-image apps are not asked
             self.assertIn('outside its CI scope): http-entry-points (ha, nextcloud, odoo, litellm)', rows['F7']['detail'])
@@ -418,7 +419,8 @@ class Stage2Test(unittest.TestCase):
             self.assertEqual(rows['H4']['result'], 'fail')
             self.assertIn('FAIL GET /healthz', rows['H4']['detail'])
             self.assertEqual(rows['H13']['result'], 'fail')
-            self.assertIn('code-server (boot 2)', rows['H13']['detail'])
+            self.assertIn('containers not up and healthy: boot 2: code-server (1 of 1 container down on at least one boot)',
+                          rows['H13']['detail'])
             self.assertEqual(rows['I1']['result'], 'fail')
             self.assertEqual(rows['H3']['result'], 'partial')
 
@@ -431,12 +433,40 @@ class Stage2Test(unittest.TestCase):
             boot2.write_text(json.dumps(data2))
             _, rows = self.rows(folder)
             self.assertEqual(rows['H4']['result'], 'fail')
-            self.assertIn('containers not up and healthy: n8n-worker (boot 2) (1 of 7)',
+            self.assertIn('containers not up and healthy: boot 2: n8n-worker (1 of 7 containers down on at least one boot)',
                           rows['H4']['detail'])
             self.assertNotIn('all 7 containers', rows['H4']['detail'])
             self.assertEqual(rows['I1']['result'], 'fail')
-            self.assertIn("containers not up and healthy: n8n-worker (1 of", rows['I1']['detail'])
+            self.assertRegex(rows['I1']['detail'], r'containers not up and healthy: n8n-worker \(1 of \d+ containers down\)')
             self.assertEqual(rows['H13']['result'], 'partial')
+
+    def test_a_container_down_on_both_boots_is_counted_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            for boot in ('boot1', 'boot2'):
+                path = Path(folder) / f'device/{boot}/device.json'
+                data = json.loads(path.read_text())
+                data['facts']['containers'] = [c for c in data['facts']['containers'] if c['name'] != 'n8n-worker']
+                path.write_text(json.dumps(data))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['H4']['result'], 'fail')
+            self.assertIn('containers not up and healthy: boot 1: n8n-worker; boot 2: n8n-worker '
+                          '(1 of 7 containers down on at least one boot)', rows['H4']['detail'])
+
+    def test_containers_summary_counts_distinct_names_and_minds_the_singular(self):
+        names = [f'c{i}' for i in range(7)]
+        self.assertEqual(evaluate.containers_summary({'boot 1': [], 'boot 2': []}, 7, ' on both boots'),
+                         'all 7 containers up and healthy on both boots')
+        self.assertEqual(evaluate.containers_summary([], 1, ' on both boots'),
+                         'the 1 container up and healthy on both boots')
+        self.assertEqual(evaluate.containers_summary({'boot 1': names, 'boot 2': names}, 7),
+                         'containers not up and healthy: boot 1: ' + ', '.join(names) + '; boot 2: '
+                         + ', '.join(names) + ' (7 of 7 containers down on at least one boot)')
+        self.assertEqual(evaluate.containers_summary({'boot 1': ['a'], 'boot 2': ['b']}, 7),
+                         'containers not up and healthy: boot 1: a; boot 2: b (2 of 7 containers down on at least one boot)')
+        self.assertEqual(evaluate.containers_summary(['a'], 1), 'containers not up and healthy: a (1 of 1 container down)')
+        self.assertEqual(evaluate.containers_summary(['a', 'b'], 8),
+                         'containers not up and healthy: a, b (2 of 8 containers down)')
 
     def test_an_entry_point_of_a_stage2_package_is_not_excused(self):
         def entry_points(data):
