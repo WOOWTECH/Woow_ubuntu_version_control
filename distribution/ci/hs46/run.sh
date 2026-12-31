@@ -10,7 +10,7 @@
 #      a pre-auth key (informational); the DERP map headscale serves (fetched from the URL)
 #   3. reproduction: DNS blocked, restart headscale (de57cc5) -> exit loop (informational)
 #   4. upgrade with checkout B's scripts/upgrade.sh, outage probes, df delta; then data, the
-#      DERP map served (must equal step 2: same regions, names, nodes, ports), offline render of B
+#      DERP map served (must equal step 2 on region ids, region names, node names, host names, ports) and the pinned file, offline render of B
 #      == installed and changed-vs-A == exactly config.yaml + derp.yaml
 #   5. the 04:30 case: DNS blocked, checkout B's scripts/backup.sh (cold: stops and starts the stack);
 #      headscale must answer again with no restart loop
@@ -100,30 +100,14 @@ dns_probe() { # true when a container on headscale-net resolves the DERP map hos
   timeout 20 podman run --rm --pull never --network headscale-net --entrypoint getent \
     localhost/woow-headscale:0.29.4-r1 hosts controlplane.tailscale.com >/dev/null 2>&1
 }
-derp_summary() { # derp_summary <out.json>: regions served by /debug/derp (no addresses)
+derp_summary() { # derp_summary <out.json>: the map served by /debug/derp (see derp.py)
   local pid
   pid=$(podman inspect -f '{{.State.Pid}}' headscale) || return 1
-  podman unshare nsenter -t "$pid" -n curl -fsS -m 10 -H 'Accept: application/json' http://127.0.0.1:9090/debug/derp >"$PRIV/derp.json" || return 1
-  python3 -I - "$PRIV/derp.json" "$1" <<'EOF'
-import json, sys
-d = json.load(open(sys.argv[1]))
-regs = d.get('regions') or d.get('Regions') or {}
-out = []
-for k, r in regs.items():
-    nodes = r.get('nodes') or r.get('Nodes') or []
-    out.append({'id': int(k), 'code': r.get('region_code') or r.get('RegionCode'),
-                'name': r.get('region_name') or r.get('RegionName'),
-                'nodes': sorted([{'name': n.get('name') or n.get('Name'), 'hostname': n.get('hostname') or n.get('HostName'),
-                                  'derp_port': n.get('derp_port', n.get('DERPPort', 0)), 'stun_port': n.get('stun_port', n.get('STUNPort', 0))}
-                                 for n in nodes], key=lambda n: n['name'] or '')})
-out.sort(key=lambda r: r['id'])
-json.dump(out, open(sys.argv[2], 'w'), indent=1, sort_keys=True)
-print(f'regions served: {len(out)}, nodes: {sum(len(r["nodes"]) for r in out)}')
-raise SystemExit(0 if len(out) >= 10 else 1)
-EOF
+  podman unshare nsenter -t "$pid" -n curl -fsS -m 10 -H 'Accept: application/json' http://127.0.0.1:9090/debug/derp >"${1%.json}.raw.json" || return 1
+  python3 -I "$HERE/derp.py" summary "${1%.json}.raw.json" "$1"
 }
 derp_same() { # derp_same <a.json> <b.json>
-  if cmp -s "$1" "$2"; then echo "DERP map served: identical regions, names, nodes and ports"; return 0; fi
+  if cmp -s "$1" "$2"; then echo "DERP map served: identical region ids, region names, node names, host names and ports (the fields /debug/derp exposes)"; return 0; fi
   diff "$1" "$2" | head -40
   return 1
 }
@@ -218,12 +202,14 @@ checks_from() { # checks_from <phase>: everything that must hold when de57cc5 ru
 # ---- 4. upgrade from checkout B -------------------------------------------------------------------
 disk before-upgrade
 r0=$(nrestarts)
+up_since=$(date '+%Y-%m-%d %H:%M:%S')
 probes_start upgrade
 step upgrade yes bash -c 'cd "$1" && exec bash scripts/upgrade.sh' _ "$B"
 probes_stop upgrade
 disk after-upgrade
 # the cold backup stops the unit, which resets systemd's NRestarts: after the upgrade it must be 0
-# (an exit loop after the restart would count up from there)
+# (an exit loop after the restart would count up from there); read again 60 s later below
+t_up=$(date +%s)
 step upgrade-restart-count yes bash -c 'echo "NRestarts before $1, after the upgrade $2"; (($2 == 0))' _ "$r0" "$(nrestarts)"
 step upgrade-writes no bash -c 'du -sk "$1" "$HOME/.local/share/woow-backups/headscale" "$HOME/.local/state/woow-quadlet/headscale" 2>/dev/null | sed "s#$HOME#~#"' _ "$B"
 step upgrade-changed-line yes grep -E 'changed: ' "$LOGS/upgrade.log"
@@ -238,6 +224,10 @@ step upgrade-render yes python3 -I "$FI/wave1/render-check.py" "$APP" "$B" "$B" 
 step upgrade-derp-config yes bash -c 'sed -n "/^derp:/,/^[a-z]/p" "$1/config.yaml"; grep -qx "  urls: \[\]" "$1/config.yaml" && grep -qx "    - /etc/headscale/derp.yaml" "$1/config.yaml" && cmp -s "$1/derp.yaml" "$2/config/templates/headscale/derp.yaml"' _ "$HSCFG" "$B"
 step upgrade-derp-served yes derp_summary "$OUT/derp-upgrade.json"
 step upgrade-derp-same yes derp_same "$OUT/derp-from.json" "$OUT/derp-upgrade.json"
+step upgrade-derp-served-vs-file yes python3 -I "$HERE/derp.py" pinned "$OUT/derp-upgrade.json" "$HSCFG/derp.yaml"
+# every field (region codes, addresses, coordinates) of the installed file vs the live map (drift: informational)
+step upgrade-derp-file-vs-live no python3 -I "$B/scripts/derp-map-pin.py" --check --pinned "$HSCFG/derp.yaml"
+step upgrade-restart-count-60s yes bash -c 'w=$(($1 + 60 - $(date +%s))); ((w > 0)) && sleep "$w"; n=$(systemctl --user show -p NRestarts --value headscale.service); echo "NRestarts 60 s after the upgrade: $n"; (( n == 0 )) || exit 1; if journalctl --user -u headscale.service --since "$2" --no-pager -o cat | grep -q "getting DERPMap"; then echo "getting DERPMap error since the upgrade"; exit 1; fi; echo "no getting DERPMap line since the upgrade"' _ "$t_up" "$up_since"
 step upgrade-package-dir yes bash -c 'test "$(cat "$HOME/.config/headscale/package-dir")" = "$1"' _ "$B"
 step upgrade-state-vs-from no python3 -I "$RB/state-check.py" compare "$APP" "$A" "$PRIV/from-state.json" "$OUT/state-after-upgrade.json"
 
