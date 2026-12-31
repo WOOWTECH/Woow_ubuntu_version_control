@@ -1,0 +1,103 @@
+name: code-server way-back rehearsal (upgrade from the hand-edited unit, way back B and A2, df deltas)
+# Rehearsal of the way back of the code-server update (4.139.1-8 hand-edited unit -> 4.139.1-15 and back) on clean
+# GitHub-hosted Ubuntu 24.04 runners: the package installed at the release lock commit and put into the hand-edited
+# state, then (B) the real upgrade path followed by the manual way back from upgrade.sh's snapshot and the data restore,
+# and (A2) the upgrade interrupted during the image build followed by the A2 steps (fresh-install harness, entry list
+# cs46/packages.json). Outage windows of /healthz and free space of / are measured (data).
+# Public sources only, throwaway credentials masked by collect.sh, artifacts hold logs and JSON results only (7 days).
+on:
+  push:
+    branches: [cs46-rehearsal-20261231]
+    paths:
+      - '.github/workflows/cs46-rehearsal.yml'
+      - 'distribution/ci/fresh-install/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FRESH_PACKAGES_FILE: distribution/ci/fresh-install/cs46/packages.json
+defaults:
+  run:
+    shell: bash # bash -eo pipefail: a failing command in a pipe fails the step
+concurrency:
+  group: cs46-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      experiments: ${{ steps.plan.outputs.experiments }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        name: Select the packages to run
+        run: python3 distribution/ci/fresh-install/plan.py --only "$(grep -v '^#' distribution/ci/fresh-install/cs46/run.txt | paste -sd, -)" | tee -a "$GITHUB_OUTPUT"
+
+  install:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      PKG: ${{ matrix.id }}
+      JOB_NAME: ${{ matrix.name }}
+      DISK: ${{ matrix.disk }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare a clean rootless Podman host (linger, systemd --user, Quadlet)
+        run: bash distribution/ci/fresh-install/prepare-runner.sh "$DISK"
+      - name: Install the package at its pinned commit and run its smoke checks
+        run: bash distribution/ci/fresh-install/run-package.sh "$PKG"
+      - name: Minimal real checks (units, containers, image IDs, ports, health URLs)
+        if: always()
+        run: python3 -I distribution/ci/fresh-install/checks.py --package "$PKG"
+      - name: Mask generated credentials, scrub and print the logs
+        if: always()
+        run: bash distribution/ci/fresh-install/collect.sh "$PKG"
+      - name: Keep the results (logs and JSON only)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cs46-${{ matrix.name }}
+          path: ${{ runner.temp }}/fresh-out/
+          retention-days: 7
+          if-no-files-found: warn
+
+  summary:
+    needs: [plan, install]
+    if: always() && needs.plan.outputs.count != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cs46-*
+          path: ${{ runner.temp }}/results
+      - name: Summary table (fails when a job did not pass or left no result)
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: python3 -I distribution/ci/fresh-install/summarize.py "$RUNNER_TEMP/results" "$RUN_URL" "$MATRIX"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cs46-summary
+          path: |
+            ${{ runner.temp }}/results/summary.json
+            ${{ runner.temp }}/results/summary.md
+          retention-days: 7

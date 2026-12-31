@@ -333,15 +333,23 @@ if [[ -n $FROM_SHA ]]; then
   upgrade_cmd=()
   while IFS= read -r word; do upgrade_cmd+=("$word"); done < <(spec upgrade | python3 -I -c 'import json, sys; [print(w) for w in json.load(sys.stdin)]')
   ((${#upgrade_cmd[@]})) || { echo "an upgrade_from entry needs an upgrade command list" >&2; exit 2; }
+  export FRESH_HERE=$HERE FRESH_SRC=$SRC FRESH_OUT=$OUT  # for the optional wave1 hooks below
   W1_PRE=$(spec wave1.pre_upgrade)  # optional: a hand edit of a real installation, made before the upgrade
   if [[ -n $W1_PRE ]]; then step wave1-pre-upgrade yes bash "$HERE/$W1_PRE" || exit 1; fi
   [[ -z $W1_APP ]] || wave1_probes_start
-  step install-upgrade yes bash "$SRC/${upgrade_cmd[0]}" "${upgrade_cmd[@]:1}"
+  W1_WRAP=$(spec wave1.upgrade_wrapper)  # optional: a CI script that drives the upgrade (e.g. interrupts it)
+  if [[ -n $W1_WRAP ]]; then
+    step install-upgrade yes bash "$HERE/$W1_WRAP" "$SRC"
+  else
+    step install-upgrade yes bash "$SRC/${upgrade_cmd[0]}" "${upgrade_cmd[@]:1}"
+  fi
   [[ -z $W1_APP ]] || wave1_probes_stop
   # 4. the candidate's own smoke after the upgrade, and the data written in step 2
-  step smoke-after-upgrade yes bash "$SRC/tests/smoke.sh"
-  step data-verify yes python3 -I "$HERE/upgrade-data.py" verify --state "$OUT/upgrade-data.json" --checkout "$SRC"
-  if [[ -n $W1_APP ]]; then
+  #    ("after_upgrade": "skip" when the wrapper went back to the old version on purpose)
+  W1_AFTER=$(spec wave1.after_upgrade)
+  [[ $W1_AFTER == skip ]] || step smoke-after-upgrade yes bash "$SRC/tests/smoke.sh"
+  [[ $W1_AFTER == skip ]] || step data-verify yes python3 -I "$HERE/upgrade-data.py" verify --state "$OUT/upgrade-data.json" --checkout "$SRC"
+  if [[ -n $W1_APP && $W1_AFTER != skip ]]; then
     step wave1-render-candidate yes python3 -I "$HERE/wave1/render-check.py" "$W1_APP" "$SRC" "$SRC" \
       "$OUT/wave1-render-candidate.json" --lock-tree "$W1_LOCK_TREE" \
       --expect-changed "$(spec wave1.expect_changed | python3 -I -c 'import json, sys; print(",".join(json.load(sys.stdin)))')"

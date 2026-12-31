@@ -1,0 +1,123 @@
+{
+ "schema": 1,
+ "release": "2026.12.29-rc1",
+ "lock": "distribution/releases/2026.12.29-rc1/lock.json",
+ "runner_packages": {
+  "netavark": "1.4.0-4",
+  "aardvark-dns": "1.4.0-5",
+  "note": "Installed at exactly these versions by prepare-runner.sh (the job stops on any other). They are the versions the reference machine runs (read-only dpkg-query on 2026-12-27) and the platform finding of the acceptance record depends on them. The lock records only podman under platform_packages; once it records these two, prepare-runner.sh uses the lock's values."
+ },
+ "note": "code-server way-back rehearsal (lane cs46, 2026-12-31): the lock install is put into the reference machine's state (hand-edited unit live, extra env block pre-written), then (B) the plan's real path: pull the public 4.139.1-15 image by digest, scripts/upgrade.sh of main 23b73a360874, then the manual way back from upgrade.sh's snapshot to the hand-edited 4.139.1-8 unit and the optional data restore with restore.sh of a new clone at the lock commit; (A2) the stop condition 'building line': upgrade.sh without the release image, Ctrl-C during the build, then the A2 steps. Free space of / is sampled every second (df deltas, including the per-user keep-id copy of the image that podman system df does not count).",
+ "packages": {
+  "code-server-wayback-b": {
+   "repo": "Woow_podman_code_server_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "23b73a360874ed8b7d333103decc55cbe38b943c",
+    "ref": "main 23b73a360874 (image content = release 4.139.1-15)"
+   },
+   "recipe": "code-server",
+   "http": [
+    {
+     "url": "http://127.0.0.1:18443/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "the locked public image 4.139.1-8 by digest (extra_images) for the lock install; the public release image 4.139.1-15 is pulled by digest and tagged inside the pre-upgrade hook (the plan's step 1), so its df delta is measured",
+   "not_covered": [
+    "Tailscale sidecar (needs a tailnet: external authorization)",
+    "Model provider sign-in for the agents (external authorization)",
+    "The data volume size of the reference machine (the CI volumes are small: the backup size and its time come from the host)"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "extra_images": [
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:fe8b6a0f1b90863cb784cc8a4d69ba33783ee7b87d6322bf975a59511905370d",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-8"
+     ],
+     "why": "the locked public image (4.139.1-8), tagged the way the Quadlet of the lock commit pins it"
+    }
+   ],
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ],
+   "wave1": {
+    "render": "woow-code-server",
+    "expect_changed": [
+     "code-server.container"
+    ],
+    "probes": [
+     {
+      "name": "code-server",
+      "url": "http://127.0.0.1:18443/healthz"
+     }
+    ],
+    "pre_upgrade": "cs46/pre-b.sh",
+    "post_upgrade": "cs46/post-b.sh",
+    "hand_edit": "odcs/cs-hand-edit.sh (as iteration 2 of odcs), then the way back case B and B7 in cs46/post-b.sh"
+   }
+  },
+  "code-server-wayback-a2": {
+   "repo": "Woow_podman_code_server_package",
+   "commit": {
+    "source": "fixed",
+    "sha": "23b73a360874ed8b7d333103decc55cbe38b943c",
+    "ref": "main 23b73a360874 (image content = release 4.139.1-15)"
+   },
+   "recipe": "code-server",
+   "http": [
+    {
+     "url": "http://127.0.0.1:18443/healthz",
+     "expect": [
+      200
+     ]
+    }
+   ],
+   "images": "the locked public image 4.139.1-8 by digest (extra_images); the release tag is missing on purpose, so install.sh starts a build, which a2-interrupt.sh interrupts",
+   "not_covered": [
+    "Tailscale sidecar (needs a tailnet: external authorization)",
+    "Model provider sign-in for the agents (external authorization)"
+   ],
+   "disk": "large",
+   "timeout": 120,
+   "extra_images": [
+    {
+     "reference": "ghcr.io/woowtech/woow-code-server-amd64@sha256:fe8b6a0f1b90863cb784cc8a4d69ba33783ee7b87d6322bf975a59511905370d",
+     "tags": [
+      "localhost/woow-code-server:4.139.1-8"
+     ],
+     "why": "the locked public image (4.139.1-8), tagged the way the Quadlet of the lock commit pins it"
+    }
+   ],
+   "upgrade_from": {
+    "source": "lock"
+   },
+   "upgrade": [
+    "scripts/upgrade.sh"
+   ],
+   "wave1": {
+    "render": "woow-code-server",
+    "expect_changed": [
+     "code-server.container"
+    ],
+    "probes": [
+     {
+      "name": "code-server",
+      "url": "http://127.0.0.1:18443/healthz"
+     }
+    ],
+    "pre_upgrade": "cs46/pre-a2.sh",
+    "upgrade_wrapper": "cs46/a2-interrupt.sh",
+    "after_upgrade": "skip",
+    "hand_edit": "odcs/cs-hand-edit.sh, then upgrade.sh interrupted during the build and the A2 steps (cs46/a2-interrupt.sh); the candidate smoke and render are skipped because the old version is running again on purpose"
+   }
+  }
+ }
+}

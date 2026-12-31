@@ -1,0 +1,3 @@
+# Entries of cs46/packages.json to run (one per line).
+code-server-wayback-b
+code-server-wayback-a2
