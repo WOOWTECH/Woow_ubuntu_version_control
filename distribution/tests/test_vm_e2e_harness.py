@@ -386,6 +386,9 @@ class Stage2Test(unittest.TestCase):
             for ident in ('H3', 'H4', 'H13'):
                 self.assertEqual(rows[ident]['result'], 'partial', rows[ident]['detail'])
             self.assertIn('need a browser', rows['H4']['detail'])
+            self.assertIn('all 7 containers up and healthy on both boots', rows['H4']['detail'])
+            self.assertIn('still needs a person', rows['H4']['detail'])
+            self.assertIn('all 1 containers up and healthy on both boots', rows['H13']['detail'])
             self.assertEqual(rows['G5']['result'], 'partial')
             self.assertEqual(rows['F7']['result'], 'partial')  # the entry points of private-image apps are not asked
             self.assertIn('outside its CI scope): http-entry-points (ha, nextcloud, odoo, litellm)', rows['F7']['detail'])
@@ -418,6 +421,22 @@ class Stage2Test(unittest.TestCase):
             self.assertIn('code-server (boot 2)', rows['H13']['detail'])
             self.assertEqual(rows['I1']['result'], 'fail')
             self.assertEqual(rows['H3']['result'], 'partial')
+
+    def test_a_missing_n8n_container_on_the_reboot_fails_h4_and_i1(self):
+        with tempfile.TemporaryDirectory() as folder:
+            stage2_results(folder)
+            boot2 = Path(folder) / 'device/boot2/device.json'
+            data2 = json.loads(boot2.read_text())
+            data2['facts']['containers'] = [c for c in data2['facts']['containers'] if c['name'] != 'n8n-worker']
+            boot2.write_text(json.dumps(data2))
+            _, rows = self.rows(folder)
+            self.assertEqual(rows['H4']['result'], 'fail')
+            self.assertIn('containers not up and healthy: n8n-worker (boot 2) (1 of 7)',
+                          rows['H4']['detail'])
+            self.assertNotIn('all 7 containers', rows['H4']['detail'])
+            self.assertEqual(rows['I1']['result'], 'fail')
+            self.assertIn("containers not up and healthy: n8n-worker (1 of", rows['I1']['detail'])
+            self.assertEqual(rows['H13']['result'], 'partial')
 
     def test_an_entry_point_of_a_stage2_package_is_not_excused(self):
         def entry_points(data):
